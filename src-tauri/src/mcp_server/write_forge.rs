@@ -20,7 +20,7 @@ use rmcp::model::CallToolResult;
 use rmcp::{schemars, tool, tool_router, ErrorData as McpError};
 
 use super::{app_err, json_result, GitDesktopMcp, NumberArg, RunIdArg, GD_COMMENT_FOOTER};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct CreateIssueArgs {
@@ -49,7 +49,8 @@ struct CommentIssueArgs {
 struct CloseIssueArgs {
     /// The issue number.
     number: u64,
-    /// Close reason: "completed" (default) or "not_planned". Empty defaults to "completed".
+    /// Close reason: "completed" (default; also used when empty) or "not_planned". Any
+    /// other value is refused.
     #[serde(default)]
     reason: String,
 }
@@ -98,13 +99,144 @@ struct CreatePullRequestArgs {
 struct MergePullRequestArgs {
     /// The pull request number.
     number: u64,
-    /// Merge strategy: "merge" (default), "squash", or "rebase" (rebase is GitHub-only;
-    /// the GitLab arm rejects it).
+    /// Merge strategy: "merge" (default), "squash", "rebase" (GitHub only), or
+    /// "fast_forward" (Bitbucket only); a forge refuses a strategy it does not support.
     #[serde(default)]
     strategy: Option<String>,
     /// Delete the head branch after merging. Defaults to false.
     #[serde(default)]
     delete_branch: bool,
+    /// The title of the commit this merge writes: the squash commit when strategy is
+    /// squash, the merge commit otherwise. Omit it and commit_body to keep the forge's
+    /// default message. A title without a body writes a title-only message (the forge's
+    /// default body is not kept). A GitHub branch that requires a merge queue ignores a
+    /// custom message. On GitLab the project's settings decide which commits
+    /// the merge writes: a squash commit when strategy is squash or the project always
+    /// squashes, unless the project never squashes (then there is no squash commit and a
+    /// message for one is refused), and a merge commit unless the project fast-forwards.
+    /// To word the squash commit of a project that always squashes, pass strategy
+    /// squash. A message for a commit the merge will not write is refused before
+    /// anything is merged.
+    /// On GitHub and GitLab it needs expected_head_sha.
+    #[serde(default)]
+    commit_title: Option<String>,
+    /// The body of that commit; needs commit_title.
+    #[serde(default)]
+    commit_body: Option<String>,
+    /// Strategy squash on GitLab only: the title of the merge commit, written on top of
+    /// the squash commit (or alone when the project never squashes). A fast-forward
+    /// project writes no merge commit, so it refuses this before anything is merged, as
+    /// GitHub and Bitbucket do. A title without a body writes a title-only message.
+    /// It needs expected_head_sha.
+    #[serde(default)]
+    merge_commit_title: Option<String>,
+    /// The body of that merge commit; needs merge_commit_title.
+    #[serde(default)]
+    merge_commit_body: Option<String>,
+    /// The head commit the merge is for: the headSha that get_pull_request returned. Required
+    /// with commit_title or merge_commit_title on GitHub and GitLab, where the merge is refused
+    /// if the pull request's head has moved. Without a message GitLab still checks it and GitHub
+    /// does not. Bitbucket ignores it.
+    #[serde(default)]
+    expected_head_sha: Option<String>,
+}
+
+/// Maps the tool's four message fields onto the merge's two slots: a squash's
+/// `commit_*` pair words the squash commit, any other strategy's the merge commit, and
+/// only a squash takes a second (merge-commit) pair. A body always needs its title.
+fn merge_messages_from(
+    strategy: &str,
+    commit_title: Option<String>,
+    commit_body: Option<String>,
+    merge_commit_title: Option<String>,
+    merge_commit_body: Option<String>,
+) -> AppResult<crate::forge::MergeMessages> {
+    const BODY_NEEDS_TITLE: &str = "commit_body needs commit_title (and merge_commit_body needs merge_commit_title): a custom commit message always carries its title.";
+    let pair = |title: Option<String>, body: Option<String>| match (title, body) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(AppError::InvalidArgument(BODY_NEEDS_TITLE.into())),
+        (Some(title), body) => Ok(Some(crate::forge::MergeMessage {
+            title,
+            body: body.unwrap_or_default(),
+        })),
+    };
+    let commit = pair(commit_title, commit_body)?;
+    let merge_commit = pair(merge_commit_title, merge_commit_body)?;
+    if strategy == "squash" {
+        return Ok(crate::forge::MergeMessages {
+            squash: commit,
+            merge: merge_commit,
+        });
+    }
+    if merge_commit.is_some() {
+        return Err(AppError::InvalidArgument(
+            "merge_commit_title and merge_commit_body apply only to a squash merge on GitLab, where a merge commit is written on top of the squash commit."
+                .into(),
+        ));
+    }
+    Ok(crate::forge::MergeMessages {
+        squash: None,
+        merge: commit,
+    })
+}
+
+/// The close confirmation reports what the close did, never the argument: a GitLab
+/// close records no reason, and an issue already closed was not written to.
+fn close_issue_reply(number: u64, outcome: crate::forge::IssueCloseOutcome) -> serde_json::Value {
+    use crate::forge::IssueCloseOutcome;
+    let (status, recorded) = match outcome {
+        IssueCloseOutcome::Closed(recorded) => ("closed", recorded),
+        IssueCloseOutcome::AlreadyClosed => ("already_closed", None),
+    };
+    serde_json::json!({
+        "issue": number,
+        "status": status,
+        "reason": recorded.map(crate::forge::CloseReason::as_api_str),
+    })
+}
+
+/// The reopen confirmation reports what the reopen did: an issue already open was
+/// not written to.
+fn reopen_issue_reply(number: u64, outcome: crate::forge::IssueReopenOutcome) -> serde_json::Value {
+    let status = match outcome {
+        crate::forge::IssueReopenOutcome::Reopened => "open",
+        crate::forge::IssueReopenOutcome::AlreadyOpen => "already_open",
+    };
+    serde_json::json!({ "issue": number, "status": status })
+}
+
+/// The tool's `expected_head_sha` as the merge reads it: a blank value is no head, so
+/// whitespace never reaches GitLab as one; any other value passes unchanged.
+fn mcp_expected_head(raw: Option<String>) -> Option<String> {
+    raw.filter(|s| !s.trim().is_empty())
+}
+
+/// A custom message on GitHub (`provider` None) or GitLab needs `expected_head_sha`,
+/// refused here in the tool's own terms before anything is sent. With a custom message,
+/// a GitHub `expected_head_sha` must also be a full 40-character commit id.
+fn mcp_merge_head_refusal(
+    provider: Option<crate::forge::model::Provider>,
+    messages: &crate::forge::MergeMessages,
+    expected_head_sha: Option<&str>,
+) -> AppResult<()> {
+    let has_message = messages.squash.is_some() || messages.merge.is_some();
+    let has_head = expected_head_sha.is_some_and(|s| !s.trim().is_empty());
+    if has_message && !has_head && provider != Some(crate::forge::model::Provider::Bitbucket) {
+        return Err(AppError::InvalidArgument(
+            "A custom commit message needs expected_head_sha on GitHub and GitLab: pass the headSha that get_pull_request returned, so the message can only land on the commits you read."
+                .into(),
+        ));
+    }
+    if has_message
+        && provider.is_none()
+        && expected_head_sha.is_some_and(|s| !crate::github::pr::is_github_head_oid(s))
+    {
+        return Err(AppError::InvalidArgument(
+            "expected_head_sha must be a full 40-character commit id on GitHub: pass the headSha that get_pull_request returned, so the message can only land on the commits you read."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -425,9 +557,9 @@ struct CloseDiscussionArgs {
 const UPDATER_MANIFEST: &str = "latest.json";
 
 /// The notes an updater-manifest sync should carry, or `None` when it must not run.
-/// Empty/whitespace notes leave the release body untouched (the edit trims and skips
-/// `--notes`), so syncing them would blank a live manifest; `Some(false)` is the
-/// caller's opt-out. The text is TRIMMED, matching what the edit wrote to the body.
+/// The edit trims the notes and sends empty ones with no notes flag, which leaves the
+/// release body untouched, so syncing them would blank a live manifest; `Some(false)`
+/// is the caller's opt-out. The text is TRIMMED, matching what the edit wrote.
 fn updater_notes_to_sync(notes: Option<&str>, sync: Option<bool>) -> Option<String> {
     if sync == Some(false) {
         return None;
@@ -438,9 +570,80 @@ fn updater_notes_to_sync(notes: Option<&str>, sync: Option<bool>) -> Option<Stri
         .map(str::to_string)
 }
 
+/// `create_pull_request`'s result: the PR ref, plus `followup_warning` only when the PR
+/// was created but its labels/assignees step failed (a caveat, not a tool error).
+fn pr_create_result(outcome: crate::attachments::PrCreateOutcome) -> serde_json::Value {
+    let mut result = serde_json::json!({
+        "number": outcome.pr.number,
+        "url": outcome.pr.url,
+    });
+    if let Some(cause) = outcome.followup_error {
+        result["followup_warning"] = serde_json::Value::String(format!(
+            "The pull request was created, but its labels and assignees weren't applied: {cause}"
+        ));
+    }
+    result
+}
+
+/// The `created_warning` of a create whose reply lacked the item's number or link: the item
+/// exists, so an agent looks for it instead of creating a duplicate. None when the id is known.
+fn created_warning(noun: &str, id_known: bool) -> Option<String> {
+    if id_known {
+        return None;
+    }
+    Some(match noun {
+        "release" => "Created the release, but its link couldn't be read. Find it on the \
+                      releases page before creating another."
+            .to_string(),
+        _ => format!(
+            "Created the {noun}, but its number couldn't be read. Find it in the list before \
+             creating another."
+        ),
+    })
+}
+
+/// `result` with `created_warning` added when there is one, else unchanged.
+fn with_created_warning(
+    mut result: serde_json::Value,
+    warning: Option<String>,
+) -> serde_json::Value {
+    if let Some(warning) = warning {
+        result["created_warning"] = serde_json::Value::String(warning);
+    }
+    result
+}
+
+/// The provider's word for a pull request (`detect_non_github`'s None is GitHub).
+fn mcp_pr_noun(provider: Option<crate::forge::model::Provider>) -> &'static str {
+    match provider {
+        Some(crate::forge::model::Provider::GitLab) => "merge request",
+        _ => "pull request",
+    }
+}
+
+/// [`created_warning`] for a created pull request; a known number detects nothing.
+async fn created_pr_warning(repo: &str, number: u64) -> Option<String> {
+    if number != 0 {
+        return None;
+    }
+    let provider = crate::forge::detect_non_github(repo).await.map(|(p, _)| p);
+    created_warning(mcp_pr_noun(provider), false)
+}
+
 /// `detect_non_github` returning None is forge's resilient GitHub default.
 async fn on_github(repo: &str) -> bool {
     crate::forge::detect_non_github(repo).await.is_none()
+}
+
+/// On GitHub, refuses a pull request's number ahead of an issue write that addresses
+/// the issue by number: GitHub's issue endpoints and `gh issue` act on a pull request
+/// too. Close and reopen refuse inside their own state read.
+async fn ensure_issue_number(repo: &str, number: u64) -> AppResult<()> {
+    if on_github(repo).await {
+        crate::github::issue::gh_refuse_pull_request(repo.to_string(), number).await
+    } else {
+        Ok(())
+    }
 }
 
 /// GitHub needs only the preserved fields; other providers retain their full view.
@@ -526,7 +729,7 @@ async fn sync_release_updater_notes(
             .map_err(|e| {
                 format!(
                     "The release was updated, but its {UPDATER_MANIFEST} updater manifest \
-                     was not: {e}"
+                     may not have been: {e}"
                 )
             }),
     )
@@ -540,8 +743,9 @@ impl GitDesktopMcp {
                        deprecated; for a repo with a linked Jira project, use create_jira_issue \
                        instead), under the authenticated forge user. NOT reversible without \
                        deleting it. Optional labels/assignees are applied by name/login (must \
-                       already exist). Returns the created issue ref (number + URL) as JSON. \
-                       Requires --allow-remote-write.",
+                       already exist). Returns the created issue ref (number + URL) as JSON, \
+                       plus `created_warning` when the issue was created but its number couldn't \
+                       be read. Requires --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn create_issue(
@@ -549,7 +753,7 @@ impl GitDesktopMcp {
         Parameters(args): Parameters<CreateIssueArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_remote_write()?;
-        let pr_ref = crate::forge::forge_issue_create(
+        let outcome = crate::forge::forge_issue_create(
             self.repo.clone(),
             args.title,
             args.body,
@@ -559,18 +763,23 @@ impl GitDesktopMcp {
             None,
             // Lens: MCP stays origin-pinned in v1 (documented gap). Same below.
             None,
+            None,
         )
         .await
         .map_err(app_err)?;
-        json_result(&pr_ref)
+        let pr = outcome.pr;
+        let warning = created_warning("issue", pr.number != 0);
+        let result = serde_json::json!({ "number": pr.number, "url": pr.url });
+        json_result(&with_created_warning(result, warning))
     }
 
     #[tool(
         description = "Post a comment to an issue (by number) in the bound repository's forge \
                        (GitHub or GitLab, per its remote; Bitbucket issues aren't supported — its \
                        native tracker is deprecated; for a repo with a linked Jira project, use \
-                       comment_jira_issue instead), under the authenticated forge user. \
-                       Requires --allow-remote-write.",
+                       comment_jira_issue instead), under the authenticated forge user. On \
+                       GitHub, a pull request's number is refused. Requires \
+                       --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn comment_issue(
@@ -578,8 +787,11 @@ impl GitDesktopMcp {
         Parameters(args): Parameters<CommentIssueArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_remote_write()?;
+        ensure_issue_number(&self.repo, args.number)
+            .await
+            .map_err(app_err)?;
         let body = format!("{}{GD_COMMENT_FOOTER}", args.body);
-        crate::forge::forge_issue_comment(self.repo.clone(), args.number, body, None)
+        crate::forge::forge_issue_comment(self.repo.clone(), args.number, body, None, None)
             .await
             .map_err(app_err)?;
         json_result(&serde_json::json!({ "issue": args.number, "action": "commented" }))
@@ -590,8 +802,12 @@ impl GitDesktopMcp {
                        GitLab, per its remote; Bitbucket issues aren't supported — its native \
                        tracker is deprecated; for a repo with a linked Jira project, use \
                        transition_jira_issue instead). Reversible via reopen_issue. `reason` is \
-                       \"completed\" (default) or \"not_planned\" (GitHub; GitLab has no close \
-                       reason and ignores it). Requires --allow-remote-write.",
+                       \"completed\" (also used when empty) or \"not_planned\"; any other value is \
+                       refused on every forge. GitLab has no close reason, so it records none \
+                       there and the reply's `reason` is null. An issue that is already closed is \
+                       left as it is: the reply's `status` is \"already_closed\" and its `reason` \
+                       null. On GitHub, a pull request's number is refused. Requires \
+                       --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn close_issue(
@@ -599,25 +815,24 @@ impl GitDesktopMcp {
         Parameters(args): Parameters<CloseIssueArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_remote_write()?;
-        // Empty resolves to "completed" in the GitHub core; mirror that in the confirmation.
-        let resolved = if args.reason.is_empty() {
-            "completed"
-        } else {
-            args.reason.as_str()
-        };
-        crate::forge::forge_issue_close(self.repo.clone(), args.number, args.reason.clone(), None)
-            .await
-            .map_err(app_err)?;
-        json_result(
-            &serde_json::json!({ "issue": args.number, "status": "closed", "reason": resolved }),
+        let outcome = crate::forge::forge_issue_close_outcome(
+            self.repo.clone(),
+            args.number,
+            args.reason,
+            None,
         )
+        .await
+        .map_err(app_err)?;
+        json_result(&close_issue_reply(args.number, outcome))
     }
 
     #[tool(
         description = "Reopen a closed issue (by number) in the bound repository's forge (GitHub or \
                        GitLab, per its remote; Bitbucket issues aren't supported — its native \
                        tracker is deprecated; for a repo with a linked Jira project, use \
-                       transition_jira_issue instead). Requires --allow-remote-write.",
+                       transition_jira_issue instead). An issue that is already open is left as \
+                       it is and the reply's `status` is \"already_open\". On GitHub, a pull \
+                       request's number is refused. Requires --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn reopen_issue(
@@ -625,10 +840,11 @@ impl GitDesktopMcp {
         Parameters(args): Parameters<ReopenIssueArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_remote_write()?;
-        crate::forge::forge_issue_reopen(self.repo.clone(), args.number, None)
-            .await
-            .map_err(app_err)?;
-        json_result(&serde_json::json!({ "issue": args.number, "status": "open" }))
+        let outcome =
+            crate::forge::forge_issue_reopen_outcome(self.repo.clone(), args.number, None)
+                .await
+                .map_err(app_err)?;
+        json_result(&reopen_issue_reply(args.number, outcome))
     }
 
     #[tool(
@@ -645,7 +861,7 @@ impl GitDesktopMcp {
     ) -> Result<CallToolResult, McpError> {
         self.ensure_remote_write()?;
         let body = format!("{}{GD_COMMENT_FOOTER}", args.body);
-        crate::forge::forge_pr_comment(self.repo.clone(), args.number, body, None, None)
+        crate::forge::forge_pr_comment(self.repo.clone(), args.number, body, None, None, None)
             .await
             .map_err(app_err)?;
         json_result(&serde_json::json!({ "pull_request": args.number, "action": "commented" }))
@@ -657,8 +873,14 @@ impl GitDesktopMcp {
                        `head` to origin first, then opens `head` → `base`. Labels/assignees are \
                        GitHub/GitLab-only; create-time reviewers are Bitbucket-only (elsewhere use \
                        request_reviewers after creation) — the forge layer rejects an unsupported \
-                       combination. Returns the created PR ref (number + URL) as JSON. Requires \
-                       BOTH --allow-remote-write AND --allow-git-write, because it pushes `head` to \
+                       combination. Refuses a GitDesktop agent-session `head` (gd/session/*, in any \
+                       letter case) or a `head` marked Keep local in GitDesktop, and refuses when \
+                       pushing `head` would go to a remote configured as a mirror. Returns the \
+                       created PR ref (number + URL) as JSON, plus `followup_warning` when the PR \
+                       was created but its labels/assignees couldn't be applied, and \
+                       `created_warning` when it was created but its number couldn't be read. \
+                       Requires BOTH \
+                       --allow-remote-write AND --allow-git-write, because it pushes `head` to \
                        origin first.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
@@ -671,9 +893,10 @@ impl GitDesktopMcp {
         // --allow-git-write-tier action, so require that tier too (a tier never
         // grants another).
         self.ensure_git_write()?;
+        super::write_git::ensure_not_publishing_branch(&self.repo, &args.head).await?;
         // Branch names reach a git/CLI argv position, but every provider arm already
         // rejects an empty or '-'-leading branch, so no extra guard is needed here.
-        let pr_ref = crate::forge::forge_pr_create_core(
+        let outcome = crate::forge::forge_pr_create_core(
             &self.state,
             self.repo.clone(),
             args.base,
@@ -688,21 +911,50 @@ impl GitDesktopMcp {
             None,
         )
         .await
-        .map_err(app_err)?;
-        json_result(&pr_ref)
+        .map_err(super::write_git::push_refusal_err)?;
+        let warning = created_pr_warning(&self.repo, outcome.pr.number).await;
+        json_result(&with_created_warning(pr_create_result(outcome), warning))
     }
 
     #[tool(
         description = "Merge a pull request (by number) in the bound repository's forge (GitHub, \
                        GitLab, or Bitbucket, per its remote), under the authenticated forge user. \
-                       `strategy` is \"merge\" (default), \"squash\", or \"rebase\" (rebase is \
-                       GitHub-only). A merge is NOT trivially reversible. On GitHub a stack merges \
+                       `strategy` is \"merge\" (default), \"squash\", \"rebase\" (GitHub only), \
+                       or \"fast_forward\" (Bitbucket only). A merge is NOT trivially reversible. On GitHub a stack merges \
                        bottom-up: merging a stacked PR ALSO merges every still-open PR below it in \
                        its stack, in one irreversible step — read `stack` and `stackMembers` via \
                        get_pull_request first to see what would go with it. Optionally deletes the \
                        head branch. The result's `action` is \"merged\", or \"queued\" when a merge \
-                       queue took the merge — queued means NOT yet merged: the head branch is left \
-                       in place and `deleted_branch` is false. Requires --allow-remote-write.",
+                       queue took the merge, GitHub will merge it once its requirements pass, or \
+                       GitHub hadn't reported it merged yet — queued \
+                       means NOT confirmed merged: the head branch is left \
+                       in place and `deleted_branch` is false. Optionally sets the commit \
+                       messages. A custom message on GitHub or GitLab needs \
+                       `expected_head_sha`, the `headSha` that get_pull_request returned: the \
+                       merge is refused if the pull request has moved on since, so the message \
+                       only lands on the commits it was written for; Bitbucket has no such \
+                       check. On GitLab the project's settings decide which commits a merge \
+                       writes: a squash commit when `strategy` is \"squash\" or the project \
+                       always squashes, unless the project never squashes (then there is no \
+                       squash commit and a message for one is refused), and a merge commit \
+                       unless the project fast-forwards. `commit_title` and `commit_body` word \
+                       the squash commit when `strategy` is \"squash\" and the merge commit \
+                       otherwise. `merge_commit_title` and `merge_commit_body` are for strategy \
+                       \"squash\" only and word the merge commit, written on top of the squash \
+                       commit (or alone when the project never squashes), which a fast-forward \
+                       project does not write. To word the squash commit of a project that \
+                       always squashes, pass strategy \"squash\". Omit a pair to keep the \
+                       forge's default; a title alone writes a title-only message. On a GitHub \
+                       branch that requires a merge queue, the queue writes its own message and \
+                       a custom one is ignored. A rebase, a \
+                       Bitbucket fast-forward and a GitLab fast-forward without a squash write \
+                       no commit of their own and take no message, and a GitHub stacked merge, \
+                       which can land several pull requests, takes none either. A message for a \
+                       commit the merge will not write is refused before anything is merged. \
+                       A pull request that is closed (declined or superseded on Bitbucket), \
+                       already merged or, on GitLab, already being merged is refused, and so is \
+                       one whose state read failed; nothing is merged then. \
+                       Requires --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn merge_pull_request(
@@ -711,13 +963,33 @@ impl GitDesktopMcp {
     ) -> Result<CallToolResult, McpError> {
         self.ensure_remote_write()?;
         let strategy = args.strategy.unwrap_or_else(|| "merge".to_string());
+        let messages = merge_messages_from(
+            &strategy,
+            args.commit_title,
+            args.commit_body,
+            args.merge_commit_title,
+            args.merge_commit_body,
+        )
+        .map_err(app_err)?;
+        // Shape before the head, as `forge_pr_merge` orders it, so a malformed message
+        // gets the same answer here as in the app whether or not a head was given.
+        for m in [&messages.squash, &messages.merge].into_iter().flatten() {
+            crate::forge::validate_merge_message(m).map_err(app_err)?;
+        }
+        let expected_head = mcp_expected_head(args.expected_head_sha);
+        let provider = crate::forge::detect_non_github(&self.repo)
+            .await
+            .map(|(p, _)| p);
+        mcp_merge_head_refusal(provider, &messages, expected_head.as_deref()).map_err(app_err)?;
         let outcome = crate::forge::forge_pr_merge(
             self.repo.clone(),
             args.number,
             strategy.clone(),
             args.delete_branch,
+            expected_head,
             None,
-            None,
+            messages.squash,
+            messages.merge,
         )
         .await
         .map_err(app_err)?;
@@ -771,9 +1043,17 @@ impl GitDesktopMcp {
         } else {
             (args.title.unwrap(), args.body.unwrap())
         };
-        crate::forge::forge_pr_edit(self.repo.clone(), args.number, title, body, None, args.base)
-            .await
-            .map_err(app_err)?;
+        crate::forge::forge_pr_edit(
+            self.repo.clone(),
+            args.number,
+            title,
+            body,
+            None,
+            args.base,
+            None,
+        )
+        .await
+        .map_err(app_err)?;
         json_result(&serde_json::json!({ "pull_request": args.number, "action": "updated" }))
     }
 
@@ -793,10 +1073,9 @@ impl GitDesktopMcp {
         Parameters(args): Parameters<CreatePullRequestStackArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_remote_write()?;
-        let outcome =
-            crate::forge::forge_stack_create(self.repo.clone(), args.pull_requests, None)
-                .await
-                .map_err(app_err)?;
+        let outcome = crate::forge::forge_stack_create(self.repo.clone(), args.pull_requests, None)
+            .await
+            .map_err(app_err)?;
         json_result(&serde_json::json!({
             "stack": outcome.stack_number,
             "members": outcome.members,
@@ -946,6 +1225,7 @@ impl GitDesktopMcp {
                        bound repository's forge (GitHub or GitLab, per its remote; Bitbucket labels \
                        aren't supported). `kind` is \"pr\" or \"issue\". Labels are given by name \
                        and must already exist (see list_labels) — an unknown name is an error on \
+                       GitHub. With `kind` \"issue\", a pull request's number is refused on \
                        GitHub. Requires --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
@@ -964,6 +1244,11 @@ impl GitDesktopMcp {
                 ));
             }
         };
+        if target == "issue" {
+            ensure_issue_number(&self.repo, args.number)
+                .await
+                .map_err(app_err)?;
+        }
         // GitHub labels use node ids; GitLab uses names and ignores the id side.
         // Read the item before repo labels to preserve provider validation order.
         let labelable_id = labelable_node_id(&self.repo, target, args.number)
@@ -1031,7 +1316,8 @@ impl GitDesktopMcp {
                        or GitLab, per its remote; Bitbucket issues aren't supported; for a repo \
                        with a linked Jira project, use assign_jira_issue instead). `assignees` \
                        is the FULL desired set of logins — it REPLACES the current assignees (an \
-                       empty list clears them). See list_assignable_users. Requires \
+                       empty list clears them). See list_assignable_users. On GitHub, a pull \
+                       request's number is refused (use set_pull_request_assignees). Requires \
                        --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
@@ -1040,6 +1326,9 @@ impl GitDesktopMcp {
         Parameters(args): Parameters<SetAssigneesArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_remote_write()?;
+        ensure_issue_number(&self.repo, args.number)
+            .await
+            .map_err(app_err)?;
         crate::forge::forge_issue_set_assignees(
             self.repo.clone(),
             args.number,
@@ -1191,7 +1480,9 @@ impl GitDesktopMcp {
         crate::forge::forge_ci_run_cancel(self.repo.clone(), args.run_id.as_string())
             .await
             .map_err(app_err)?;
-        json_result(&serde_json::json!({ "run_id": args.run_id.as_string(), "action": "cancelled" }))
+        json_result(
+            &serde_json::json!({ "run_id": args.run_id.as_string(), "action": "cancelled" }),
+        )
     }
 
     #[tool(
@@ -1223,7 +1514,8 @@ impl GitDesktopMcp {
         description = "Publish a release in the bound repository's forge (GitHub or GitLab, per its \
                        remote; Bitbucket releases aren't supported). Creates the `tag` if needed. \
                        `draft`/`prerelease` are GitHub-only (GitLab ignores them). Returns the new \
-                       release's web URL as JSON. Requires --allow-remote-write.",
+                       release's web URL as JSON, plus `created_warning` when the release was \
+                       created but its link couldn't be read. Requires --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn create_release(
@@ -1245,7 +1537,9 @@ impl GitDesktopMcp {
         )
         .await
         .map_err(app_err)?;
-        json_result(&serde_json::json!({ "tag": args.tag, "url": url }))
+        let warning = created_warning("release", !url.is_empty());
+        let result = serde_json::json!({ "tag": args.tag, "url": url });
+        json_result(&with_created_warning(result, warning))
     }
 
     #[tool(
@@ -1421,7 +1715,8 @@ impl GitDesktopMcp {
         description = "Edit an issue's title and/or body (by number) in the bound repository's forge \
                        (GitHub or GitLab, per its remote; Bitbucket issues aren't supported). Omitted \
                        fields keep their current value (the current issue is read first to preserve \
-                       them). Requires --allow-remote-write.",
+                       them). On GitHub, a pull request's number is refused (use \
+                       update_pull_request). Requires --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn update_issue(
@@ -1429,6 +1724,9 @@ impl GitDesktopMcp {
         Parameters(args): Parameters<UpdateIssueArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_remote_write()?;
+        ensure_issue_number(&self.repo, args.number)
+            .await
+            .map_err(app_err)?;
         // forge_issue_edit replaces BOTH title and body, so fetch the current issue to
         // fill whichever the caller omitted — otherwise an omitted field would be wiped
         // (same fetch-and-preserve as update_pull_request).
@@ -1443,7 +1741,7 @@ impl GitDesktopMcp {
         } else {
             (args.title.unwrap(), args.body.unwrap())
         };
-        crate::forge::forge_issue_edit(self.repo.clone(), args.number, title, body, None)
+        crate::forge::forge_issue_edit(self.repo.clone(), args.number, title, body, None, None)
             .await
             .map_err(app_err)?;
         json_result(&serde_json::json!({ "issue": args.number, "action": "updated" }))
@@ -1453,7 +1751,8 @@ impl GitDesktopMcp {
         description = "Set (or clear) an issue's milestone (by number) in the bound repository's \
                        forge (GitHub or GitLab, per its remote; Bitbucket issues aren't supported). \
                        `milestone` is the `number` of the chosen entry from list_milestones; omit \
-                       it to CLEAR the milestone. Requires --allow-remote-write.",
+                       it to CLEAR the milestone. On GitHub, a pull request's number is \
+                       refused. Requires --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn set_issue_milestone(
@@ -1461,9 +1760,17 @@ impl GitDesktopMcp {
         Parameters(args): Parameters<SetIssueMilestoneArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_remote_write()?;
-        crate::forge::forge_issue_set_milestone(self.repo.clone(), args.number, args.milestone, None)
+        ensure_issue_number(&self.repo, args.number)
             .await
             .map_err(app_err)?;
+        crate::forge::forge_issue_set_milestone(
+            self.repo.clone(),
+            args.number,
+            args.milestone,
+            None,
+        )
+        .await
+        .map_err(app_err)?;
         json_result(&serde_json::json!({ "issue": args.number, "milestone": args.milestone }))
     }
 
@@ -1538,7 +1845,8 @@ impl GitDesktopMcp {
                        have no discussions; the tool errors on those remotes), under the \
                        authenticated forge user. `category` is a category NAME (see \
                        list_discussion_categories) — required. Returns the created discussion's \
-                       number + URL as JSON. Requires --allow-remote-write.",
+                       number + URL as JSON, plus `created_warning` when the discussion was \
+                       created but its number couldn't be read. Requires --allow-remote-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn create_discussion(
@@ -1580,7 +1888,9 @@ impl GitDesktopMcp {
         )
         .await
         .map_err(app_err)?;
-        json_result(&pr_ref)
+        let warning = created_warning("discussion", pr_ref.number != 0);
+        let result = serde_json::json!({ "number": pr_ref.number, "url": pr_ref.url });
+        json_result(&with_created_warning(result, warning))
     }
 
     #[tool(
@@ -1714,6 +2024,868 @@ mod tests {
     use rmcp::handler::server::wrapper::Parameters;
 
     #[test]
+    fn merge_messages_from_maps_the_four_fields_onto_the_two_slots() {
+        let s = |v: &str| Some(v.to_string());
+        let msg = |t: &str, b: &str| crate::forge::MergeMessage {
+            title: t.into(),
+            body: b.into(),
+        };
+        let none = merge_messages_from("squash", None, None, None, None).unwrap();
+        assert!(none.squash.is_none() && none.merge.is_none());
+        let squash = merge_messages_from("squash", s("t"), None, None, None).unwrap();
+        assert_eq!(squash.squash, Some(msg("t", "")));
+        assert!(squash.merge.is_none());
+        let merge = merge_messages_from("merge", s("t"), s("b"), None, None).unwrap();
+        assert_eq!(merge.merge, Some(msg("t", "b")));
+        assert!(merge.squash.is_none());
+        let both = merge_messages_from("squash", s("t"), s("b"), s("m"), s("mb")).unwrap();
+        assert_eq!(both.squash, Some(msg("t", "b")));
+        assert_eq!(both.merge, Some(msg("m", "mb")));
+        let refusal = |r: AppResult<crate::forge::MergeMessages>| match r {
+            Err(AppError::InvalidArgument(t)) => t,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            refusal(merge_messages_from("merge", None, None, s("m"), None)),
+            "merge_commit_title and merge_commit_body apply only to a squash merge on GitLab, where a merge commit is written on top of the squash commit."
+        );
+        let v10 = "commit_body needs commit_title (and merge_commit_body needs merge_commit_title): a custom commit message always carries its title.";
+        assert_eq!(
+            refusal(merge_messages_from("merge", None, s("b"), None, None)),
+            v10
+        );
+        assert_eq!(
+            refusal(merge_messages_from("squash", None, None, None, s("b"))),
+            v10
+        );
+    }
+
+    #[test]
+    fn close_issue_reply_reports_what_the_close_did() {
+        use crate::forge::{CloseReason, IssueCloseOutcome};
+        let reply = |status: &str, reason: serde_json::Value| serde_json::json!({ "issue": 7, "status": status, "reason": reason });
+        assert_eq!(
+            close_issue_reply(7, IssueCloseOutcome::Closed(Some(CloseReason::NotPlanned))),
+            reply("closed", "not_planned".into())
+        );
+        assert_eq!(
+            close_issue_reply(7, IssueCloseOutcome::Closed(Some(CloseReason::Completed))),
+            reply("closed", "completed".into())
+        );
+        assert_eq!(
+            close_issue_reply(7, IssueCloseOutcome::Closed(None)),
+            reply("closed", serde_json::Value::Null)
+        );
+        assert_eq!(
+            close_issue_reply(7, IssueCloseOutcome::AlreadyClosed),
+            reply("already_closed", serde_json::Value::Null)
+        );
+    }
+
+    /// Every issue write tool that addresses an issue by number on GitHub refuses a pull
+    /// request's number before its read or write (close and reopen refuse inside
+    /// their own state read).
+    #[test]
+    fn issue_tools_refuse_a_pull_requests_number_first() {
+        use crate::github::issue::tests::{flat_body, in_order, strip_block_comments};
+        let src = include_str!("write_forge.rs").replace("\r\n", "\n");
+        let src = src.split("\nmod tests {").next().unwrap().to_string();
+        assert!(
+            !src.contains("fn issue_tools_refuse_a_pull"),
+            "tests stripped"
+        );
+        let method = |src: &str, name: &str| -> String {
+            let start = src.find(&format!("async fn {name}(")).unwrap();
+            let body = &src[start..];
+            let body = &body[..body.find("\n    }\n").unwrap()];
+            let code: Vec<_> = body
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect();
+            strip_block_comments(&code.join("\n"))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let guard = "ensure_issue_number(&self.repo, args.number) .await .map_err(app_err)?;";
+        // Each tool's guard precedes every listed read or write; update_issue's also
+        // precedes its title/body branch, so a call passing both fields is guarded.
+        let tools: [(&str, &[&str]); 5] = [
+            ("comment_issue", &["crate::forge::forge_issue_comment("]),
+            (
+                "update_issue",
+                &[
+                    "let (title, body) =",
+                    "issue_title_body_to_preserve(",
+                    "crate::forge::forge_issue_edit(",
+                ],
+            ),
+            (
+                "set_issue_assignees",
+                &["crate::forge::forge_issue_set_assignees("],
+            ),
+            (
+                "set_issue_milestone",
+                &["crate::forge::forge_issue_set_milestone("],
+            ),
+            (
+                "edit_labels",
+                &["labelable_node_id(", "crate::forge::forge_repo_labels("],
+            ),
+        ];
+        let pinned = |src: &str| {
+            tools.iter().all(|(name, uses)| {
+                let body = method(src, name);
+                body.matches("ensure_issue_number(").count() == 1
+                    && uses
+                        .iter()
+                        .all(|used| in_order(&body, &["self.ensure_remote_write()?;", guard, used]))
+            }) && {
+                let labels = method(src, "edit_labels");
+                labels.contains("\"issue\" => \"issue\",")
+                    && labels.contains("if target == \"issue\" { ensure_issue_number(")
+            } && flat_body(src, "ensure_issue_number")
+                == "fn ensure_issue_number(repo: &str, number: u64) -> AppResult<()> { \
+                    if on_github(repo).await { \
+                    crate::github::issue::gh_refuse_pull_request(repo.to_string(), number).await \
+                    } else { Ok(()) }"
+        };
+        assert!(pinned(&src));
+        let mutate = |anchor: &str, edits: &[(&str, &str)]| {
+            let at = src.find(anchor).unwrap();
+            let mut tail = src[at..].to_string();
+            for (from, to) in edits {
+                let next = tail.replacen(from, to, 1);
+                assert_ne!(next, tail, "{from}");
+                tail = next;
+            }
+            format!("{}{}", &src[..at], tail)
+        };
+        let guard_src =
+            "ensure_issue_number(&self.repo, args.number)\n            .await\n            \
+             .map_err(app_err)?;";
+        for (name, _) in &tools {
+            let anchor = format!("async fn {name}(");
+            let mutant = mutate(&anchor, &[("ensure_issue_number(", "drop_check(")]);
+            assert!(!pinned(&mutant), "unguarded {name} passed");
+        }
+        // The whole guard, commented out: only the method's comment stripping kills it.
+        let commented = mutate(
+            "async fn comment_issue(",
+            &[(guard_src, &format!("/* {guard_src} */"))],
+        );
+        assert!(!pinned(&commented), "a commented-out guard passed");
+        let read_first = mutate(
+            "async fn update_issue(",
+            &[(
+                guard_src,
+                &format!(
+                    "let _ = issue_title_body_to_preserve(&self.repo, args.number).await; \
+                     {guard_src}"
+                ),
+            )],
+        );
+        assert!(
+            !pinned(&read_first),
+            "a preserve read before the guard passed"
+        );
+        let relabelled = mutate(
+            "async fn edit_labels(",
+            &[("\"issue\" => \"issue\"", "\"issue\" => \"mr\"")],
+        );
+        assert!(
+            !pinned(&relabelled),
+            "kind \"issue\" mapped to the MR branch passed"
+        );
+        let branch = "let (title, body) = if args.title.is_none() || args.body.is_none() {";
+        let moved = mutate(
+            "async fn update_issue(",
+            &[(guard_src, ""), (branch, &format!("{branch} {guard_src}"))],
+        );
+        assert!(
+            !pinned(&moved),
+            "a guard inside update_issue's preserve branch passed"
+        );
+        let hollow = mutate(
+            "async fn ensure_issue_number(",
+            &[("if on_github(repo).await {", "if false {")],
+        );
+        assert!(!pinned(&hollow), "a hollow ensure_issue_number passed");
+        let skipped = mutate(
+            "async fn ensure_issue_number(",
+            &[(
+                "if on_github(repo).await {",
+                "if on_github(repo).await { return Ok(()); } if on_github(repo).await {",
+            )],
+        );
+        assert!(
+            !pinned(&skipped),
+            "an early return in ensure_issue_number passed"
+        );
+    }
+
+    #[test]
+    fn reopen_issue_reply_reports_what_the_reopen_did() {
+        use crate::forge::IssueReopenOutcome;
+        assert_eq!(
+            reopen_issue_reply(7, IssueReopenOutcome::Reopened),
+            serde_json::json!({ "issue": 7, "status": "open" })
+        );
+        assert_eq!(
+            reopen_issue_reply(7, IssueReopenOutcome::AlreadyOpen),
+            serde_json::json!({ "issue": 7, "status": "already_open" })
+        );
+    }
+
+    /// The tool refuses an unknown reason on GitLab too, where the close sends none.
+    /// The remote's owner and the issue number don't exist, so a regressed guard
+    /// reaches no real issue.
+    #[tokio::test]
+    async fn close_issue_refuses_an_unknown_reason_on_gitlab() {
+        use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+        let dir = tempfile::Builder::new()
+            .prefix("gd-mcp-close-reason-")
+            .tempdir()
+            .expect("create temp dir");
+        let repo = dir.path().to_string_lossy().into_owned();
+        run_git(Some(&repo), &["init", "-q"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        run_git(
+            Some(&repo),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://gitlab.com/gd-test-no-such-owner/none.git",
+            ],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        let h = GitDesktopMcp::with_options(repo, false, true, false, false);
+        let error = h
+            .close_issue(Parameters(CloseIssueArgs {
+                number: 2_147_483_647,
+                reason: "garbage".into(),
+            }))
+            .await
+            .expect_err("an unknown reason must be refused");
+        assert!(
+            error.message.contains("unknown close reason: garbage"),
+            "{error:?}"
+        );
+    }
+
+    /// The command takes its two same-typed message slots positionally, squash first.
+    #[test]
+    fn merge_pull_request_passes_each_message_to_its_own_slot() {
+        let source = include_str!("write_forge.rs").replace("\r\n", "\n");
+        let start = source.find("async fn merge_pull_request(").unwrap();
+        let body = &source[start..];
+        let raw = &body[..body.find("\n    }\n").unwrap()];
+        // Comment lines go before the join, so a comment spelling the call can't pass.
+        let joined = |text: &str| {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(str::split_whitespace)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let body = joined(raw);
+        let slots = "expected_head, None, messages.squash, messages.merge, ) .await";
+        assert!(body.contains(slots), "{body}");
+        let swapped = body.replacen(
+            "messages.squash, messages.merge,",
+            "messages.merge, messages.squash,",
+            1,
+        );
+        assert_ne!(swapped, body);
+        assert!(!swapped.contains(slots));
+        // The head rides the sha position, normalized, never dropped or raw.
+        for to in ["None, None,", "args.expected_head_sha, None,"] {
+            let dropped = body.replacen("expected_head, None,", to, 1);
+            assert_ne!(dropped, body, "{to}");
+            assert!(!dropped.contains(slots), "{to}");
+        }
+        let commented = raw.replacen(
+            "messages.squash,\n            messages.merge,",
+            "messages.merge,\n            messages.squash,\n            \
+             // expected_head, None, messages.squash, messages.merge, ) .await",
+            1,
+        );
+        assert_ne!(commented, raw);
+        let unstripped = commented.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(unstripped.contains(slots), "a comment spells it");
+        assert!(!joined(&commented).contains(slots));
+    }
+
+    const NEEDS_HEAD: &str = "A custom commit message needs expected_head_sha on GitHub and GitLab: pass the headSha that get_pull_request returned, so the message can only land on the commits you read.";
+
+    const NEEDS_FULL_HEAD: &str = "expected_head_sha must be a full 40-character commit id on GitHub: pass the headSha that get_pull_request returned, so the message can only land on the commits you read.";
+
+    #[test]
+    fn mcp_merge_head_refusal_refuses_a_github_head_that_is_not_a_full_id() {
+        use crate::forge::model::Provider;
+        let message = crate::forge::MergeMessages {
+            squash: Some(head_msg("s")),
+            merge: None,
+        };
+        let full = "a1b2c3d4".repeat(5);
+        for head in [
+            "a".repeat(39),
+            "a".repeat(64),
+            "z".repeat(40),
+            format!("{full} "),
+            "abc1234".into(),
+        ] {
+            match mcp_merge_head_refusal(None, &message, Some(&head)) {
+                Err(AppError::InvalidArgument(t)) => assert_eq!(t, NEEDS_FULL_HEAD, "{head}"),
+                other => panic!("{head}: {other:?}"),
+            }
+        }
+        assert!(mcp_merge_head_refusal(None, &message, Some(&full)).is_ok());
+        assert!(mcp_merge_head_refusal(Some(Provider::GitLab), &message, Some("abc1234")).is_ok());
+        assert!(mcp_merge_head_refusal(Some(Provider::Bitbucket), &message, Some("abc")).is_ok());
+        let none = crate::forge::MergeMessages::default();
+        assert!(mcp_merge_head_refusal(None, &none, Some("abc")).is_ok());
+    }
+
+    /// The MCP refusal of a closed pull request is the merge's own sentence.
+    #[test]
+    fn a_closed_pull_request_refusal_reaches_the_tool_as_its_sentence() {
+        let err = app_err(AppError::Gh(crate::github::pr::GH_CLOSED_REFUSAL.into()));
+        assert_eq!(err.message, crate::github::pr::GH_CLOSED_REFUSAL);
+    }
+
+    /// Over the flattened tool body: `forge_pr_merge`'s own Err goes through `app_err`.
+    fn merge_tool_propagates_the_merge_error(body: &str) -> bool {
+        let call = "crate::forge::forge_pr_merge(";
+        let Some(at) = body.find(call) else {
+            return false;
+        };
+        let Some(end) = body[at..].find(';') else {
+            return false;
+        };
+        body.matches(call).count() == 1
+            && body[at..=at + end].ends_with(") .await .map_err(app_err)?;")
+    }
+
+    #[test]
+    fn merge_pull_request_hands_the_merge_error_to_app_err() {
+        let source = include_str!("write_forge.rs").replace("\r\n", "\n");
+        let start = source.find("async fn merge_pull_request(").unwrap();
+        let end = start + source[start..].find("#[tool(").unwrap();
+        let body = source[start..end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(merge_tool_propagates_the_merge_error(&body), "{body}");
+        let own = ".map_err(|_| app_err(AppError::Gh(String::new())))?;";
+        for (what, mutant) in [
+            (
+                "own error",
+                body.replacen(".await .map_err(app_err)?;", &format!(".await {own}"), 1),
+            ),
+            (
+                "swallowed",
+                body.replacen(".await .map_err(app_err)?;", ".await .ok();", 1),
+            ),
+        ] {
+            assert_ne!(mutant, body, "{what}");
+            assert!(
+                !merge_tool_propagates_the_merge_error(&mutant),
+                "{what}: {mutant}"
+            );
+        }
+    }
+
+    /// `merge_pull_request`'s own description, with Rust's `\` line continuations applied.
+    fn merge_tool_description(source: &str) -> String {
+        let source = source.replace("\r\n", "\n");
+        let fn_at = source.find("async fn merge_pull_request(").unwrap();
+        let attr_at = source[..fn_at].rfind("#[tool(").unwrap();
+        let mut out = String::new();
+        let mut lines = source[attr_at..fn_at].split('\n');
+        if let Some(first) = lines.next() {
+            out.push_str(first);
+        }
+        for line in lines {
+            match out.strip_suffix('\\') {
+                Some(kept) => {
+                    out = kept.to_string();
+                    out.push_str(line.trim_start());
+                }
+                None => {
+                    out.push('\n');
+                    out.push_str(line);
+                }
+            }
+        }
+        out
+    }
+
+    const MERGE_STATE_SENTENCE: &str = "A pull request that is closed (declined or superseded on Bitbucket), already merged or, on GitLab, already being merged is refused, and so is one whose state read failed; nothing is merged then.";
+
+    #[test]
+    fn merge_pull_request_description_names_the_state_refusals() {
+        let source = include_str!("write_forge.rs").replace("\r\n", "\n");
+        let described = |s: &str| merge_tool_description(s).contains(MERGE_STATE_SENTENCE);
+        assert!(described(&source), "{}", merge_tool_description(&source));
+        // The sentence moved onto the tool before it no longer describes this one.
+        let raw = "A pull request that is closed (declined or superseded on Bitbucket), \\";
+        let fn_at = source.find("async fn merge_pull_request(").unwrap();
+        let attr_at = source[..fn_at].rfind("#[tool(").unwrap();
+        let start = attr_at + source[attr_at..].find(raw).unwrap();
+        let end = start
+            + source[start..]
+                .find("Requires --allow-remote-write.")
+                .unwrap();
+        let moved_text = &source[start..end];
+        let without = format!("{}{}", &source[..start], &source[end..]);
+        let prev_attr = without[..attr_at].rfind("#[tool(").unwrap();
+        let prev_req = prev_attr + without[prev_attr..].find("Requires ").unwrap();
+        assert!(
+            prev_req < attr_at,
+            "the insertion must land on the previous tool"
+        );
+        let moved = format!(
+            "{}{moved_text}{}",
+            &without[..prev_req],
+            &without[prev_req..]
+        );
+        assert_ne!(moved, source);
+        assert!(moved.contains(MERGE_STATE_SENTENCE.split(' ').next().unwrap()));
+        assert!(!described(&moved), "{}", merge_tool_description(&moved));
+    }
+
+    fn head_msg(t: &str) -> crate::forge::MergeMessage {
+        crate::forge::MergeMessage {
+            title: t.into(),
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn mcp_expected_head_drops_a_blank_head() {
+        let full = "3b04ca7".repeat(5) + "3b04c";
+        for blank in [None, Some(""), Some("  "), Some("\t\n")] {
+            assert_eq!(
+                mcp_expected_head(blank.map(String::from)),
+                None,
+                "{blank:?}"
+            );
+        }
+        assert_eq!(
+            mcp_expected_head(Some("abc".into())).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(mcp_expected_head(Some(full.clone())), Some(full));
+        // With a message, a whitespace-only head is no head at all.
+        use crate::forge::model::Provider;
+        for provider in [None, Some(Provider::GitLab)] {
+            let messages = crate::forge::MergeMessages {
+                squash: Some(head_msg("t")),
+                merge: None,
+            };
+            let head = mcp_expected_head(Some("  ".into()));
+            match mcp_merge_head_refusal(provider, &messages, head.as_deref()) {
+                Err(AppError::InvalidArgument(t)) => assert_eq!(t, NEEDS_HEAD),
+                other => panic!("{provider:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_merge_head_refusal_names_expected_head_sha() {
+        use crate::forge::model::Provider;
+        let full = "3b04ca7".repeat(5) + "3b04c";
+        let heads = [None, Some(""), Some("  "), Some("abc"), Some(full.as_str())];
+        let slots = |squash: bool, merge: bool| crate::forge::MergeMessages {
+            squash: squash.then(|| head_msg("s")),
+            merge: merge.then(|| head_msg("m")),
+        };
+        for provider in [None, Some(Provider::GitLab), Some(Provider::Bitbucket)] {
+            for (squash, merge) in [(false, false), (true, false), (false, true), (true, true)] {
+                for head in heads {
+                    let got = mcp_merge_head_refusal(provider, &slots(squash, merge), head);
+                    let at = format!("{provider:?} {squash} {merge} {head:?}");
+                    let has_message = squash || merge;
+                    let refused = has_message
+                        && provider != Some(Provider::Bitbucket)
+                        && head.is_none_or(|h| h.trim().is_empty());
+                    let short = has_message
+                        && provider.is_none()
+                        && !refused
+                        && head.is_some_and(|h| !crate::github::pr::is_github_head_oid(h));
+                    match got {
+                        Err(AppError::InvalidArgument(t)) if refused => {
+                            assert_eq!(t, NEEDS_HEAD, "{at}")
+                        }
+                        Err(AppError::InvalidArgument(t)) if short => {
+                            assert_eq!(t, NEEDS_FULL_HEAD, "{at}")
+                        }
+                        Ok(()) if !refused && !short => {}
+                        other => panic!("{at}: {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The MCP layer asks for the head first; a rebase's no-message refusal is left to
+    /// `forge_pr_merge` once a head is given.
+    #[test]
+    fn mcp_merge_head_refusal_precedes_the_no_message_refusal() {
+        let messages = merge_messages_from("rebase", Some("t".into()), None, None, None).unwrap();
+        assert!(messages.squash.is_none() && messages.merge.is_some());
+        match mcp_merge_head_refusal(None, &messages, None) {
+            Err(AppError::InvalidArgument(t)) => assert_eq!(t, NEEDS_HEAD),
+            other => panic!("{other:?}"),
+        }
+        let full = "3b04ca7".repeat(5) + "3b04c";
+        assert!(mcp_merge_head_refusal(None, &messages, Some(&full)).is_ok());
+    }
+
+    const VALIDATE: &str = "crate::forge::validate_merge_message(m).map_err(app_err)?;";
+
+    fn refuses_before_merging(body: &str) -> bool {
+        match (
+            body.find("merge_messages_from("),
+            body.find(VALIDATE),
+            body.find("mcp_merge_head_refusal(provider, &messages, expected_head.as_deref())"),
+            body.find("forge_pr_merge("),
+        ) {
+            (Some(a), Some(v), Some(b), Some(c)) => a < v && v < b && b < c,
+            _ => false,
+        }
+    }
+
+    /// Message mapping, then the shape checks, then the head refusal over the normalized
+    /// head, then the merge; the result carries no `stacked` key.
+    #[test]
+    fn merge_pull_request_refuses_before_merging() {
+        let source = include_str!("write_forge.rs").replace("\r\n", "\n");
+        let body = method_body(&source, "merge_pull_request")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(refuses_before_merging(&body), "{body}");
+        assert!(body.contains("let expected_head = mcp_expected_head(args.expected_head_sha);"));
+        let call = "mcp_merge_head_refusal(provider, &messages, expected_head.as_deref()).map_err(app_err)?;";
+        assert!(body.contains(call), "{body}");
+        let moved = format!("{} {call}", body.replacen(call, "", 1));
+        assert!(!refuses_before_merging(&moved));
+        let raw = body.replacen(
+            "expected_head.as_deref())",
+            "args.expected_head_sha.as_deref())",
+            1,
+        );
+        assert_ne!(raw, body);
+        assert!(!refuses_before_merging(&raw));
+        let check = format!(
+            "for m in [&messages.squash, &messages.merge].into_iter().flatten() {{ {VALIDATE} }}"
+        );
+        assert!(body.contains(&check), "{body}");
+        let late = body
+            .replacen(&check, "", 1)
+            .replacen(call, &format!("{call} {check}"), 1);
+        assert!(late.contains(&format!("{call} {check}")));
+        assert!(!refuses_before_merging(&late));
+        assert!(!body.contains("stacked"), "{body}");
+    }
+
+    /// A malformed message is refused by its shape before the head is asked for, and
+    /// before the provider is detected, so nothing is spawned.
+    #[tokio::test]
+    async fn merge_pull_request_checks_the_message_before_the_head() {
+        let h = GitDesktopMcp::with_options("/tmp/x".into(), false, true, false, false);
+        let merge = |strategy: &str, title: &str, merge_title: Option<&str>| {
+            h.merge_pull_request(Parameters(MergePullRequestArgs {
+                number: 1,
+                strategy: Some(strategy.into()),
+                delete_branch: false,
+                commit_title: Some(title.into()),
+                commit_body: None,
+                merge_commit_title: merge_title.map(String::from),
+                merge_commit_body: None,
+                expected_head_sha: None,
+            }))
+        };
+        for error in [
+            merge("merge", "  ", None).await.unwrap_err(),
+            merge("squash", "t", Some("\t")).await.unwrap_err(),
+        ] {
+            assert!(
+                error.message.contains("The commit title can't be empty."),
+                "{}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("expected_head_sha"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_pull_request_refuses_session_publish_before_repo_access() {
+        let h = GitDesktopMcp::with_options("/tmp/x".into(), false, true, true, false);
+        for head in ["gd/session/x", "GD/Session/x", "feature/x"] {
+            let error = h
+                .create_pull_request(Parameters(CreatePullRequestArgs {
+                    base: "main".into(),
+                    head: head.into(),
+                    title: "t".into(),
+                    body: String::new(),
+                    draft: false,
+                    labels: None,
+                    assignees: None,
+                    reviewers: None,
+                }))
+                .await
+                .expect_err("the bound path is not a repository");
+            if head == "feature/x" {
+                assert!(!error.message.contains("reserved for agent sessions"));
+                assert!(!error.message.contains("won't push or publish it"));
+            } else {
+                assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+                assert!(error.message.contains("reserved for agent sessions"));
+                assert!(error.message.contains("won't push or publish it"));
+            }
+        }
+    }
+
+    /// NETWORK BAN: the repository has NO `origin` and every call carries an empty title,
+    /// so a removed guard ends in the GitHub arm's local title refusal.
+    #[tokio::test]
+    async fn keep_local_refuses_create_pull_request_as_invalid_params() {
+        use crate::git::runner::TestGitEnv;
+        let dir = tempfile::Builder::new()
+            .prefix("gd-mcp-keep-local-pr-")
+            .tempdir()
+            .expect("create temp dir");
+        let repo = dir.path().to_string_lossy().into_owned();
+        // A hostless three-slash origin, pinned non-mirror against a global
+        // `remote.origin.*`, keeps `detect_non_github` off any host read.
+        let url = format!(
+            "file:///{}",
+            repo.replace('\\', "/").trim_start_matches('/')
+        ) + "/nowhere.git";
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.com"],
+            &["config", "remote.origin.url", url.as_str()],
+            &["config", "remote.origin.mirror", "false"],
+            &["commit", "-q", "--allow-empty", "-m", "seed"],
+            &["branch", "feat/x"],
+        ] {
+            let out = std::process::Command::new("git")
+                .test_git_env()
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {args:?}");
+        }
+        crate::git::branches::set_branch_keep_local_core(&repo, "feat/x", true)
+            .await
+            .unwrap();
+        let h = GitDesktopMcp::with_options(repo.clone(), false, true, true, false);
+        let create = || {
+            h.create_pull_request(Parameters(CreatePullRequestArgs {
+                base: "main".into(),
+                head: "feat/x".into(),
+                title: String::new(),
+                body: String::new(),
+                draft: false,
+                labels: None,
+                assignees: None,
+                reviewers: None,
+            }))
+        };
+        let error = create().await.expect_err("a marked head must not publish");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            error.message.contains("\"feat/x\" is marked Keep local"),
+            "{error:?}"
+        );
+
+        crate::git::branches::set_branch_keep_local_core(&repo, "feat/x", false)
+            .await
+            .unwrap();
+        let error = create()
+            .await
+            .expect_err("the empty title is refused locally");
+        assert!(
+            error.message.contains("a PR title is required"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn pr_create_result_warns_only_when_the_followup_failed() {
+        let outcome = |followup_error: Option<&str>| crate::attachments::PrCreateOutcome {
+            pr: crate::github::pr::PrRef {
+                number: 7,
+                url: "https://github.com/o/r/pull/7".into(),
+            },
+            failed_attachments: Vec::new(),
+            followup_error: followup_error.map(str::to_string),
+        };
+        let bare = serde_json::to_value(crate::github::pr::PrRef {
+            number: 7,
+            url: "https://github.com/o/r/pull/7".into(),
+        })
+        .unwrap();
+        assert_eq!(pr_create_result(outcome(None)), bare);
+
+        let warned = pr_create_result(outcome(Some("could not add label: 'x' not found")));
+        assert_eq!(warned["number"], 7);
+        assert_eq!(warned["url"], "https://github.com/o/r/pull/7");
+        assert_eq!(
+            warned["followup_warning"],
+            "The pull request was created, but its labels and assignees weren't applied: \
+             could not add label: 'x' not found"
+        );
+        assert_eq!(warned.as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn created_warning_names_what_could_not_be_read() {
+        for noun in ["pull request", "merge request", "issue", "discussion"] {
+            assert_eq!(
+                created_warning(noun, false).as_deref(),
+                Some(
+                    format!(
+                        "Created the {noun}, but its number couldn't be read. Find it in the \
+                         list before creating another."
+                    )
+                    .as_str()
+                ),
+            );
+        }
+        assert_eq!(
+            created_warning("release", false).as_deref(),
+            Some(
+                "Created the release, but its link couldn't be read. Find it on the releases \
+                 page before creating another."
+            ),
+        );
+        for noun in [
+            "pull request",
+            "merge request",
+            "issue",
+            "discussion",
+            "release",
+        ] {
+            assert_eq!(created_warning(noun, true), None, "{noun}");
+        }
+
+        let json = serde_json::json!({ "number": 7, "url": "u" });
+        assert_eq!(with_created_warning(json.clone(), None), json);
+        let warned = with_created_warning(json.clone(), Some("w".into()));
+        assert_eq!(warned["created_warning"], "w");
+        assert_eq!(warned["number"], 7);
+        assert_eq!(warned["url"], "u");
+        assert_eq!(warned.as_object().unwrap().len(), 3);
+
+        let unknown = pr_create_result(crate::attachments::PrCreateOutcome {
+            pr: crate::github::pr::PrRef {
+                number: 0,
+                url: String::new(),
+            },
+            failed_attachments: Vec::new(),
+            followup_error: Some("cause".into()),
+        });
+        let both = with_created_warning(unknown, created_warning("pull request", false));
+        assert!(both.get("followup_warning").is_some(), "{both}");
+        assert!(both.get("created_warning").is_some(), "{both}");
+
+        use crate::forge::model::Provider;
+        assert_eq!(mcp_pr_noun(Some(Provider::GitLab)), "merge request");
+        assert_eq!(mcp_pr_noun(Some(Provider::Bitbucket)), "pull request");
+        assert_eq!(mcp_pr_noun(None), "pull request");
+    }
+
+    /// The `impl` method `name` in LF-normalized `source`, from its `fn` to its own closing
+    /// brace: the first line that is exactly four spaces and `}`. rustfmt indents a method
+    /// body eight or more, so braces in strings or nested blocks never end it early;
+    /// `wiring_body`'s column-0 cut would run on to the end of the `impl`.
+    fn method_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let start = source.find(&format!("fn {name}(")).expect(name);
+        let line = &source[source[..start].rfind('\n').map_or(0, |i| i + 1)..start];
+        assert!(
+            line.starts_with("    ") && !line[4..].starts_with(char::is_whitespace),
+            "{name} is not an impl method: {line:?}"
+        );
+        let end = source[start..].find("\n    }\n").expect(name) + "\n    }".len();
+        &source[start..start + end]
+    }
+
+    /// A known number returns before any provider detection; the noun comes from the
+    /// provider; every create tool attaches the warning.
+    #[test]
+    fn created_warnings_are_wired_into_every_create_tool() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let source = include_str!("write_forge.rs");
+        let early = |body: &str| {
+            body.find("return None")
+                .zip(body.find("detect_non_github("))
+                .is_some_and(|(r, d)| r < d)
+                && body.contains("mcp_pr_noun(")
+        };
+        let body = wiring_body(source, "created_pr_warning");
+        assert!(early(&body), "{body}");
+        let swapped = body
+            .replacen("return None", "@@", 1)
+            .replacen("detect_non_github(", "return None", 1)
+            .replacen("@@", "detect_non_github(", 1);
+        assert!(!early(&swapped), "the order control must flip");
+        let literal = body.replace("mcp_pr_noun(provider)", "\"pull request\"");
+        assert!(!early(&literal), "the noun control must flip");
+        let tools = [
+            "create_pull_request",
+            "create_issue",
+            "create_discussion",
+            "create_release",
+        ];
+        let source = source.replace("\r\n", "\n");
+        let wired = |source: &str, name: &str| {
+            method_body(source, name)
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .any(|line| line.contains("with_created_warning("))
+        };
+        for name in tools {
+            let body = method_body(&source, name);
+            assert!(wired(&source, name), "{name}\n{body}");
+            for other in tools.iter().filter(|&&other| other != name) {
+                assert!(
+                    !body.contains(&format!("fn {other}(")),
+                    "{name}'s body runs into {other}"
+                );
+            }
+            let mutant = source.replacen(
+                body,
+                &body.replace("with_created_warning(", "json_result("),
+                1,
+            );
+            for other in tools {
+                assert_eq!(
+                    wired(&mutant, other),
+                    other != name,
+                    "dropping {name}'s warning: {other}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn lean_reads_branch_on_the_github_arm() {
         for (name, calls) in [
             (
@@ -1823,6 +2995,11 @@ mod tests {
             number: 1,
             strategy: None,
             delete_branch: false,
+            commit_title: None,
+            commit_body: None,
+            merge_commit_title: None,
+            merge_commit_body: None,
+            expected_head_sha: None,
         })));
         assert_gated!(h.update_pull_request(Parameters(UpdatePullRequestArgs {
             number: 1,
@@ -1841,9 +3018,7 @@ mod tests {
                 pull_requests: vec![3],
             }))
         );
-        assert_gated!(
-            h.dissolve_pull_request_stack(Parameters(StackNumberArg { stack_number: 1 }))
-        );
+        assert_gated!(h.dissolve_pull_request_stack(Parameters(StackNumberArg { stack_number: 1 })));
         assert_gated!(
             h.set_pull_request_draft(Parameters(SetPullRequestDraftArgs {
                 number: 1,
@@ -2004,7 +3179,8 @@ mod tests {
 
     /// The updater-sync gate: a sync only fires for notes the edit actually wrote,
     /// and never against the caller's opt-out. Syncing empty notes would blank a
-    /// live manifest, since the edit itself skips `--notes` for them.
+    /// live manifest, since the edit sends empty notes with no notes flag and gh keeps the
+    /// body; non-empty notes go on stdin behind `--notes-file -`.
     #[test]
     fn updater_notes_to_sync_gates_empty_notes_and_the_opt_out() {
         assert_eq!(updater_notes_to_sync(None, None), None, "no notes, no sync");

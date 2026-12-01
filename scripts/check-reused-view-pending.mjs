@@ -45,6 +45,7 @@ export const MEMBERS = [
   "src/features/pulls/LocalPrView.tsx",
   "src/features/pulls/PromoteLocalPrDialog.tsx",
   "src/features/pulls/RemotePrView.tsx",
+  "src/features/pulls/PrWorktreeCheckout.tsx",
   "src/features/pulls/CommitComments.tsx",
   "src/features/pulls/PendingReviewStrip.tsx",
   "src/features/pulls/PendingReviewBar.tsx",
@@ -149,6 +150,8 @@ export const ALLOWLIST = [
   ]),
   ...entries("src/features/pulls/LocalPrView.tsx", "LocalPrView", [
     ["defaultBranch", "useDefaultBranch", ["isPending"], QUERY],
+    ["conflictPreview", "useConflictPreview", ["isPending"], QUERY],
+    ["comparison", "useCompareBranches", ["isPending"], QUERY],
   ]),
   ...entries(
     "src/features/pulls/PromoteLocalPrDialog.tsx",
@@ -165,6 +168,7 @@ export const ALLOWLIST = [
     ["reviewThreads", "usePrReviewThreads", ["isPaused"], QUERY],
     ["approvals", "usePrApprovals", ["isPending"], QUERY],
     ["prDiff", "usePrDiff", ["isPending", "isPaused"], QUERY],
+    ["contentRevs", "usePrContentRevs", ["isPaused"], QUERY],
   ]),
   ...entries("src/features/pulls/CommitComments.tsx", "CommitComments", [
     ["comments", "useCommitComments", ["isPaused"], QUERY],
@@ -203,6 +207,8 @@ export const ALLOWLIST = [
     ],
     ["gh", "useForgeStatus", ["isPending"], QUERY],
     ["prList", "usePrListPage", ["isPending"], QUERY],
+    ["alignDetails", "useQuery", ["isPaused"], QUERY],
+    ["alignProbe", "useQuery", ["isPaused"], QUERY],
   ]),
   ...entries("src/features/history/HistoryDialogs.tsx", "ResetCommitDialog", [
     ["resetMutation", "useResetToCommit", ["isPending"], WORKING_TREE],

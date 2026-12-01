@@ -52,6 +52,10 @@ const CALLEES = {
     hook: "useDeleteRemoteBranch",
     file: `${Q}branches.ts`,
   },
+  gitRenameBranchRemote: {
+    hook: "useRenameBranchOnRemote",
+    file: `${Q}branches.ts`,
+  },
 };
 
 const HOOKS = Object.values(CALLEES).map((c) => c.hook);
@@ -64,6 +68,7 @@ const ROUTES = {
   [`${R}BranchSwitcher.tsx`]: ["useDeleteRemoteBranch", "usePush"],
   [`${R}SyncControls.tsx`]: ["usePush"],
   [`${R}ForkPrPublishGuard.tsx`]: ["usePush"],
+  [`${R}RenameBranchDialog.tsx`]: ["useRenameBranchOnRemote"],
   "features/pulls/CreatePrDialog.tsx": ["useCreatePr"],
   "features/pulls/PromoteLocalPrDialog.tsx": ["useCreatePr"],
   "features/tags/TagDetailView.tsx": ["useDeleteTagOnOrigin", "usePushTag"],
@@ -88,6 +93,76 @@ const EXCLUDED = {
     reason:
       "it is the publish; its own fire-time twin (isPublishActive) refuses a second one, pinned in HANDLERS",
   },
+  "test/branch-push-hold.test.tsx": {
+    hooks: ["usePush"],
+    reason:
+      "a Vitest harness whose push never reaches the backend; it starts pushes only to test the ref-moving hold",
+  },
+  "test/history-undo-mid-op.test.tsx": {
+    hooks: ["usePush"],
+    reason:
+      "a Vitest harness whose push never reaches the backend; it starts a push only to test undo's fire-time hold",
+  },
+  "test/local-pr-update-flow.test.tsx": {
+    hooks: ["usePush"],
+    reason:
+      "a Vitest harness whose push never reaches the backend; it starts pushes only to test Update branch's fire-time hold",
+  },
+  "test/edit-dates-dialog.test.tsx": {
+    hooks: ["usePush"],
+    reason:
+      "a Vitest harness whose push never reaches the backend; it starts pushes only to test Edit dates' fire-time hold",
+  },
+  "test/edit-history-order.test.tsx": {
+    hooks: ["usePush"],
+    reason:
+      "a Vitest harness whose push never reaches the backend; it starts pushes only to test Edit history's fire-time hold",
+  },
+  "test/squash-generate-close-abort.test.tsx": {
+    hooks: ["usePush"],
+    reason:
+      "a Vitest harness whose push never reaches the backend; it starts pushes only to test the squash's fire-time hold",
+  },
+  "test/resolve-conflicts-update-mode.test.tsx": {
+    hooks: ["usePush"],
+    reason:
+      "a Vitest harness whose push never reaches the backend; it starts pushes only to test the resolve Finish's fire-time hold",
+  },
+  "test/branch-switcher-keep-local.test.tsx": {
+    hooks: ["usePush"],
+    reason:
+      "a Vitest harness whose push never reaches the backend; it starts pushes only to test the local delete's and the branch update's fire-time holds",
+  },
+  "test/branch-switcher-publish-hold.test.tsx": {
+    hooks: ["usePublishRepo"],
+    reason:
+      "a Vitest harness whose publish never reaches the backend; it starts one only to test the rename, delete and dialog publish holds",
+  },
+  "test/branch-row-remote-rename.test.tsx": {
+    hooks: ["usePush", "useRenameBranchOnRemote"],
+    reason:
+      "a Vitest harness whose remote rename and pushes never reach the backend; it starts them only to test the branch rows' push-family paint and holds",
+  },
+  "test/rename-branch-remote.test.tsx": {
+    hooks: ["usePush"],
+    reason:
+      "a Vitest harness whose push never reaches the backend; it starts another branch's push only to test the rename dialog's push hold",
+  },
+  "test/sync-bar-push-routing.test.tsx": {
+    hooks: ["useRenameBranchOnRemote"],
+    reason:
+      "a Vitest harness whose remote rename never reaches the backend; it starts one only to test the sync bar's Push hold",
+  },
+  "test/sync-controls-holds.test.tsx": {
+    hooks: ["usePush"],
+    reason:
+      "a Vitest harness whose push never reaches the backend; it starts a sibling worktree's push only to test the sync bar's fire-time sibling hold",
+  },
+  "test/branch-push-routing.test.tsx": {
+    hooks: ["usePush"],
+    reason:
+      "a Vitest harness whose push never reaches the backend; it starts a sibling worktree's push only to test the branch list's foreign-push paint and hold",
+  },
 };
 
 const REFUSE = "refuseWhilePublishing(";
@@ -98,8 +173,20 @@ const REFUSE = "refuseWhilePublishing(";
 const HANDLERS = [
   { file: `${R}BranchSwitcher.tsx`, name: "doPushBranch", refusals: 1 },
   { file: `${R}BranchSwitcher.tsx`, name: "beginPublishBranch", refusals: 1 },
-  { file: `${R}BranchSwitcher.tsx`, name: "runPushBranch", refusals: 1 },
-  { file: `${R}BranchSwitcher.tsx`, name: "doDeleteRemoteBranch", refusals: 1 },
+  {
+    file: `${R}BranchSwitcher.tsx`,
+    name: "runPushBranch",
+    refusals: 1,
+    // The row reads "Publishing" only for a push its starter recorded creating.
+    needs: ['creates: outcome === "created",'],
+  },
+  {
+    file: `${R}BranchSwitcher.tsx`,
+    name: "doDeleteRemoteBranch",
+    refusals: 1,
+    // The push reason before the publish reason, as in its label and confirm.
+    order: ["pushAlreadyActive(", "refuseWhilePublishing("],
+  },
   {
     file: `${R}BranchSwitcher.tsx`,
     prop: "onPublishAnyway",
@@ -107,10 +194,20 @@ const HANDLERS = [
     // Refused before the dialog closes, so it stays open to retry from.
     order: ["refuseWhilePublishing(", "setForkGuard(null)"],
   },
-  { file: `${R}SyncControls.tsx`, name: "doPush", refusals: 1 },
+  {
+    file: `${R}SyncControls.tsx`,
+    name: "doPush",
+    refusals: 1,
+    needs: ['creates: outcome === "created",'],
+  },
   { file: `${R}SyncControls.tsx`, name: "beginPush", refusals: 1 },
   { file: `${R}SyncControls.tsx`, name: "beginBarePush", refusals: 2 },
-  { file: `${R}SyncControls.tsx`, name: "pushFromMenu", refusals: 2 },
+  {
+    file: `${R}SyncControls.tsx`,
+    name: "pushFromMenu",
+    refusals: 2,
+    needs: ['creates: outcome === "created",'],
+  },
   {
     file: `${R}SyncControls.tsx`,
     prop: "onPublishAnyway",
@@ -118,6 +215,34 @@ const HANDLERS = [
     order: ["refuseWhilePublishing(", "closeForkGuard("],
   },
   { file: `${R}ForkPrPublishGuard.tsx`, name: "pushToFork", refusals: 2 },
+  {
+    file: `${R}RenameBranchDialog.tsx`,
+    member: "onSubmit",
+    // One ahead of the local rename of the checked-out branch, one ahead of
+    // every remote step.
+    refusals: 2,
+    order: [
+      "remoteStep && refuseWhileOffline()",
+      "remoteStep && refuseWhilePushRuns(",
+      "held && refuseWhilePublishing(",
+      "renameBranch.mutateAsync(",
+      "if (refuseWhilePublishing(queryClient, repoPath)) return;",
+      "renameOnRemote.mutateAsync(",
+    ],
+  },
+  {
+    file: `${R}RenameBranchDialog.tsx`,
+    member: "onSubmit",
+    // The press-time refusals again after the lookup's re-read, in order.
+    refusals: 0,
+    order: [
+      "if (refuseWhilePublishing(queryClient, repoPath)) return;",
+      "refuseWhileOffline() ||",
+      "toast.info(PROMOTION_BLOCKS_CHECKOUT);\n        return release();",
+      "refuseWhilePushRuns(queryClient, repoPath) ||",
+      "renameOnRemote.mutateAsync(",
+    ],
+  },
   {
     file: "features/pulls/CreatePrDialog.tsx",
     member: "onSubmit",
@@ -132,6 +257,9 @@ const HANDLERS = [
     order: ["refuseWhilePublishing(", "startPrCreate("],
     needs: [
       "if (refuseWhilePublishing(queryClient, repoPath)) {try {await reopenLocal(closedAt, prior);} catch (e) {toastError(e);} return;}",
+      // The live kept-local gate: after the own-run guard, ahead of the offline
+      // refusal and so of the local close.
+      "if (!open || pendingPub !== null) return; if (headKeptLocal) {toast.info(keptLocalPromoteReason(pr.head)); return;} if (refuseWhileOffline()) return;",
     ],
   },
   { file: "features/tags/TagDetailView.tsx", name: "onPushTag", refusals: 1 },
@@ -170,22 +298,31 @@ const HANDLERS = [
 const RENDER_PINS = {
   [`${R}BranchSwitcher.tsx`]: {
     need: [
-      "const publishActive = usePendingPublishes(repoPath).length > 0;",
+      "const publishActive = pendingPublishes.length > 0;",
       // The publish arm comes first, ahead of the push arms.
-      "const pushItemSuffix = (() => {switch (true) {case publishActive: return ` (${PUBLISH_HOLD_ITEM_REASON})`; case rowPushing:",
-      "const pushItemDisabled = rowPushing || rowUpdating || pushActive || busy || !!offlineHold || publishActive;",
+      "const pushItemSuffix = (() => {switch (true) {case branch.keepLocal: return KEPT_LOCAL_SUFFIX; case publishActive: return ` (${PUBLISH_HOLD_ITEM_REASON})`; case rowPushing:",
+      "const pushItemDisabled = branch.keepLocal || rowPushing || rowUpdating || pushActive || busy || !!offlineHold || publishActive;",
       "disabled={deletionBlocked || pushActive || !!offlineHold || publishActive}",
-      // After the protected arm, before the push arm.
-      "case deletionBlocked: return `Delete on ${branch.remote}… (protected)`; case publishActive: return `Delete on ${branch.remote}… (${PUBLISH_HOLD_ITEM_REASON})`; case pushActive:",
+      // The protected arm, then the push arm, then the publish arm.
+      "case deletionBlocked: return `Delete on ${branch.remote}… (protected)`; case pushActive: return `Delete on ${branch.remote}… (${branchPushHoldItemReason(pushPaused)})`; case publishActive: return `Delete on ${branch.remote}… (${PUBLISH_HOLD_ITEM_REASON})`; default:",
       // The push arm first, then the publish arm, then offline.
       "heldReason={(() => {switch (true) {case pushActive: return branchPushHoldReason(pushPaused); case publishActive: return PUBLISH_HOLD_REASON; default: return offlineHold;",
+      // The row says "Publishing" only for a push recorded as a create, never
+      // while the pre-push detection is still deciding.
+      "if (rowDetection !== undefined) return branchPreparingLabel(rowDetection.remote);",
+    ],
+    stale: [],
+  },
+  [`${R}PublishPendingBanner.tsx`]: {
+    need: [
+      'export const PUBLISH_IDENTITY_PENDING = "Checking this repository…";',
     ],
     stale: [],
   },
   [`${R}PublishRepoControl.tsx`]: {
     need: [
       // Held while the identity loads; an identity error is settled, never held.
-      "const identityHold = identity.data === undefined && !identity.isError ? publishPendingReason(offlineHold) : undefined;",
+      "const identityHold = identity.data === undefined && !identity.isError ? PUBLISH_IDENTITY_PENDING : undefined;",
       "disabled={!!busyReason || !!identityHold}",
       "disabled={!soleTarget || !!busyReason || !!identityHold}",
       "reason={busyReason ?? (soleTarget ? identityHold : disabledTitle)}",
@@ -195,6 +332,9 @@ const RENDER_PINS = {
   [`${R}PublishDialog.tsx`]: {
     need: [
       "const identityLoading = identity.data === undefined && !identity.isError;",
+      // The submit held only by the identity read carries its reason. Spelled
+      // from this arm's own case, so a case added above it leaves the pin valid.
+      "case identityLoading: return PUBLISH_IDENTITY_PENDING;",
     ],
     stale: [],
     // The submit's own disable carries the loading arm.
@@ -612,11 +752,15 @@ export function checkPublishHoldRoutes(sources) {
       if (!flat.includes(need))
         problems.push(`${label(h)}: missing \`${need}\``);
     if (h.order) {
-      const [first, then] = h.order;
-      const a = body.indexOf(first);
-      const b = body.indexOf(then);
-      if (a < 0 || b < 0 || a > b)
-        problems.push(`${label(h)}: \`${first}\` must precede \`${then}\``);
+      const at = h.order.map((entry) => body.indexOf(entry));
+      h.order.forEach((entry, i) => {
+        if (at[i] < 0) problems.push(`${label(h)}: missing \`${entry}\``);
+      });
+      for (let i = 1; i < h.order.length; i++)
+        if (at[i - 1] >= 0 && at[i] >= 0 && at[i - 1] > at[i])
+          problems.push(
+            `${label(h)}: \`${h.order[i - 1]}\` must precede \`${h.order[i]}\``,
+          );
     }
   }
 
@@ -631,6 +775,15 @@ export function checkPublishHoldRoutes(sources) {
       if (stale.test(flat)) problems.push(`${file}: holds on ${stale}`);
     for (const re of pin.pattern ?? [])
       if (!re.test(flat)) problems.push(`${file}: missing ${re}`);
+  }
+
+  // A row's spinner says "Publishing" only through branchPushLabel's recorded
+  // create, so no feature file calls branchPublishLabel itself.
+  for (const path of paths) {
+    const t = sources[path];
+    if (typeof t !== "string" || !path.startsWith("features/")) continue;
+    if (/\bbranchPublishLabel\(/.test(blank(path, t)))
+      problems.push(`${path}: calls branchPublishLabel(`);
   }
 
   // ResolveRemotePrView's exclusion: RemotePrView.tsx is its only host.
@@ -725,6 +878,30 @@ test("disarming any one handler's refusals fails the check", () => {
   }
 });
 
+test("the rename dialog's whole order is pinned, its remote write included", () => {
+  const file = `${R}RenameBranchDialog.tsx`;
+  const h = HANDLERS.find((x) => x.file === file && x.member === "onSubmit");
+  const withBody = (edit) =>
+    mutate(realSources(), file, (text) => {
+      const body = handlerBody(text, h);
+      assert.ok(body.includes("\n"), body);
+      return text.replace(body, edit(body));
+    });
+  failsWith(
+    withBody((body) => body.replace("renameOnRemote.mutateAsync(", "(")),
+    `${label(h)}: missing \`renameOnRemote.mutateAsync(\``,
+  );
+  failsWith(
+    withBody((body) =>
+      body
+        .replace("renameBranch.mutateAsync(", "LOCAL_SLOT")
+        .replace("renameOnRemote.mutateAsync(", "renameBranch.mutateAsync(")
+        .replace("LOCAL_SLOT", "renameOnRemote.mutateAsync("),
+    ),
+    `${label(h)}: \`if (refuseWhilePublishing(queryClient, repoPath)) return;\` must precede \`renameOnRemote.mutateAsync(\``,
+  );
+});
+
 test("dropping PublishDialog's identity-loading return fails the check", () => {
   const sources = mutate(realSources(), `${R}PublishDialog.tsx`, (text) =>
     text.replace("if (identityLoading) return;", ""),
@@ -758,6 +935,21 @@ test("dropping a render hold fails the check", () => {
   failsWith(sources, "const pushItemDisabled");
 });
 
+test("dropping the row menu's Keep local hold or its suffix fails the check", () => {
+  const file = `${R}BranchSwitcher.tsx`;
+  const term = mutate(realSources(), file, (text) =>
+    text.replace(/(const pushItemDisabled =)\s*branch\.keepLocal \|\|/, "$1"),
+  );
+  failsWith(term, "const pushItemDisabled");
+  const suffix = mutate(realSources(), file, (text) =>
+    text.replace(
+      /\n\s*case branch\.keepLocal:\n\s*return KEPT_LOCAL_SUFFIX;/,
+      "",
+    ),
+  );
+  failsWith(suffix, "const pushItemSuffix");
+});
+
 test("a remote delete's held reason without its publish arm, or out of order, fails the check", () => {
   const file = `${R}BranchSwitcher.tsx`;
   const push =
@@ -769,6 +961,127 @@ test("a remote delete's held reason without its publish arm, or out of order, fa
     (text) => text.replace(`${push}${publish}`, `${publish}${push}`),
   ])
     failsWith(mutate(realSources(), file, edit), "heldReason={(() => {");
+  // The menu label's two arms swapped back to publish-first.
+  const labelPush =
+    "              case pushActive:\n                return `Delete on ${branch.remote}… (${branchPushHoldItemReason(pushPaused)})`;\n";
+  const labelPublish =
+    "              case publishActive:\n                return `Delete on ${branch.remote}… (${PUBLISH_HOLD_ITEM_REASON})`;\n";
+  failsWith(
+    mutate(realSources(), file, (text) =>
+      text.replace(
+        `${labelPush}${labelPublish}`,
+        `${labelPublish}${labelPush}`,
+      ),
+    ),
+    "case deletionBlocked:",
+  );
+  // The press checking the publish ahead of the push.
+  failsWith(
+    mutate(realSources(), file, (text) => {
+      const h = HANDLERS.find(
+        (x) => x.file === file && x.name === "doDeleteRemoteBranch",
+      );
+      const body = handlerBody(text, h);
+      assert.ok(body.includes("\n"), body);
+      return text.replace(
+        body,
+        body
+          .replace("pushAlreadyActive()", "PUSH_SLOT")
+          .replace(
+            "refuseWhilePublishing(queryClient, repoPath)",
+            "pushAlreadyActive()",
+          )
+          .replace("PUSH_SLOT", "refuseWhilePublishing(queryClient, repoPath)"),
+      );
+    }),
+    "doDeleteRemoteBranch: `pushAlreadyActive(` must precede",
+  );
+});
+
+test("the push and publish copy pins fail on their old spellings", () => {
+  // The detecting row claiming a publish again.
+  failsWith(
+    mutate(realSources(), `${R}BranchSwitcher.tsx`, (text) =>
+      text.replace(
+        "branchPreparingLabel(rowDetection.remote)",
+        "branchPublishLabel(rowDetection.remote)",
+      ),
+    ),
+    "if (rowDetection !== undefined)",
+  );
+  // Any feature file calling it, not only the switcher; a comment naming it is
+  // not a call (push-writes.ts's own call is outside features/).
+  failsWith(
+    mutate(realSources(), `${R}SyncControls.tsx`, (text) =>
+      text.concat("\nconst x = branchPublishLabel(null);\n"),
+    ),
+    `${R}SyncControls.tsx: calls branchPublishLabel(`,
+  );
+  failsWith(
+    mutate(realSources(), "features/pulls/LocalPrView.tsx", (text) =>
+      text.concat("\nconst x = branchPublishLabel(null);\n"),
+    ),
+    "features/pulls/LocalPrView.tsx: calls branchPublishLabel(",
+  );
+  const quiet = mutate(realSources(), `${R}SyncControls.tsx`, (text) =>
+    text.concat("\n// branchPublishLabel(remote) is push-writes' own.\n"),
+  );
+  assert.deepEqual(checkPublishHoldRoutes(quiet), []);
+  // A starter that stops recording the create, one handler at a time.
+  for (const [file, name] of [
+    [`${R}BranchSwitcher.tsx`, "runPushBranch"],
+    [`${R}SyncControls.tsx`, "doPush"],
+    [`${R}SyncControls.tsx`, "pushFromMenu"],
+  ])
+    failsWith(
+      mutate(realSources(), file, (text) => {
+        const body = handlerBody(text, { file, name });
+        assert.ok(body.includes("\n"), body);
+        return text.replace(
+          body,
+          body.replace('creates: outcome === "created",', ""),
+        );
+      }),
+      `${name}: missing \`creates:`,
+    );
+  // The publish trigger borrowing the accounts copy again.
+  failsWith(
+    mutate(realSources(), `${R}PublishRepoControl.tsx`, (text) =>
+      text.replace(
+        "? PUBLISH_IDENTITY_PENDING",
+        "? publishPendingReason(undefined)",
+      ),
+    ),
+    "const identityHold",
+  );
+  // The dialog's submit held by the identity read with no reason.
+  failsWith(
+    mutate(realSources(), `${R}PublishDialog.tsx`, (text) =>
+      text.replace(
+        /\n\s*case identityLoading:\n\s*return PUBLISH_IDENTITY_PENDING;/,
+        "",
+      ),
+    ),
+    "case identityLoading:",
+  );
+  // A new first case in the dialog's switch leaves the pin green.
+  const firstCase = mutate(realSources(), `${R}PublishDialog.tsx`, (text) =>
+    text.replace(
+      "      switch (true) {\n        case keptHead !== null:",
+      "      switch (true) {\n        case someNewHold:\n          return SOME_REASON;\n        case keptHead !== null:",
+    ),
+  );
+  assert.deepEqual(checkPublishHoldRoutes(firstCase), []);
+  // The constant's definition gone, or its file missing.
+  failsWith(
+    mutate(realSources(), `${R}PublishPendingBanner.tsx`, (text) =>
+      text.replace("Checking this repository…", "Checking…"),
+    ),
+    "PUBLISH_IDENTITY_PENDING",
+  );
+  const sources = realSources();
+  delete sources[`${R}PublishPendingBanner.tsx`];
+  failsWith(sources, `${R}PublishPendingBanner.tsx: missing or unreadable`);
 });
 
 test("a missing roster file fails closed", () => {
@@ -813,6 +1126,23 @@ test("a refusal moved below the write it guards fails the check", () => {
     );
   });
   failsWith(sources, "pushFromMenu: write 2 (.mutateAsync() has no");
+});
+
+test("Promote's kept-local gate dropped, or moved below the local close, fails the check", () => {
+  const file = "features/pulls/PromoteLocalPrDialog.tsx";
+  const gate = /\r?\n[ \t]*if \(headKeptLocal\) \{[^}]*\}/;
+  const close = "await closeLocal(stamp);";
+  const dropped = mutate(realSources(), file, (text) => {
+    assert.match(text, gate);
+    return text.replace(gate, "");
+  });
+  failsWith(dropped, "promote: missing `if (!open");
+  const moved = mutate(realSources(), file, (text) => {
+    const block = gate.exec(text)?.[0];
+    assert.ok(block && text.split(close).length === 2, "spellings moved");
+    return text.replace(block, "").replace(close, () => `${close}${block}`);
+  });
+  failsWith(moved, "promote: missing `if (!open");
 });
 
 test("a push api wrapper reached from outside its hook fails the check", () => {

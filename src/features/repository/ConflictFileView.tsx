@@ -19,13 +19,21 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useDiffPaneHold } from "@/features/diff/diff-pane-hold";
 import { HighlightedCode } from "@/features/diff/HighlightedCode";
+import { HIGHLIGHT_MAX_CHARS_HLJS } from "@/features/diff/highlight-budget";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
+import { awaitFocusRelease } from "@/lib/await-focus-release";
 import { appErrorDetail, presentError } from "@/lib/error-summary";
-import { gitStatus, openWithDefault, openWithProgram } from "@/lib/git/api";
+import {
+  gitStatus,
+  isSubmoduleConflictRefusal,
+  openWithDefault,
+  openWithProgram,
+} from "@/lib/git/api";
 import {
   type ConflictSides,
   changedOnDiskCopy,
   conflictSides,
+  type MarkerScan,
 } from "@/lib/git/conflict";
 import {
   type ConflictChoice,
@@ -39,17 +47,30 @@ import {
   noLongerConflicted,
   parseConflictSegments,
   resolveBlock,
+  type Segment,
 } from "@/lib/git/conflict-parse";
+import {
+  exceedsPromptSection,
+  PROMPT_SECTION_MAX,
+} from "@/lib/git/conflict-prefilter";
 import {
   refreshConflictFile,
   repoKeys,
+  useAcceptSubmoduleConflictSide,
   useCheckoutConflictSide,
-  useConflictFile,
+  useConflictMarkerScan,
+  useHeldConflictFile,
   useMarkConflictResolved,
   useResolveConflict,
+  useSubmoduleConflict,
 } from "@/lib/git/queries";
+import type {
+  SubmoduleAcceptCheckout,
+  SubmoduleCheckoutLeft,
+} from "@/lib/git/types";
 import { formatBinding, isWindows } from "@/lib/hotkeys/binding";
 import { useEffectiveBindings, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import {
   useAiEnabled,
   useReviewConfigured,
@@ -59,21 +80,43 @@ import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { type AppError, isAppError } from "@/lib/tauri/invoke";
 import { toastError } from "@/lib/toast";
+import {
+  ARIA_DISABLED_CLASS,
+  heldButtonRender,
+  useDisabledReason,
+} from "@/lib/use-disabled-reason";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import {
   conflictCount as conflictCountLabel,
   landingOrdinal,
   PANE_SCROLL_KEYS,
 } from "./conflict-banner-state";
-import { markerStagePrompt } from "./conflict-confirms";
+import { type MarkerFlag, markerStagePrompt } from "./conflict-confirms";
 import {
   nextConflictIndex,
   previousConflictIndex,
   shouldLandOnOpen,
 } from "./conflict-jump";
+import {
+  type ReadRefusal,
+  readRefusalOf,
+  refusedReadFlag,
+} from "./conflict-read-refusal";
+import { SubmoduleConflictPane } from "./SubmoduleConflictPane";
 import { useRefuseIfMoved } from "./use-refuse-if-moved";
 
 const baseName = (path: string) => path.split("/").pop() || path;
+
+/** Focus inside a dialog that neither holds this pane nor sits inside it. */
+function inOtherDialog(active: Element | null, root: HTMLElement | null) {
+  const dialog = active?.closest('[role="dialog"], [role="alertdialog"]');
+  return (
+    dialog != null &&
+    root !== null &&
+    !dialog.contains(root) &&
+    !root.contains(dialog)
+  );
+}
 
 /** Where focus goes once a write settles: a region header by its conflict
  *  ordinal in the post-write file, or the header's pressed control. Pinned to
@@ -138,6 +181,25 @@ const CONFLICT_UNDECODABLE_NOTE =
 const AI_UNDECODABLE_REASON =
   "This file isn't UTF-8 text, so AI resolution would change its bytes.";
 
+/** Why Resolve with AI holds over a file past the prompt budget: the model gets
+ *  a file whole or not at all (conflict-prefilter's `exceedsPromptSection`). */
+const AI_TOO_LARGE_LEAD = `Too large for AI: a version of this file is over ${PROMPT_SECTION_MAX.toLocaleString("en-US")} characters.`;
+/** Keyed by whether the view shows regions: an arm without them (a deletion,
+ *  unparsed markers) has none to point at. */
+const AI_TOO_LARGE_REASON = {
+  regions: `${AI_TOO_LARGE_LEAD} Resolve it region by region instead.`,
+  whole: AI_TOO_LARGE_LEAD,
+} as const;
+
+/** Mark resolved's hold while the file is read: the click-time read, a mount or
+ *  show's own read, or the re-read after a failed write. */
+const MARK_BUSY_REASON = "Checking the file…";
+
+/** Both Mark resolved buttons' hold reason: a read when one runs, else the
+ *  write that holds them. */
+const markBusyReason = (reading: boolean) =>
+  reading ? MARK_BUSY_REASON : ACT_PENDING_REASON;
+
 /** The whole-file sides, worded as the header buttons word them. */
 const ACCEPT_ALL_COPY = {
   ours: { side: "current", other: "incoming" },
@@ -190,23 +252,150 @@ const PATH_REFUSAL_PREFIX = "Can't resolve the conflict in";
 const LINKED_LEAF_REASON = "it's a symbolic link";
 const LINKED_LEAF_TAIL = ` — ${LINKED_LEAF_REASON}. Nothing was changed.`;
 
-/** The backend refuses binary or oversized files as invalidArgument; a path-gate
- *  refusal shares that kind but renders its own sentence instead. `io` covers a
- *  lock, a permission change, or a directory at the path (a conflicted submodule),
- *  none promised to pass. Other kinds take the fallback. */
+/** `io` covers a lock, a permission change, or a directory at the path, none
+ *  promised to pass. The two read refusals, the submodule refusal and the
+ *  path-gate refusals render their own copy; every other error takes the
+ *  fallback. */
 const READ_ERROR_COPY: Partial<Record<AppError["kind"], ReactNode>> = {
-  invalidArgument: (
-    <>
-      This looks like a binary or oversized conflict, so it can't be merged as
-      text. Take a side with{" "}
-      <span className="font-medium">Accept all current</span> /{" "}
-      <span className="font-medium">incoming</span>, or open it in your editor.
-    </>
-  ),
-  io: "Couldn't read this file. It may be locked, its permissions may have changed, or a folder (such as a conflicted submodule) may sit at this path. Open it in your editor to resolve the conflict, or try again if it becomes readable.",
+  io: "Couldn't read this file. It may be locked, its permissions may have changed, or a folder may sit at this path. Open it in your editor to resolve the conflict, or try again if it becomes readable.",
 };
 const READ_ERROR_FALLBACK =
   "Couldn't read this file, so it can't be shown here. Resolve the conflict in your editor.";
+
+const READ_REFUSAL_LEAD: Record<ReadRefusal, string> = {
+  tooLarge:
+    "This file is too large to show here, so its conflict can't be resolved region by region.",
+  binary:
+    "This looks like a binary file, so its conflict can't be merged as text.",
+};
+
+const READ_REFUSAL_TAIL = (
+  <>
+    {" "}
+    Take a side with <span className="font-medium">Accept all current</span> /{" "}
+    <span className="font-medium">incoming</span>, or resolve it outside
+    GitDesktop and then <span className="font-medium">Mark resolved</span> to
+    stage it exactly as it is on disk.
+  </>
+);
+
+/** What the too-large strip's marker scan answered so far. */
+type ScanTail = "pending" | "markers" | "clean" | "binary" | "failed";
+
+/** The strip's closing sentence per refusal and scan answer: it says the stage
+ *  will ask exactly when Mark resolved's own check would. */
+const BINARY_TAIL = " You'll be asked to confirm first.";
+const SCAN_TAIL_COPY: Record<ScanTail, string | null> = {
+  pending: null,
+  markers: " It still has conflict markers, so you'll be asked first.",
+  clean: null,
+  binary: BINARY_TAIL,
+  failed:
+    " You'll be asked first, because GitDesktop couldn't check this file for conflict markers.",
+};
+
+function scanTailOf(scan: {
+  isError: boolean;
+  data: MarkerScan | undefined;
+}): ScanTail {
+  switch (true) {
+    case scan.isError:
+      return "failed";
+    case scan.data === undefined:
+      return "pending";
+    case !scan.data?.exists:
+      return "clean";
+    case scan.data?.binary:
+      return "binary";
+    case scan.data?.markers:
+      return "markers";
+    default:
+      return "clean";
+  }
+}
+
+/** FNV-1a over UTF-16 code units: a cheap content key, not a digest. */
+function textHash(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
+
+/** React keys for the region list, by each segment's own content plus its
+ *  occurrence among equal segments, never its index: an accept merges one
+ *  region into its context, and index keys would re-mount (and re-highlight)
+ *  every segment after it. */
+function segmentKeys(segments: Segment[]): string[] {
+  const seen = new Map<string, number>();
+  return segments.map((seg) => {
+    const base =
+      seg.kind === "context"
+        ? `ctx-${textHash(seg.text)}`
+        : `conflict-${textHash(seg.raw)}`;
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    return `${base}-${n}`;
+  });
+}
+
+/** The whole-file writes' answer when git no longer lists the path as
+ *  conflicted at the click. */
+const notConflictedCopy = (name: string) =>
+  `${name} is no longer conflicted — nothing was changed.`;
+
+/** What a submodule side's accept did to the submodule's own checkout, after
+ *  the lead naming the side taken; the footer said the same up front. */
+const SUBMODULE_ACCEPT_TAIL: Record<
+  Exclude<SubmoduleAcceptCheckout["kind"], "left"> | SubmoduleCheckoutLeft,
+  (name: string, reason: string | null) => string
+> = {
+  checkedOut: (name) => ` and checked it out in ${name}.`,
+  alreadyThere: (name) => `. ${name} was already on that commit.`,
+  dirty: (name) => `. ${name} has local changes, so its checkout stays as is.`,
+  notInitialized: (name) =>
+    `. ${name} isn't checked out here, so there was no checkout to move.`,
+  unusable: (name) =>
+    `. ${name}'s folder couldn't be read as a submodule, so its checkout stays as is.`,
+  detachedElsewhere: (name) =>
+    `. ${name} is on a commit of its own, so its checkout stays as is.`,
+  notFetched: (name) =>
+    `. That commit isn't fetched in ${name} yet, so its checkout stays as is.`,
+  failed: (name, reason) =>
+    `. Couldn't check it out in ${name}, so its checkout stays as is${reason ? `: ${reason}` : "."}`,
+};
+
+const submoduleAcceptedCopy = (
+  name: string,
+  side: "ours" | "theirs",
+  checkout: SubmoduleAcceptCheckout,
+) => {
+  const tail =
+    checkout.kind === "left"
+      ? SUBMODULE_ACCEPT_TAIL[checkout.why](name, checkout.reason)
+      : SUBMODULE_ACCEPT_TAIL[checkout.kind](name, null);
+  return `Resolved ${name} — took ${ACCEPT_ALL_COPY[side].side}${tail}`;
+};
+
+const submoduleChangedCopy = (name: string) =>
+  `The submodule conflict in ${name}, or its checkout, changed after it was read — nothing was staged.`;
+
+const REREAD_FAILED_TOAST =
+  "Couldn't re-read the file — nothing was marked resolved.";
+
+/** Whether git status still lists `path` as unmerged on either side. */
+function listsConflicted(
+  status: Awaited<ReturnType<typeof gitStatus>>,
+  path: string,
+): boolean {
+  return status.entries.some(
+    (entry) =>
+      entry.path === path &&
+      (entry.staged === "conflicted" || entry.unstaged === "conflicted"),
+  );
+}
 
 /** The two working-file states with no text to show, each worded for what
  *  staging it actually records (content vs. a removal). */
@@ -237,23 +426,29 @@ function ConflictFallback({
   sides,
   arm,
   busy,
+  busyReason,
   onMarkResolved,
+  plain,
 }: {
   path: string;
   sides: ConflictSides;
   arm: FallbackArm;
   busy: boolean;
+  busyReason: string;
   onMarkResolved: () => void;
+  /** Past the highlight budget: every code block renders as plain text. */
+  plain: boolean;
 }) {
   const markButton = MARK_RESOLVED_ARMS.has(arm) ? (
-    <Button
+    <DisabledReasonButton
       size="xs"
       variant="outline"
       disabled={busy}
+      reason={busyReason}
       onClick={onMarkResolved}
     >
       Mark resolved
-    </Button>
+    </DisabledReasonButton>
   ) : null;
   const markersRemain = markNeedsConfirm(sides);
 
@@ -292,7 +487,11 @@ function ConflictFallback({
             {lead}
           </p>
         )}
-        <HighlightedCode path={path} content={sides.working || " "} />
+        <HighlightedCode
+          path={path}
+          content={sides.working || " "}
+          plain={plain}
+        />
       </>
     );
   }
@@ -333,7 +532,7 @@ function ConflictFallback({
           </p>
           {markButton}
         </div>
-        <HighlightedCode path={path} content={sides.working} />
+        <HighlightedCode path={path} content={sides.working} plain={plain} />
       </>
     );
   }
@@ -363,7 +562,7 @@ function ConflictFallback({
         </p>
         {markButton}
       </div>
-      <HighlightedCode path={path} content={sides.working} />
+      <HighlightedCode path={path} content={sides.working} plain={plain} />
     </>
   );
 }
@@ -388,10 +587,13 @@ export function ConflictFileView({
    *  the pane once the file stops being conflicted. */
   focusSink?: RefObject<HTMLElement | null>;
 }) {
-  const file = useConflictFile(repoPath, path);
+  // Every read of the file's pending / error state goes through the held read:
+  // a failing file re-reads every tick and must not flash its spinner.
+  const file = useHeldConflictFile(repoPath, path);
   const resolve = useResolveConflict(repoPath);
   const checkoutSide = useCheckoutConflictSide(repoPath);
   const markResolve = useMarkConflictResolved(repoPath);
+  const acceptSubmodule = useAcceptSubmoduleConflictSide(repoPath);
   // Whether the view moved to another repo, or went away, while a prompt was
   // open or Mark resolved's re-read ran. A prompt never reaches the closed arm
   // (the confirm store cancels a repo-scoped prompt on a close); the re-read can.
@@ -429,6 +631,10 @@ export function ConflictFileView({
   const takeOverLanding = () => {
     landPendingRef.current = false;
   };
+  // The cancel of a landing waiting for focus to leave another dialog; held
+  // across the landing effect's own re-run, called by a press or unmount.
+  const landWaitRef = useRef<() => void>(() => undefined);
+  useLayoutEffect(() => () => landWaitRef.current(), []);
   // The file the on-open landing ran for, or that input forfeited it for. A
   // ref, so an <Activity> re-show (which replays effects) or a poll re-read
   // never lands again; a new path re-arms it and a remount resets it.
@@ -447,6 +653,7 @@ export function ConflictFileView({
   // captured before any await: Chromium blurs it to <body> once the hold
   // disables it.
   function capturePress(): HTMLElement | null {
+    landWaitRef.current();
     landPendingRef.current = true;
     const active = document.activeElement;
     return active instanceof HTMLElement && rootRef.current?.contains(active)
@@ -500,6 +707,42 @@ export function ConflictFileView({
   const awaitingRead =
     freshFor?.repoPath !== repoPath || freshFor.path !== path;
 
+  // A gitlink conflict: the file read refuses it, and the submodule pane reads
+  // both commits instead, under the same fresh-on-show hold as the file's.
+  const submoduleArm = file.isError && isSubmoduleConflictRefusal(file.error);
+  const submodule = useSubmoduleConflict(repoPath, path, submoduleArm);
+  const refetchSubmodule = submodule.refetch;
+  const [submoduleFreshFor, setSubmoduleFreshFor] = useState<{
+    repoPath: string;
+    path: string;
+  } | null>(null);
+  useEffect(() => {
+    if (!panelActive || !submoduleArm) return;
+    let current = true;
+    void refetchSubmodule({ cancelRefetch: false }).then(() => {
+      if (current) setSubmoduleFreshFor({ repoPath, path });
+    });
+    return () => {
+      current = false;
+      setSubmoduleFreshFor(null);
+    };
+  }, [panelActive, submoduleArm, refetchSubmodule, repoPath, path]);
+  const awaitingSubmoduleRead =
+    submoduleFreshFor?.repoPath !== repoPath || submoduleFreshFor.path !== path;
+  // An outside resolve of the gitlink shows only here: the refused file read
+  // no longer polls.
+  const submoduleData = submodule.isError ? undefined : submodule.data;
+  const submoduleResolved =
+    submoduleArm &&
+    submoduleData !== undefined &&
+    submoduleData.base === null &&
+    submoduleData.ours === null &&
+    submoduleData.theirs === null;
+  // The pane draws its sides, and their Accepts: what SubmoduleConflictPane
+  // renders past its pending and error arms, short of a resolved read.
+  const submoduleSides =
+    submoduleArm && submoduleData !== undefined && !submoduleResolved;
+
   // A read with no index stages renders the no-longer-conflicted line whatever
   // the text holds, so no region offers an Accept on a path git calls merged.
   const segments = useMemo(
@@ -513,6 +756,9 @@ export function ConflictFileView({
   // region, so the region view always counts at least one.
   const regionView = !file.isError && segments !== null;
   const total = regionView && segments ? conflictCount(segments) : 0;
+  // Plain past the diff viewer's whole-buffer hljs budget: the region view
+  // shows files up to the display cap.
+  const plainCode = (file.data?.working.length ?? 0) > HIGHLIGHT_MAX_CHARS_HLJS;
 
   // Each mutation re-reads the conflict file before its isPending drops, a
   // failed one re-reads under `recovering`, Mark resolved's click-time read
@@ -525,12 +771,18 @@ export function ConflictFileView({
     resolve.isPending ||
     checkoutSide.isPending ||
     markResolve.isPending ||
+    acceptSubmodule.isPending ||
     checking ||
     recovering ||
     awaitingRead;
+  const busyReason = markBusyReason(checking || recovering || awaitingRead);
+  const submoduleBusy = busy || awaitingSubmoduleRead;
+  const submoduleReading =
+    checking || recovering || awaitingRead || awaitingSubmoduleRead;
   // A conflict the backend wouldn't read (binary, too large, or unreadable)
-  // can't be text-merged: it offers whole-file resolution + the editor, and a
-  // path-gate refusal leaves only the editor (a leaf link also keeps Accept all).
+  // can't be text-merged: it offers whole-file resolution + the editor (binary
+  // and too large also Mark resolved), and a path-gate refusal leaves only the
+  // editor (a leaf link also keeps Accept all).
   const textResolvable = !file.isError;
   const pathRefusal: string | null = (() => {
     if (
@@ -558,6 +810,79 @@ export function ConflictFileView({
           READ_ERROR_FALLBACK
         );
     }
+  })();
+  // A file refused as too large or binary can still be staged as it is on disk.
+  // Such a read never re-polls, so Mark resolved re-checks status at the click.
+  const readRefusal =
+    file.isError && pathRefusal === null ? readRefusalOf(file.error) : null;
+  // Advisory only: Mark resolved scans again at the click.
+  const markerScan = useConflictMarkerScan(
+    repoPath,
+    path,
+    readRefusal === "tooLarge",
+  );
+  const refusalTail =
+    readRefusal === "binary"
+      ? BINARY_TAIL
+      : SCAN_TAIL_COPY[scanTailOf(markerScan)];
+  // Held focusable, so the click-time read never blurs the pressed button. The
+  // strip carries the hover reason: the button stays the strip's direct child.
+  const markHeld = useDisabledReason({
+    disabled: busy,
+    reason: busyReason,
+  });
+  const readErrorView = (() => {
+    switch (true) {
+      case submoduleResolved:
+        return (
+          <p className="p-4 text-xs text-muted-foreground">
+            {NOT_CONFLICTED_COPY}
+          </p>
+        );
+      case submoduleArm:
+        return (
+          <SubmoduleConflictPane
+            name={baseName(path)}
+            read={submodule}
+            busy={submoduleBusy}
+            reading={submoduleReading}
+            onAccept={acceptSubmoduleSide}
+          />
+        );
+      case readRefusal === null:
+        return (
+          <p className="p-4 text-xs text-muted-foreground">{readErrorBody}</p>
+        );
+    }
+    return (
+      <div
+        className="flex items-center gap-2 border-b bg-muted/40 px-3 py-1.5 text-[11px] text-muted-foreground"
+        title={markHeld.wrapperTitle}
+      >
+        <p className="min-w-0 flex-1">
+          {READ_REFUSAL_LEAD[readRefusal]}
+          {READ_REFUSAL_TAIL}
+          {refusalTail}
+        </p>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={busy}
+          focusableWhenDisabled={!!markHeld.blockedReason}
+          aria-describedby={markHeld.describedBy}
+          className={ARIA_DISABLED_CLASS}
+          render={heldButtonRender(!!markHeld.blockedReason)}
+          onClick={markResolved}
+        >
+          Mark resolved
+        </Button>
+        {markHeld.blockedReason ? (
+          <span id={markHeld.reasonId} className="sr-only">
+            {markHeld.blockedReason}
+          </span>
+        ) : null}
+      </div>
+    );
   })();
   // The working file alone: per-region accepts rebuild from it, so a clean
   // working file over a non-UTF-8 stage blob stays lossless for them. The AI
@@ -629,6 +954,9 @@ export function ConflictFileView({
         stage,
         expectedHash,
       });
+      // Detaches the settled write from the observer, so its whole-file
+      // variables leave the mutation cache now (its gcTime is 0).
+      resolve.reset();
       // Lands on the region that took this one's place (or the new last one);
       // the effect counts regions in the post-write file.
       armLanding("region", pressed, index);
@@ -644,6 +972,7 @@ export function ConflictFileView({
     } catch (e) {
       disarm();
       toastError(e);
+      resolve.reset();
       await refreshAfterError();
       armLanding("region", pressed, index);
     } finally {
@@ -711,7 +1040,7 @@ export function ConflictFileView({
       } finally {
         setChecking(false);
       }
-      const notConflictedToast = `${name} is no longer conflicted — nothing was changed.`;
+      const notConflictedToast = notConflictedCopy(name);
       if (fresh !== null && noLongerConflicted(fresh)) {
         toast.info(notConflictedToast);
         if (!mountedRef.current) return;
@@ -745,15 +1074,64 @@ export function ConflictFileView({
     }
   }
 
+  // Stages the side's commit the pane shows, compared against the read's stage
+  // shas and its checkout promise for that side, so nothing moves on a stale
+  // read: the backend answers `changed` and the awaited re-read repaints.
+  async function acceptSubmoduleSide(side: "ours" | "theirs") {
+    if (inFlightRef.current || !submoduleData) return;
+    const pressed = capturePress();
+    const name = baseName(path);
+    const expected = {
+      base: submoduleData.base,
+      ours: submoduleData.ours?.sha ?? null,
+      theirs: submoduleData.theirs?.sha ?? null,
+    };
+    const expectCheckout = submoduleData[side]?.plan === "checkOut";
+    inFlightRef.current = true;
+    try {
+      const outcome = await acceptSubmodule.mutateAsync({
+        path,
+        side,
+        expected,
+        expectCheckout,
+      });
+      if (outcome.kind === "changed") {
+        toast.info(submoduleChangedCopy(name));
+        armLanding("header", pressed);
+        return;
+      }
+      toast.success(submoduleAcceptedCopy(name, side, outcome.checkout));
+      armLanding("header", pressed);
+    } catch (e) {
+      // The backend's stage check refuses a path git already calls merged.
+      if (
+        isAppError(e) &&
+        e.kind === "invalidArgument" &&
+        appErrorDetail(e.kind, e.message) === NOT_CONFLICTED_COPY
+      ) {
+        toast.info(notConflictedCopy(name));
+      } else {
+        toastError(e);
+      }
+      await refreshAfterError();
+      armLanding("header", pressed);
+    } finally {
+      inFlightRef.current = false;
+    }
+  }
+
   // Which fallback state is on screen, and so whether Mark resolved is offered.
   // Gated on !isError as well as data: a refetch that errors (the file became
   // unreadable, binary, oversized, or refused by the path gate) keeps the last
-  // data while the pane shows the error copy.
-  const arm =
+  // data while the pane shows the error copy. A submodule read with no stages
+  // left is the same verdict for a gitlink.
+  const fileArm =
     file.data && !file.isError && segments === null
       ? fallbackArm(file.data)
       : null;
-  const canMarkResolved = arm !== null && MARK_RESOLVED_ARMS.has(arm);
+  const arm: FallbackArm | null = submoduleResolved ? "notConflicted" : fileArm;
+  const canMarkResolved =
+    (arm !== null && MARK_RESOLVED_ARMS.has(arm)) || readRefusal !== null;
 
   // A staging write's re-read lands before git status is even requested, and an
   // outside `git add` can beat the status poll: refresh status once, so the host
@@ -765,16 +1143,34 @@ export function ConflictFileView({
     void queryClient.invalidateQueries({ queryKey: repoKeys.status(repoPath) });
   }, [notConflicted, queryClient, repoPath]);
 
+  // The same budget the walk's gate reads, so the button never offers a run
+  // that the walk would block.
+  const aiTooLarge = file.data !== undefined && exceedsPromptSection(file.data);
   const aiHeldReason = (() => {
     switch (true) {
       case notConflicted:
         return NOT_CONFLICTED_COPY;
       case workingUndecodable:
         return AI_UNDECODABLE_REASON;
+      case aiTooLarge:
+        return AI_TOO_LARGE_REASON[regionView ? "regions" : "whole"];
       default:
         return null;
     }
   })();
+
+  // Mark resolved's answer to a failed click-time read: the toast it stops
+  // with, or null for a too-large or binary refusal of a path git still lists
+  // as conflicted, which takes the refused-read flag. That refused read never
+  // re-polls, so the pane can be arbitrarily stale; status decides instead.
+  async function rereadFailureStop(error: unknown): Promise<string | null> {
+    if (readRefusalOf(error) === null) return REREAD_FAILED_TOAST;
+    const status = await gitStatus(repoPath).catch(() => null);
+    if (status === null) return REREAD_FAILED_TOAST;
+    return listsConflicted(status, path)
+      ? null
+      : notConflictedCopy(baseName(path));
+  }
 
   // The button and the palette action both land here, so this is the one gate:
   // staging is a plain `git add`, which would take any remaining markers along.
@@ -787,15 +1183,26 @@ export function ConflictFileView({
     inFlightRef.current = true;
     try {
       const markIn = repoPath;
-      let fresh: ConflictSides;
+      // What the confirm asks about, or null to stage without one. A read
+      // refused for a file git still lists as conflicted takes the shared
+      // refused-read flag: a too-large file asks only when its scan finds
+      // markers or fails, a binary one always asks.
+      let flag: MarkerFlag | null;
       setChecking(true);
       try {
-        fresh = await conflictSides(repoPath, path, []);
-      } catch {
-        toast.info("Couldn't re-read the file — nothing was marked resolved.");
-        await refreshAfterError();
-        armLanding("header", pressed);
-        return;
+        const fresh = await conflictSides(repoPath, path, []);
+        flag = markNeedsConfirm(fresh)
+          ? { name: baseName(path), unchecked: false }
+          : null;
+      } catch (err) {
+        const stop = await rereadFailureStop(err);
+        if (stop !== null) {
+          toast.info(stop);
+          await refreshAfterError();
+          armLanding("header", pressed);
+          return;
+        }
+        flag = await refusedReadFlag(repoPath, path, baseName(path), err);
       } finally {
         setChecking(false);
       }
@@ -807,12 +1214,17 @@ export function ConflictFileView({
         )
       )
         return;
-      if (markNeedsConfirm(fresh)) {
-        const flag = { name: baseName(path), unchecked: false };
+      if (flag !== null) {
         const ok = await useConfirm
           .getState()
           .ask(markerStagePrompt([flag], false));
-        if (!ok || refuseIfMoved(markIn, "nothing was marked resolved")) return;
+        // A cancel lands on the press like every other exit. The landing waits
+        // out the confirm's close.
+        if (!ok) {
+          armLanding("header", pressed);
+          return;
+        }
+        if (refuseIfMoved(markIn, "nothing was marked resolved")) return;
       }
       try {
         await markResolve.mutateAsync(path);
@@ -827,11 +1239,8 @@ export function ConflictFileView({
         // stay disabled across it.
         setRecovering(true);
         const status = await gitStatus(repoPath).catch(() => null);
-        const resolvedElsewhere = status?.entries.every(
-          (entry) =>
-            entry.path !== path ||
-            (entry.staged !== "conflicted" && entry.unstaged !== "conflicted"),
-        );
+        const resolvedElsewhere =
+          status !== null && !listsConflicted(status, path);
         if (!resolvedElsewhere) toastError(e);
         await refreshAfterError();
         armLanding("header", pressed);
@@ -857,13 +1266,17 @@ export function ConflictFileView({
   for (const seg of segments ?? []) {
     conflictOrdinals.push(seg.kind === "context" ? null : ++conflictSeen);
   }
+  const keys = segmentKeys(segments ?? []);
   // Regions the body renders now; none while it shows an error or a fallback.
   const regionCount = file.isError || segments === null ? 0 : conflictSeen + 1;
 
   // Waits out the hold, so the target is post-re-read and focusable. Consumed
   // whether or not it lands: it never takes focus the user moved elsewhere or
   // took over the pane from, and never lands on another file than its own.
-  // The pane stays mounted here, so its own sink is the fallback.
+  // The pane stays mounted here, so its own sink is the fallback. Focus inside
+  // another dialog (the shared confirm, still closing) isn't the user's: the
+  // landing stays pending and waits, bounded, for focus to leave it, then
+  // re-arms so these rules run against the live state; at the bound it drops.
   useLayoutEffect(() => {
     if (landRequest === null || busy) return;
     setLandRequest(null);
@@ -871,6 +1284,19 @@ export function ConflictFileView({
     landPendingRef.current = false;
     if (!pending) return;
     if (landRequest.repoPath !== repoPath || landRequest.path !== path) return;
+    if (inOtherDialog(document.activeElement, rootRef.current)) {
+      landPendingRef.current = true;
+      const request = landRequest;
+      landWaitRef.current = awaitFocusRelease({
+        held: () => inOtherDialog(document.activeElement, rootRef.current),
+        aborted: () => !landPendingRef.current,
+        onRelease: () => setLandRequest(request),
+        onTimeout: () => {
+          landPendingRef.current = false;
+        },
+      });
+      return;
+    }
     const active = document.activeElement;
     if (
       active !== null &&
@@ -1008,6 +1434,11 @@ export function ConflictFileView({
   // The strip's buttons leave with the region view (an outside resolve, or
   // the last accept settling): focus lands on the view's sink, never <body>.
   useFocusOnControlsSwap(regionView, focusSinkRef);
+  // The header's actions leave as the submodule arm lands: the same rescue.
+  useFocusOnControlsSwap(submoduleArm, focusSinkRef);
+  // The pane's Accepts leave with its sides, which the submodule read alone can
+  // swap out while the arm stays (an outside resolve, a failed read).
+  useFocusOnControlsSwap(submoduleSides, focusSinkRef);
 
   return (
     <div
@@ -1027,51 +1458,62 @@ export function ConflictFileView({
           takes its own row and the actions wrap under it, right-aligned. */}
       <div className="@container/conflict-toolbar border-b">
         <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-1.5 @min-[700px]/conflict-toolbar:flex-nowrap">
-          <PathText
-            path={path}
-            className="basis-full font-mono text-xs text-muted-foreground @min-[700px]/conflict-toolbar:basis-auto"
-          />
-          <span className="ml-auto flex flex-wrap items-center justify-end gap-1.5 @min-[700px]/conflict-toolbar:shrink-0">
-            <Button size="xs" variant="ghost" onClick={openInEditor}>
-              Open in editor
-            </Button>
-            {/* Held on a path git calls merged: Accept all re-checks the file out
+          {submoduleArm ? (
+            <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+              <PathText path={path} className="font-mono" />
+              <span className="shrink-0">· submodule conflict</span>
+            </span>
+          ) : (
+            <>
+              <PathText
+                path={path}
+                className="basis-full font-mono text-xs text-muted-foreground @min-[700px]/conflict-toolbar:basis-auto"
+              />
+              <span className="ml-auto flex flex-wrap items-center justify-end gap-1.5 @min-[700px]/conflict-toolbar:shrink-0">
+                <Button size="xs" variant="ghost" onClick={openInEditor}>
+                  Open in editor
+                </Button>
+                {/* Held on a path git calls merged: Accept all re-checks the file out
                 from the index, over any edits made after an outside `git add`. Side
                 checkout shares the path gate and refuses a linked ancestor or Windows
                 folder link, but git replaces or removes any other leaf link itself, so
                 that refusal alone leaves both on. */}
-            <DisabledReasonButton
-              size="xs"
-              variant="outline"
-              disabled={busy || notConflicted || sideRefusal !== null}
-              reason={notConflicted ? NOT_CONFLICTED_COPY : sideRefusal}
-              onClick={() => acceptAll("ours")}
-            >
-              Accept all current
-            </DisabledReasonButton>
-            <DisabledReasonButton
-              size="xs"
-              variant="outline"
-              disabled={busy || notConflicted || sideRefusal !== null}
-              reason={notConflicted ? NOT_CONFLICTED_COPY : sideRefusal}
-              onClick={() => acceptAll("theirs")}
-            >
-              Accept all incoming
-            </DisabledReasonButton>
-            {offersAi && (
-              // This view's OWN repoPath scopes the walk — the main repo on the
-              // Changes tab, the hidden worktree in a PR takeover.
-              <DisabledReasonButton
-                size="xs"
-                disabled={busy || notConflicted || workingUndecodable}
-                reason={aiHeldReason}
-                onClick={() => startResolveAi(path, repoPath)}
-              >
-                <SparkleIcon data-icon="inline-start" />
-                Resolve with AI
-              </DisabledReasonButton>
-            )}
-          </span>
+                <DisabledReasonButton
+                  size="xs"
+                  variant="outline"
+                  disabled={busy || notConflicted || sideRefusal !== null}
+                  reason={notConflicted ? NOT_CONFLICTED_COPY : sideRefusal}
+                  onClick={() => acceptAll("ours")}
+                >
+                  Accept all current
+                </DisabledReasonButton>
+                <DisabledReasonButton
+                  size="xs"
+                  variant="outline"
+                  disabled={busy || notConflicted || sideRefusal !== null}
+                  reason={notConflicted ? NOT_CONFLICTED_COPY : sideRefusal}
+                  onClick={() => acceptAll("theirs")}
+                >
+                  Accept all incoming
+                </DisabledReasonButton>
+                {offersAi && (
+                  // This view's OWN repoPath scopes the walk — the main repo on the
+                  // Changes tab, the hidden worktree in a PR takeover.
+                  <DisabledReasonButton
+                    size="xs"
+                    disabled={
+                      busy || notConflicted || workingUndecodable || aiTooLarge
+                    }
+                    reason={aiHeldReason}
+                    onClick={() => startResolveAi(path, repoPath)}
+                  >
+                    <SparkleIcon data-icon="inline-start" />
+                    Resolve with AI
+                  </DisabledReasonButton>
+                )}
+              </span>
+            </>
+          )}
         </div>
       </div>
 
@@ -1129,25 +1571,29 @@ export function ConflictFileView({
             Reading the conflict…
           </p>
         ) : file.isError ? (
-          <p className="p-4 text-xs text-muted-foreground">{readErrorBody}</p>
+          readErrorView
         ) : segments === null ? (
           <ConflictFallback
             path={path}
-            sides={file.data}
-            // Non-null on this branch: it's the same data + `segments === null`
-            // + not-error condition `arm` was computed under.
+            // Both non-null on this branch: a held read that is neither pending
+            // nor failed has landed data, and it's the same data +
+            // `segments === null` + not-error condition `arm` was computed under.
+            sides={file.data as ConflictSides}
             arm={arm as FallbackArm}
             busy={busy}
+            busyReason={busyReason}
             onMarkResolved={markResolved}
+            plain={plainCode}
           />
         ) : (
           segments.map((seg, idx) => {
             if (seg.kind === "context") {
               return seg.text === "" ? null : (
                 <HighlightedCode
-                  key={`ctx-${idx}`}
+                  key={keys[idx]}
                   path={path}
                   content={seg.text}
+                  plain={plainCode}
                   className="px-3 py-1"
                 />
               );
@@ -1155,14 +1601,12 @@ export function ConflictFileView({
             // Non-context segments always have an ordinal (asserted non-null).
             const index = conflictOrdinals[idx] as number;
             return (
-              <div
-                key={`conflict-${idx}`}
-                className="border-y border-warning/40"
-              >
-                {/* Focusable by its conflict ordinal: segment keys shift after
-                    an accept, so a landing finds its region by this. Named by
-                    its label, so a landing announces which conflict it is; the
-                    accepts wrap under the label when narrow. */}
+              <div key={keys[idx]} className="border-y border-warning/40">
+                {/* Focusable by its conflict ordinal: segment keys follow
+                    content, not place, so a landing finds its region by
+                    this. Named by its label, so a landing announces which
+                    conflict it is; the accepts wrap under the label when
+                    narrow. */}
                 <div
                   role="group"
                   aria-labelledby={`${labelIdBase}-conflict-${index}`}
@@ -1213,6 +1657,7 @@ export function ConflictFileView({
                   <HighlightedCode
                     path={path}
                     content={seg.current || " "}
+                    plain={plainCode}
                     className="px-3 py-1"
                   />
                 </div>
@@ -1224,6 +1669,7 @@ export function ConflictFileView({
                   <HighlightedCode
                     path={path}
                     content={seg.incoming || " "}
+                    plain={plainCode}
                     className="px-3 py-1"
                   />
                 </div>

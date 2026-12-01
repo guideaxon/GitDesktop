@@ -24,8 +24,16 @@ import {
   TreeStructureIcon,
   WarningCircleIcon,
 } from "@phosphor-icons/react";
+import { useQueryClient } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { lazy, Suspense, useEffect, useEffectEvent, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
@@ -52,6 +60,7 @@ import { RepoAutomationsDialog } from "@/features/automations/RepoAutomationsDia
 import { BranchRulesDialog } from "@/features/branch-rules/BranchRulesDialog";
 import { HooksDialog } from "@/features/hooks/HooksDialog";
 import { RepoJiraDialog } from "@/features/issues/RepoJiraDialog";
+import { useAddUpstreamOffer } from "@/features/pulls/AddUpstreamOffer";
 // Type-only, so the chunk stays split; `typeof` queries on these bindings are
 // type-space only and legal — value-position use is what `import type` forbids.
 import type {
@@ -65,9 +74,11 @@ import {
   effectiveActions,
 } from "@/lib/automations/types";
 import { copyText } from "@/lib/clipboard";
+import { composedErrorPresentation } from "@/lib/error-summary";
 import { isRateLimitError } from "@/lib/forge-backoff";
 import {
   forgeRepoUrl,
+  gitFetchRemote,
   openInTerminal,
   openWithDefault,
   openWithProgram,
@@ -77,6 +88,7 @@ import {
   EMPTY_NAMESPACES,
   forgeFeatureReady,
   forgeSupports,
+  repoKeys,
   useForgeOwnedNamespaces,
   useForgeStatus,
   useForkRepo,
@@ -87,6 +99,7 @@ import {
   useRepoStatus,
   useSetRepoStar,
 } from "@/lib/git/queries";
+import { isLocalRepoQuery } from "@/lib/git/queries/local-query-filter";
 import { knownProvider, providerLabel } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useJiraLink } from "@/lib/jira/queries";
@@ -103,9 +116,9 @@ import { useRepoLens } from "@/lib/repo-lens/queries";
 import type { RecentRepo } from "@/lib/settings/api";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
-import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
+import { errorToastAction, toastError } from "@/lib/toast";
 import { RemoteUrlDialog } from "./RemoteUrlDialog";
 import { RemoveRepoDialog, RepoAliasDialog } from "./RepoDialogs";
 import { RepoSettingsDialogFallback } from "./RepoSettingsDialogFallback";
@@ -159,6 +172,7 @@ const STAR_FAILED_ITEM_REASON = "couldn't check";
 
 export function RepositoryMenu({ repoPath }: { repoPath: string }) {
   const gh = useForgeStatus(repoPath);
+  const forkIntentLabelId = useId();
   const settings = useSettings();
   // Automations are paused while AI features are hidden, so every way into the
   // per-repo grid goes with them — an editable rule that can't run misleads.
@@ -238,9 +252,9 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
   const [hooksOpen, setHooksOpen] = useState(false);
   // null = closed; the mode doubles as the open flag so the palette's add action
   // can land on the form even while the manager is already open.
-  const [submodulesMode, setSubmodulesMode] = useState<"list" | "add" | null>(
-    null,
-  );
+  const [submodulesMode, setSubmodulesMode] = useState<
+    "list" | "add" | "choose" | null
+  >(null);
   const [worktreesOpen, setWorktreesOpen] = useState(false);
   const [forkOpen, setForkOpen] = useState(false);
   const [forkIntent, setForkIntent] = useState<"contribute" | "own">(
@@ -386,6 +400,42 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
     // prompt refuses rather than removing another repo's upstream.
     if (refuseIfSwitched(removeIn, "nothing was removed")) return;
     await removeUpstream.remove();
+  }
+  // The palette run has no card or row to vanish on success, so it says so,
+  // naming the repo it landed in once the user has left it; a failed add toasts
+  // from the hook. Compare lists only fetched refs and stops offering the add
+  // once the remote exists, so this run fetches the new remote itself.
+  const upstreamOffer = useAddUpstreamOffer(repoPath);
+  const queryClient = useQueryClient();
+  async function addUpstreamFromPalette() {
+    const addIn = repoPath;
+    const { ok } = await upstreamOffer.addUpstream();
+    if (!ok) return;
+    toast.success(`Upstream remote added${landedIn(addIn).away}`);
+    await fetchAddedUpstream(addIn);
+  }
+  // Nothing else fetches upstream later (a plain fetch, auto-fetch included,
+  // reads only the default remote), so a failure offers its own Retry; Details
+  // rides the cancel slot.
+  async function fetchAddedUpstream(addIn: string) {
+    try {
+      await gitFetchRemote(addIn, "upstream");
+    } catch (e) {
+      const title = `Added the upstream remote${landedIn(addIn).away}, but couldn't fetch it`;
+      toast.error(title, {
+        duration: 8000,
+        action: {
+          label: "Retry",
+          onClick: () => void fetchAddedUpstream(addIn),
+        },
+        cancel: errorToastAction(composedErrorPresentation(title, [e])),
+      });
+    } finally {
+      void queryClient.invalidateQueries({
+        queryKey: repoKeys.all(addIn),
+        predicate: isLocalRepoQuery,
+      });
+    }
   }
 
   // Every route opens through here, so the render path is captured once per
@@ -578,6 +628,7 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
   useHotkeyAction("git-hooks", () => setHooksOpen(true));
   useHotkeyAction("submodules", () => setSubmodulesMode("list"));
   useHotkeyAction("add-submodule", () => setSubmodulesMode("add"));
+  useHotkeyAction("choose-submodule-commit", () => setSubmodulesMode("choose"));
   useHotkeyAction("worktrees", () => setWorktreesOpen(true));
   useHotkeyAction(
     "star-repository",
@@ -589,6 +640,11 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
     "remove-upstream-remote",
     () => void confirmRemoveUpstream(),
     hasUpstream,
+  );
+  useHotkeyAction(
+    "add-upstream-remote",
+    () => void addUpstreamFromPalette(),
+    upstreamOffer.canOffer && !upstreamOffer.pending,
   );
   useHotkeyAction("repo-alias", () => setAliasTarget(repoEntry));
   useHotkeyAction("copy-repo-path", () =>
@@ -947,8 +1003,11 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
-            <p className="text-xs font-medium">I'll be using this fork…</p>
+            <p id={forkIntentLabelId} className="text-xs font-medium">
+              I'll be using this fork…
+            </p>
             <RadioGroup
+              aria-labelledby={forkIntentLabelId}
               value={forkIntent}
               onValueChange={(v) => setForkIntent(v as "contribute" | "own")}
             >

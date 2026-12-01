@@ -41,7 +41,7 @@ use crate::git::runner::{
 };
 use crate::state::AppState;
 
-/// The basename prefix every update mint carries (`branches.rs::update_worktree_path`).
+/// The basename prefix every update mint carries (`branches/update.rs::update_worktree_path`).
 /// It is the NAME filter for every claim and must never widen — the same root holds the
 /// user's `gd/session/*` agent worktrees. It is only the first gate: a claim also has to
 /// pass the root-scope check, the lock probe, and (for the markerless shape) the age
@@ -160,7 +160,7 @@ impl MarkerRoots {
 }
 
 /// The roots this module works in. Every entry point — and the mint in
-/// `branches.rs::update_worktree_path` — resolves through here, so a test can point the
+/// `branches/update.rs::update_worktree_path` — resolves through here, so a test can point the
 /// whole module at a temp directory.
 ///
 /// Outside tests the primary root hashes [`crate::git::repo::repo_identity`]'s output,
@@ -208,7 +208,7 @@ pub(crate) async fn roots_for(repo_path: &str) -> AppResult<MarkerRoots> {
 
 /// [`roots_for`] with the identity served from AppState's lock-key cache — for
 /// guard and claim sites that run in bulk (branch cleanup deletes one branch per
-/// call). The MINT (`branches.rs::update_worktree_path` via [`root_for`]) stays on
+/// call). The MINT (`branches/update.rs::update_worktree_path` via [`root_for`]) stays on
 /// the uncached resolver: a checkout must never be placed under a stale root.
 /// Identity errors propagate to each caller's advisory or mint policy.
 ///
@@ -770,7 +770,7 @@ pub(crate) async fn sweep_orphaned_update_worktrees(state: &AppState, repo_path:
 
 /// The sweep body. The caller MUST already hold the repo's worktree-admin domain —
 /// `run_git_worktree_admin` would re-acquire it and deadlock, so the runners here are
-/// the lock-free ones, exactly as `branches.rs::remove_tmp_worktree` does.
+/// the lock-free ones, exactly as `branches/update.rs::remove_tmp_worktree` does.
 async fn sweep_update_orphans_locked(repo_path: &str) {
     let Ok(roots) = roots_for(repo_path).await else {
         return;
@@ -944,7 +944,7 @@ fn stem_age(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::runner::run_git;
+    use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
 
     fn temp_root(tag: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::Builder::new()
@@ -1093,7 +1093,7 @@ mod tests {
     }
 
     async fn git(repo: &str, args: &[&str]) -> String {
-        run_git(Some(repo), args, DEFAULT_TIMEOUT)
+        run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy()
@@ -1383,10 +1383,14 @@ mod tests {
         .await;
         write_released_marker(&root, "gd-update-crashed", "feature");
         assert!(
-            run_git_raw(Some(&repo_s), &["branch", "-D", "feature"], DEFAULT_TIMEOUT)
-                .await
-                .unwrap()
-                .code
+            run_git_raw(
+                Some(&repo_s),
+                &["branch", "-D", "feature"],
+                TEST_GIT_HANG_GUARD
+            )
+            .await
+            .unwrap()
+            .code
                 != 0,
             "the fixture must reproduce the branch hold"
         );
@@ -1429,10 +1433,14 @@ mod tests {
             "and its admin entry is pruned"
         );
         assert_eq!(
-            run_git_raw(Some(&repo_s), &["branch", "-D", "feature"], DEFAULT_TIMEOUT)
-                .await
-                .unwrap()
-                .code,
+            run_git_raw(
+                Some(&repo_s),
+                &["branch", "-D", "feature"],
+                TEST_GIT_HANG_GUARD
+            )
+            .await
+            .unwrap()
+            .code,
             0,
             "the branch the orphan was holding is free again"
         );
@@ -1525,11 +1533,15 @@ mod tests {
             "an un-overridden test must never resolve the real worktree root"
         );
         let state = AppState::default();
-        assert!(refuse_if_branch_updating(&state, "C:/repos/app", "feature").await.is_ok());
-        assert!(refuse_if_any_updating(&state, "C:/repos/app").await.is_ok());
-        assert!(refuse_if_branch_updating_no_heal(&state, "C:/repos/app", "feature")
+        assert!(refuse_if_branch_updating(&state, "C:/repos/app", "feature")
             .await
             .is_ok());
+        assert!(refuse_if_any_updating(&state, "C:/repos/app").await.is_ok());
+        assert!(
+            refuse_if_branch_updating_no_heal(&state, "C:/repos/app", "feature")
+                .await
+                .is_ok()
+        );
     }
 
     /// The cached variant resolves through the SAME test seam, so every guard test in

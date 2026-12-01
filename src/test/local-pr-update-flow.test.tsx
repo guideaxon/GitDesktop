@@ -1,0 +1,2244 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { toast } from "sonner";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { LocalPrView } from "@/features/pulls/LocalPrView";
+import { sharedBranchRulesOptions } from "@/lib/branch-rules/queries";
+import {
+  loadBranchRules,
+  loadSharedBranchRules,
+} from "@/lib/branch-rules/store";
+import { EMPTY_BRANCH_RULES } from "@/lib/branch-rules/types";
+import { presentError } from "@/lib/error-summary";
+import {
+  gitAbortLocalPrMerge,
+  gitCompareBranches,
+  gitConflictPreview,
+  gitDefaultBranch,
+  gitDiscardLocalPrUpdate,
+  gitMergeAutostash,
+  gitMergeLocalPr,
+  gitStatus,
+  gitUpdateBranchFrom,
+  gitUpdateLocalPrHead,
+  type LocalPrMergeAbortOutcome,
+  type LocalPrMergeOutcome,
+  type LocalPrUpdateOutcome,
+} from "@/lib/git/api";
+import {
+  alreadyMergedUnrecordedNote,
+  BRANCH_PUSH_ACTIVE_MESSAGE,
+  BRANCH_PUSH_ELSEWHERE_MESSAGE,
+  conflictPreviewKey,
+  MERGE_LANDED_UNRECORDED_NOTE,
+  MERGE_UPDATE_ABORT_FAILED_NOTE,
+  MERGE_UPDATE_UNFINISHED_MESSAGE,
+  repoKeys,
+  useMergeLocalPr,
+  usePush,
+} from "@/lib/git/queries";
+import { repoIdentityQueryOptions } from "@/lib/git/repo-identity-query";
+import type {
+  BranchComparison,
+  CommitSummary,
+  MergePreview,
+  RepoStatus,
+} from "@/lib/git/types";
+import { dispatchAction } from "@/lib/hotkeys/hotkeys";
+import { ACT_PENDING_REASON } from "@/lib/offline-writes";
+import {
+  type LocalPr,
+  listLocalPrs,
+  type PendingUpdate,
+  updateLocalPr,
+} from "@/lib/pulls/local";
+import { localPrKey } from "@/lib/pulls/queries";
+import { loadSettings } from "@/lib/settings/api";
+import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useConfirm } from "@/lib/stores/confirm";
+import { useUiStore } from "@/lib/stores/ui";
+import { toastError, toastErrorWithNote } from "@/lib/toast";
+import { unmockedCommands } from "./setup";
+
+vi.mock("sonner", () => ({
+  toast: {
+    info: vi.fn(),
+    success: vi.fn(),
+    warning: vi.fn(),
+    error: vi.fn(),
+    message: vi.fn(),
+  },
+}));
+vi.mock("@/lib/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/toast")>()),
+  toastError: vi.fn(),
+  toastErrorWithNote: vi.fn(),
+}));
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: vi.fn(),
+}));
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitConflictPreview: vi.fn(),
+  gitCompareBranches: vi.fn(),
+  gitDefaultBranch: vi.fn(),
+  gitStatus: vi.fn(),
+  gitUpdateLocalPrHead: vi.fn(),
+  gitDiscardLocalPrUpdate: vi.fn(),
+  gitMergeLocalPr: vi.fn(),
+  gitAbortLocalPrMerge: vi.fn(),
+  gitUpdateBranchFrom: vi.fn(),
+  gitMergeAutostash: vi.fn(),
+  gitBranchDiffFiles: vi.fn(async () => []),
+  // The Files tab's fork-point read and the Review tab's key read.
+  gitMergeBase: vi.fn(() => new Promise(() => undefined)),
+  getSecret: vi.fn(async () => null),
+  // The closed Promote dialog's Keep local read; never answered.
+  gitBranches: vi.fn(() => new Promise(() => undefined)),
+  // The forge probe never answers: a local PR needs none of it.
+  forgeStatus: vi.fn(() => new Promise(() => undefined)),
+  // A push started by PushHarness stays pending for the whole test.
+  gitPush: vi.fn(() => new Promise(() => undefined)),
+}));
+// usePush keys on the repository identity; it answers without a backend.
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  // C:/repo-wt is another worktree of the same repository.
+  peekRepoIdentity: (path: string) =>
+    path === "C:/repo" || path === "C:/repo-wt" ? "C:/repo/.git" : undefined,
+  repoIdentityStrict: (path: string) =>
+    path === "C:/repo" || path === "C:/repo-wt"
+      ? Promise.resolve("C:/repo/.git")
+      : new Promise<string>(() => undefined),
+}));
+// Publish renders only for a forge that can open pull requests; the probe above
+// never answers, so this one capability is answered here.
+vi.mock("@/lib/git/queries", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/git/queries")>();
+  return {
+    ...actual,
+    forgeFeatureReady: (...args: Parameters<typeof actual.forgeFeatureReady>) =>
+      args[1] === "mrCreate" || actual.forgeFeatureReady(...args),
+  };
+});
+// Plugin-store reads bypass the rejecting transport, so each is mocked here.
+vi.mock("@/lib/pulls/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  listLocalPrs: vi.fn(),
+  updateLocalPr: vi.fn(),
+}));
+vi.mock("@/lib/branch-rules/store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/branch-rules/store")>()),
+  loadBranchRules: vi.fn(),
+  loadSharedBranchRules: vi.fn(),
+}));
+// The real ResolveConflictsView renders; only its per-file editors are stubbed.
+vi.mock("@/features/repository/ConflictFileView", () => ({
+  ConflictFileView: () => <p>file editor</p>,
+}));
+vi.mock("@/features/repository/ConflictResolveView", () => ({
+  ConflictResolveView: () => <p>ai editor</p>,
+}));
+
+const REPO = "C:/repo";
+/** Another checkout of the repository, where a paused merge's journal entry is filed. */
+const JOURNAL_REPO = "C:/repo-main";
+const DISCARDED: LocalPrMergeAbortOutcome = { removed: true, closed: true };
+const OTHER_REPO = "C:/other";
+const WT = "C:/data/gd-resolve-0123456789ab";
+const HEADER = "Merging main into feat. Finishing updates feat.";
+const PREPARING = "Preparing to resolve conflicts…";
+const UNFINISHED = "Finish or discard the unfinished conflict resolution first";
+const RESUME = "An unfinished conflict resolution exists for this PR.";
+const DIRTY = "Commit or stash your changes to update the current branch";
+const CONFLICTS_TOAST =
+  "Updating feat from main has conflicts — resolve them to finish";
+
+const commit = (i: number) =>
+  ({
+    hash: `c${i}`,
+    subject: `commit ${i}`,
+    author: "me",
+    date: "2026-01-01T00:00:00Z",
+  }) as unknown as CommitSummary;
+
+const behindBy = (n: number): BranchComparison => ({
+  ahead: [],
+  behind: Array.from({ length: n }, (_, i) => commit(i)),
+});
+
+const preview = (
+  status: MergePreview["status"],
+  conflicts: string[] = [],
+): MergePreview => ({ status, conflicts });
+
+const UPDATE: PendingUpdate = {
+  base: "main",
+  head: "feat",
+  worktreePath: WT,
+  worktreeId: "0123456789ab",
+  opId: "op-1",
+  journalRepo: REPO,
+  startedAt: "2026-01-01T00:00:00Z",
+};
+
+const conflictsOutcome: LocalPrUpdateOutcome = {
+  status: "conflicts",
+  conflicts: ["src/a.ts"],
+  headTip: "abc1234",
+  worktreePath: WT,
+  worktreeId: "0123456789ab",
+  opId: "op-1",
+  journalRepo: REPO,
+};
+const updatedOutcome: LocalPrUpdateOutcome = {
+  status: "updated",
+  conflicts: [],
+  headTip: "def5678",
+  worktreePath: null,
+  worktreeId: null,
+  opId: "op-1",
+  journalRepo: REPO,
+};
+
+function makePr(over: Partial<LocalPr> = {}): LocalPr {
+  return {
+    id: "a",
+    title: "PR A",
+    body: "",
+    base: "main",
+    head: "feat",
+    status: "open",
+    approved: false,
+    labels: [],
+    comments: [],
+    createdAt: "2026-01-01T00:00:00Z",
+    ...over,
+  };
+}
+
+function statusOn(branch: string, dirty: boolean): RepoStatus {
+  return {
+    branch: { name: branch },
+    entries: dirty
+      ? [{ path: "a.txt", staged: null, unstaged: "modified" }]
+      : [],
+  } as unknown as RepoStatus;
+}
+const worktreeStatus = {
+  branch: null,
+  entries: [{ path: "src/a.ts", staged: null, unstaged: "conflicted" }],
+} as unknown as RepoStatus;
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((r, j) => {
+    resolve = r;
+    reject = j;
+  });
+  return { promise, resolve, reject };
+}
+
+let records: LocalPr[] = [];
+let repoStatus: RepoStatus = statusOn("main", false);
+
+function select(id: string) {
+  act(() => useUiStore.setState({ selectedPr: { kind: "local", id } }));
+}
+
+function renderView(id = "a") {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const ui = (pid: string, repo: string) => (
+    <QueryClientProvider client={client}>
+      <LocalPrView repoPath={repo} id={pid} />
+    </QueryClientProvider>
+  );
+  select(id);
+  const result = render(ui(id, REPO));
+  return {
+    ...result,
+    client,
+    showPr: (pid: string) => {
+      select(pid);
+      result.rerender(ui(pid, REPO));
+    },
+    showRepo: (repo: string) => result.rerender(ui(id, repo)),
+    /** Unmounts the view and mounts it again over the same cache, as a local ->
+     *  remote -> local hop does. */
+    remount: () => {
+      result.rerender(<QueryClientProvider client={client} />);
+      result.rerender(ui(id, REPO));
+    },
+    /** The list re-read a second window or a refocus would bring. */
+    arrive: async (next: LocalPr[]) => {
+      records = next;
+      await act(() => client.invalidateQueries({ queryKey: localPrKey(REPO) }));
+    },
+  };
+}
+
+const settle = () => act(() => new Promise((r) => setTimeout(r, 30)));
+
+function strip(): HTMLElement | null {
+  const next = document.querySelector("header")?.nextElementSibling;
+  return next instanceof HTMLElement && next.getAttribute("tabindex") === "-1"
+    ? next
+    : null;
+}
+
+async function findStrip(text: string | RegExp) {
+  await waitFor(() => {
+    const s = strip();
+    expect(s).not.toBeNull();
+    if (typeof text === "string") expect(s).toHaveTextContent(text);
+    else expect(s?.textContent).toMatch(text);
+  });
+  return strip() as HTMLElement;
+}
+
+const stripButton = (name: string | RegExp) =>
+  within(strip() as HTMLElement).getByRole("button", { name });
+
+const footerButtons = () => [
+  screen.getByRole("button", { name: "Merge" }),
+  screen.getByRole("button", { name: "Close" }),
+  screen.getByRole("button", { name: /^Publish to/ }),
+];
+
+/** The merge dialog's confirm, labelled with the strategy it runs. */
+async function mergeConfirm(label = "Create a merge commit") {
+  const dialog = await screen.findByRole("dialog");
+  return within(dialog).getByRole("button", { name: label });
+}
+
+const realAsk = useConfirm.getState().ask;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  records = [makePr()];
+  repoStatus = statusOn("main", false);
+  useUiStore.setState({ repoPath: REPO, selectedPr: null });
+  vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+  vi.mocked(listLocalPrs).mockImplementation(async (repo) =>
+    repo === REPO ? records : [],
+  );
+  vi.mocked(updateLocalPr).mockImplementation(async (_repo, id, mutate) => {
+    records = records.map((p) => (p.id === id ? mutate(p) : p));
+    return records.find((p) => p.id === id) as LocalPr;
+  });
+  vi.mocked(loadBranchRules).mockResolvedValue(EMPTY_BRANCH_RULES);
+  vi.mocked(loadSharedBranchRules).mockResolvedValue(EMPTY_BRANCH_RULES);
+  vi.mocked(gitConflictPreview).mockResolvedValue(
+    preview("conflict", ["src/a.ts"]),
+  );
+  vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(2));
+  vi.mocked(gitDefaultBranch).mockResolvedValue("main");
+  vi.mocked(gitStatus).mockImplementation(async (path) =>
+    path === WT ? worktreeStatus : repoStatus,
+  );
+  vi.mocked(gitUpdateLocalPrHead).mockReturnValue(new Promise(() => undefined));
+  vi.mocked(gitUpdateBranchFrom).mockReturnValue(new Promise(() => undefined));
+  vi.mocked(gitMergeAutostash).mockReturnValue(new Promise(() => undefined));
+});
+
+afterEach(() => {
+  useConfirm.setState({ ask: realAsk });
+});
+
+afterAll(() => expect(unmockedCommands).toEqual([]));
+
+/** One usePush binding per file: the usePush scan reads a second `const push`
+ *  as a use of the first. */
+function PushHarness({
+  branch,
+  path,
+}: {
+  branch: "feat" | "other" | "main";
+  path: string;
+}) {
+  const push = usePush(path);
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        if (branch === "feat")
+          void push.mutateAsync({ setUpstream: false, branch: "feat" });
+        else if (branch === "main")
+          void push.mutateAsync({ setUpstream: false, branch: "main" });
+        else void push.mutateAsync({ setUpstream: false, branch: "other" });
+      }}
+    >
+      start {branch} in {path}
+    </button>
+  );
+}
+
+/** Starts a push of `branch` from `path` (the view's checkout by default) in
+ *  the view's own cache, left pending. */
+async function startPush(
+  client: QueryClient,
+  branch: "feat" | "other" | "main",
+  path = REPO,
+) {
+  render(
+    <QueryClientProvider client={client}>
+      <PushHarness branch={branch} path={path} />
+    </QueryClientProvider>,
+  );
+  // The identity must land first: a push filed without it is path-keyed.
+  await waitFor(() =>
+    expect(
+      client.getQueryData(repoIdentityQueryOptions(path).queryKey),
+    ).toBeDefined(),
+  );
+  await userEvent.click(
+    screen.getByRole("button", { name: `start ${branch} in ${path}` }),
+  );
+  await waitFor(() =>
+    expect(
+      client.getMutationCache().findAll({ status: "pending" }),
+    ).toHaveLength(1),
+  );
+}
+
+describe("LocalPrView: Update branch while a push runs", () => {
+  async function offerUpdate(current: string | RepoStatus) {
+    repoStatus =
+      typeof current === "string" ? statusOn(current, false) : current;
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(3));
+    const view = renderView();
+    await findStrip("This branch is 3 commits behind main.");
+    await settle();
+    return view;
+  }
+
+  it("a push of the head holds the update", async () => {
+    const view = await offerUpdate("main");
+    await startPush(view.client, "feat");
+    await userEvent.click(stripButton("Update branch"));
+    expect(toast.info).toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE);
+    expect(gitUpdateBranchFrom).not.toHaveBeenCalled();
+  });
+
+  it("an unrelated push holds an in-place update of the current head", async () => {
+    const view = await offerUpdate("feat");
+    await startPush(view.client, "other");
+    await userEvent.click(stripButton("Update branch"));
+    expect(toast.info).toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE);
+    expect(gitUpdateBranchFrom).not.toHaveBeenCalled();
+  });
+
+  it("an unrelated push leaves a head that isn't checked out free", async () => {
+    const view = await offerUpdate("main");
+    await startPush(view.client, "other");
+    await userEvent.click(stripButton("Update branch"));
+    await waitFor(() =>
+      expect(gitUpdateBranchFrom).toHaveBeenCalledWith(REPO, "feat", "main"),
+    );
+    expect(toast.info).not.toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE);
+  });
+
+  it("an unread status holds the update while any push runs", async () => {
+    vi.mocked(gitStatus).mockImplementation((path) =>
+      path === WT
+        ? Promise.resolve(worktreeStatus)
+        : new Promise<RepoStatus>(() => undefined),
+    );
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(3));
+    const view = renderView();
+    await findStrip("This branch is 3 commits behind main.");
+    await settle();
+    await startPush(view.client, "other");
+    await userEvent.click(stripButton("Update branch"));
+    expect(toast.info).toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE);
+    expect(gitUpdateBranchFrom).not.toHaveBeenCalled();
+  });
+
+  it("a detached HEAD leaves the update free while another branch pushes", async () => {
+    const view = await offerUpdate({
+      branch: { name: null, detached: true },
+      entries: [],
+    } as unknown as RepoStatus);
+    await startPush(view.client, "other");
+    await userEvent.click(stripButton("Update branch"));
+    await waitFor(() =>
+      expect(gitUpdateBranchFrom).toHaveBeenCalledWith(REPO, "feat", "main"),
+    );
+    expect(toast.info).not.toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE);
+  });
+});
+
+describe("LocalPrView: Merge while the base pushes", () => {
+  for (const [where, path, message] of [
+    ["this checkout", REPO, BRANCH_PUSH_ACTIVE_MESSAGE],
+    ["another worktree", "C:/repo-wt", BRANCH_PUSH_ELSEWHERE_MESSAGE],
+  ] as const)
+    it(`a push of the base in ${where} refuses the merge`, async () => {
+      const user = userEvent.setup();
+      records = [makePr({ approved: true })];
+      const view = renderView();
+      await findStrip(/will conflict/);
+      await startPush(view.client, "main", path);
+      await user.click(screen.getByRole("button", { name: "Merge" }));
+      await user.click(
+        await screen.findByRole("menuitem", { name: "Create a merge commit" }),
+      );
+      await user.click(await mergeConfirm());
+      await waitFor(() => expect(toast.info).toHaveBeenCalledWith(message));
+      expect(gitMergeLocalPr).not.toHaveBeenCalled();
+      expect(screen.getByRole("dialog")).toHaveAttribute("data-open");
+    });
+
+  it("a push of the head leaves the merge free", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitMergeLocalPr).mockReturnValue(new Promise(() => undefined));
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await startPush(view.client, "feat");
+    await user.click(screen.getByRole("button", { name: "Merge" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Create a merge commit" }),
+    );
+    await user.click(await mergeConfirm());
+    await waitFor(() => expect(gitMergeLocalPr).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe("LocalPrView: Update branch reports its outcome", () => {
+  it.each([
+    ["up-to-date", "feat is already up to date with main"],
+    ["merge", "Updated feat from main"],
+  ] as const)("a %s outcome toasts %j", async (outcome, message) => {
+    vi.mocked(gitUpdateBranchFrom).mockResolvedValue({ outcome, holder: null });
+    repoStatus = statusOn("feat", false);
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(3));
+    renderView();
+    await findStrip("This branch is 3 commits behind main.");
+    await settle();
+    await userEvent.click(stripButton("Update branch"));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(message));
+  });
+});
+
+describe("LocalPrView: resolving conflicts before approval", () => {
+  it("Resolve conflicts starts once and holds the PR's other actions while preparing", async () => {
+    const user = userEvent.setup();
+    renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await user.click(stripButton("Resolve conflicts"));
+    expect(gitUpdateLocalPrHead).toHaveBeenCalledWith(REPO, "main", "feat");
+    await waitFor(() =>
+      expect(stripButton("Preparing…")).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      ),
+    );
+    for (const b of footerButtons()) {
+      expect(b).toHaveAttribute("aria-disabled", "true");
+      expect(b).toHaveAccessibleDescription(PREPARING);
+    }
+    await user.click(stripButton("Preparing…"));
+    act(() => void dispatchAction("pr-resolve-conflicts"));
+    await settle();
+    expect(gitUpdateLocalPrHead).toHaveBeenCalledTimes(1);
+  });
+
+  it("a conflicted start opens the editor once the list shows it, focus on the sink", async () => {
+    const user = userEvent.setup();
+    const command = deferred<LocalPrUpdateOutcome>();
+    vi.mocked(gitUpdateLocalPrHead).mockReturnValue(command.promise);
+    renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    const listRead = deferred<LocalPr[]>();
+    await user.click(stripButton("Resolve conflicts"));
+    vi.mocked(listLocalPrs).mockReturnValueOnce(listRead.promise);
+    await act(async () => command.resolve(conflictsOutcome));
+    await settle();
+    // The record is written, but the list on screen has not re-read it yet, so
+    // the start is still pending.
+    expect(toast.warning).not.toHaveBeenCalled();
+    expect(updateLocalPr).toHaveBeenCalledTimes(1);
+    expect(stripButton("Preparing…")).toHaveAttribute("aria-disabled", "true");
+    await user.click(stripButton("Preparing…"));
+    expect(gitUpdateLocalPrHead).toHaveBeenCalledTimes(1);
+    await act(async () => listRead.resolve(records));
+    await screen.findByText(/Finishing updates/);
+    expect(toast.warning).toHaveBeenCalledWith(CONFLICTS_TOAST);
+    expect(screen.getByText(/Finishing updates/)).toHaveTextContent(HEADER);
+    expect(strip()).toBeNull();
+    expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Merge" })).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toHaveAccessibleName("Conflict editor");
+  });
+
+  it("a record that lands while the start is pending holds Discard and Continue", async () => {
+    const user = userEvent.setup();
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await user.click(stripButton("Resolve conflicts"));
+    await view.arrive([makePr({ pendingUpdate: { ...UPDATE } })]);
+    await findStrip(RESUME);
+    for (const name of ["Discard", "Continue resolving"]) {
+      expect(stripButton(name)).toHaveAttribute("aria-disabled", "true");
+      expect(stripButton(name)).toHaveAccessibleDescription(PREPARING);
+    }
+  });
+
+  it("a clean start updates in place and holds the strip until its reads answer", async () => {
+    const user = userEvent.setup();
+    const command = deferred<LocalPrUpdateOutcome>();
+    vi.mocked(gitUpdateLocalPrHead).mockReturnValue(command.promise);
+    records = [makePr({ approved: true })];
+    renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await user.click(stripButton("Resolve conflicts"));
+    const previewRead = deferred<MergePreview>();
+    const compareRead = deferred<BranchComparison>();
+    const listRead = deferred<LocalPr[]>();
+    vi.mocked(gitConflictPreview).mockReturnValue(previewRead.promise);
+    vi.mocked(gitCompareBranches).mockReturnValue(compareRead.promise);
+    vi.mocked(listLocalPrs).mockReturnValueOnce(listRead.promise);
+    await act(async () => command.resolve(updatedOutcome));
+    await settle();
+    expect(records[0].approved).toBe(false);
+    // The preview and list re-reads are still out: the start has not settled.
+    expect(stripButton("Preparing…")).toHaveAttribute("aria-disabled", "true");
+    expect(toast.success).not.toHaveBeenCalled();
+    await act(async () => previewRead.resolve(preview("clean")));
+    await settle();
+    // The preview answered, but the list on screen has not: the start is still
+    // pending, so nothing in the strip is offered yet.
+    expect(listLocalPrs).toHaveBeenCalledTimes(2);
+    for (const b of within(strip() as HTMLElement).queryAllByRole("button"))
+      expect(b).toHaveAttribute("aria-disabled", "true");
+    expect(toast.success).not.toHaveBeenCalled();
+    await act(async () => listRead.resolve(records));
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        "Updated feat from main. Approval cleared because the branch changed.",
+      ),
+    );
+    // The comparison still holds the old head's answer: no stale "behind" offer.
+    const s = await findStrip("Updating feat from main…");
+    for (const b of within(s).queryAllByRole("button"))
+      expect(b).toHaveAttribute("aria-disabled", "true");
+    await act(async () => compareRead.resolve(behindBy(0)));
+    await findStrip("No conflicts with main.");
+    expect(screen.queryByText(/Finishing updates/)).toBeNull();
+  });
+
+  it("an unapproved clean start says nothing of approval", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(updatedOutcome);
+    renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(0));
+    await user.click(stripButton("Resolve conflicts"));
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith("Updated feat from main"),
+    );
+    await findStrip("No conflicts with main.");
+  });
+
+  it("a failed start toasts and leaves the strip offering Resolve again", async () => {
+    const user = userEvent.setup();
+    const err = new Error("Updating feat from main failed; feat is unchanged.");
+    vi.mocked(gitUpdateLocalPrHead).mockRejectedValue(err);
+    renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await user.click(stripButton("Resolve conflicts"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(err));
+    await settle();
+    expect(stripButton("Resolve conflicts")).not.toHaveAttribute(
+      "aria-disabled",
+    );
+    expect(strip()).toHaveTextContent(/will conflict/);
+    expect(updateLocalPr).not.toHaveBeenCalled();
+  });
+
+  it("a dirty checked-out head holds the start, but not Discard or Continue", async () => {
+    repoStatus = statusOn("feat", true);
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await waitFor(() =>
+      expect(stripButton("Resolve conflicts")).toHaveAccessibleDescription(
+        "Commit or stash your changes to update the current branch",
+      ),
+    );
+    expect(stripButton("Resolve conflicts")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    await view.arrive([makePr({ pendingUpdate: { ...UPDATE } })]);
+    await findStrip(RESUME);
+    for (const name of ["Discard", "Continue resolving"])
+      expect(stripButton(name)).not.toHaveAttribute("aria-disabled");
+  });
+
+  it("a promotion PR offers no start, yet an existing update stays dismissable", async () => {
+    records = [makePr({ base: "release", head: "main" })];
+    const view = renderView();
+    await findStrip(/Approve, then Merge to resolve the conflicts/);
+    await settle();
+    expect(
+      within(strip() as HTMLElement).queryByRole("button", {
+        name: "Resolve conflicts",
+      }),
+    ).toBeNull();
+    act(() => void dispatchAction("pr-resolve-conflicts"));
+    await settle();
+    expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
+    await view.arrive([
+      makePr({
+        base: "release",
+        head: "main",
+        pendingUpdate: { ...UPDATE, base: "release", head: "main" },
+      }),
+    ]);
+    await findStrip(RESUME);
+    expect(stripButton("Discard")).toBeInTheDocument();
+    expect(stripButton("Continue resolving")).toBeInTheDocument();
+  });
+
+  it("entering a PR with an unfinished update opens the editor", async () => {
+    records = [makePr({ pendingUpdate: { ...UPDATE } })];
+    renderView();
+    const sentence = await screen.findByText(/Finishing updates/);
+    expect(sentence).toHaveTextContent(HEADER);
+    expect(
+      screen.getByRole("button", { name: "Back to PR" }),
+    ).toBeInTheDocument();
+    expect(strip()).toBeNull();
+  });
+
+  it("a record that arrives on screen shows the resume arm; Continue opens the editor", async () => {
+    const user = userEvent.setup();
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await view.arrive([makePr({ pendingUpdate: { ...UPDATE } })]);
+    await findStrip(RESUME);
+    for (const b of footerButtons()) {
+      expect(b).toHaveAttribute("aria-disabled", "true");
+      expect(b).toHaveAccessibleDescription(UNFINISHED);
+    }
+    await user.click(stripButton("Continue resolving"));
+    expect((await screen.findByText(/Finishing updates/)).textContent).toBe(
+      HEADER,
+    );
+  });
+
+  it("a start that settles after a PR switch writes its own PR and opens nothing", async () => {
+    const command = deferred<LocalPrUpdateOutcome>();
+    vi.mocked(gitUpdateLocalPrHead).mockReturnValue(command.promise);
+    records = [makePr(), makePr({ id: "b", title: "PR B", head: "other" })];
+    const user = userEvent.setup();
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await user.click(stripButton("Resolve conflicts"));
+    view.showPr("b");
+    await screen.findByRole("heading", { name: /PR B/ });
+    await act(async () => command.resolve(conflictsOutcome));
+    await waitFor(() =>
+      expect(toast.warning).toHaveBeenCalledWith(CONFLICTS_TOAST),
+    );
+    expect(vi.mocked(updateLocalPr).mock.calls[0].slice(0, 2)).toEqual([
+      REPO,
+      "a",
+    ]);
+    await settle();
+    expect(records[0].pendingUpdate?.worktreeId).toBe("0123456789ab");
+    expect(screen.queryByText(/Finishing updates/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Close" })).toBeInTheDocument();
+    view.showPr("a");
+    expect((await screen.findByText(/Finishing updates/)).textContent).toBe(
+      HEADER,
+    );
+  });
+
+  it("a start that settles after a repository switch names that repository", async () => {
+    const command = deferred<LocalPrUpdateOutcome>();
+    vi.mocked(gitUpdateLocalPrHead).mockReturnValue(command.promise);
+    const user = userEvent.setup();
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await user.click(stripButton("Resolve conflicts"));
+    act(() => useUiStore.setState({ repoPath: OTHER_REPO }));
+    view.showRepo(OTHER_REPO);
+    await act(async () => command.resolve(conflictsOutcome));
+    await waitFor(() =>
+      expect(toast.warning).toHaveBeenCalledWith(
+        "Updating feat from main in repo has conflicts — resolve them to finish",
+      ),
+    );
+    expect(vi.mocked(updateLocalPr).mock.calls[0].slice(0, 2)).toEqual([
+      REPO,
+      "a",
+    ]);
+    expect(screen.queryByText(/Finishing updates/)).toBeNull();
+  });
+
+  it("a paused merge and an update exclude each other", async () => {
+    records = [
+      makePr({
+        approved: true,
+        pendingMerge: {
+          base: "main",
+          head: "feat",
+          strategy: "merge",
+          message: "m",
+          worktreePath: WT,
+          worktreeId: "0123456789ab",
+          opId: "op-m",
+          startedAt: "2026-01-01T00:00:00Z",
+        },
+      }),
+    ];
+    const merge = renderView();
+    await screen.findByText(/^Resolving conflicts/);
+    act(() => void dispatchAction("pr-resolve-conflicts"));
+    await settle();
+    expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
+    merge.unmount();
+
+    const user = userEvent.setup();
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await view.arrive([
+      makePr({ approved: true, pendingUpdate: { ...UPDATE } }),
+    ]);
+    await findStrip(RESUME);
+    const button = screen.getByRole("button", { name: "Merge" });
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAccessibleDescription(UNFINISHED);
+    await user.click(button);
+    await settle();
+    expect(
+      screen.queryByRole("menuitem", { name: "Create a merge commit" }),
+    ).toBeNull();
+    expect(gitMergeLocalPr).not.toHaveBeenCalled();
+  });
+
+  it("a merge that pauses after an update was recorded discards its own worktree", async () => {
+    const user = userEvent.setup();
+    const mergeWt = "C:/data/gd-resolve-fedcba987654";
+    const paused: LocalPrMergeOutcome = {
+      status: "conflicts",
+      conflicts: ["src/a.ts"],
+      baseTip: "abc1234",
+      worktreePath: mergeWt,
+      worktreeId: "fedcba987654",
+      opId: "op-m",
+      journalRepo: JOURNAL_REPO,
+    };
+    const run = deferred<LocalPrMergeOutcome>();
+    vi.mocked(gitMergeLocalPr).mockReturnValue(run.promise);
+    vi.mocked(gitAbortLocalPrMerge).mockResolvedValue(DISCARDED);
+    records = [makePr({ approved: true })];
+    renderView();
+    await findStrip(/will conflict/);
+    await user.click(screen.getByRole("button", { name: "Merge" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Create a merge commit" }),
+    );
+    await user.click(await mergeConfirm());
+    await waitFor(() => expect(gitMergeLocalPr).toHaveBeenCalledTimes(1));
+    // Another window records an update while the merge command runs.
+    records = [makePr({ approved: true, pendingUpdate: { ...UPDATE } })];
+    const recorded = records[0];
+    await act(async () => run.resolve(paused));
+    // Either ending toasts once: the refusal, or the paused merge's warning.
+    await waitFor(() =>
+      expect(
+        vi.mocked(toastError).mock.calls.length +
+          vi.mocked(toast.warning).mock.calls.length,
+      ).toBe(1),
+    );
+    expect(records[0]).toEqual(recorded);
+    expect(gitAbortLocalPrMerge).toHaveBeenCalledTimes(1);
+    expect(gitAbortLocalPrMerge).toHaveBeenCalledWith(
+      REPO,
+      mergeWt,
+      "op-m",
+      JOURNAL_REPO,
+    );
+    expect(toastError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: MERGE_UPDATE_UNFINISHED_MESSAGE }),
+    );
+    expect(toastErrorWithNote).not.toHaveBeenCalled();
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it("a refused paused merge whose abort fails says it is still there", async () => {
+    const user = userEvent.setup();
+    const mergeWt = "C:/data/gd-resolve-fedcba987654";
+    const paused: LocalPrMergeOutcome = {
+      status: "conflicts",
+      conflicts: ["src/a.ts"],
+      baseTip: "abc1234",
+      worktreePath: mergeWt,
+      worktreeId: "fedcba987654",
+      opId: "op-m",
+      journalRepo: JOURNAL_REPO,
+    };
+    const run = deferred<LocalPrMergeOutcome>();
+    const abortErr = new Error("abort failed");
+    vi.mocked(gitMergeLocalPr).mockReturnValue(run.promise);
+    vi.mocked(gitAbortLocalPrMerge).mockRejectedValue(abortErr);
+    records = [makePr({ approved: true })];
+    renderView();
+    await findStrip(/will conflict/);
+    await user.click(screen.getByRole("button", { name: "Merge" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Create a merge commit" }),
+    );
+    await user.click(await mergeConfirm());
+    await waitFor(() => expect(gitMergeLocalPr).toHaveBeenCalledTimes(1));
+    records = [makePr({ approved: true, pendingUpdate: { ...UPDATE } })];
+    const recorded = records[0];
+    await act(async () => run.resolve(paused));
+    await waitFor(() =>
+      expect(toastErrorWithNote).toHaveBeenCalledWith(
+        abortErr,
+        MERGE_UPDATE_ABORT_FAILED_NOTE,
+      ),
+    );
+    await settle();
+    expect(records[0]).toEqual(recorded);
+    expect(gitAbortLocalPrMerge).toHaveBeenCalledTimes(1);
+    expect(toastError).not.toHaveBeenCalled();
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it("a merge that pauses after another window paused its own merge discards its worktree", async () => {
+    await refusedMergeKeepsTheRecord(
+      (pr) => ({
+        ...pr,
+        pendingMerge: {
+          base: "main",
+          head: "feat",
+          strategy: "merge",
+          message: "m",
+          worktreePath: WT,
+          worktreeId: "0123456789ab",
+          opId: "op-other",
+          startedAt: "2026-01-01T00:00:00Z",
+        },
+      }),
+      "This pull request already has a paused merge, so the new one was discarded.",
+    );
+  });
+
+  it("a merge that pauses after the PR was closed discards its worktree", async () => {
+    await refusedMergeKeepsTheRecord(
+      (pr) => ({ ...pr, status: "closed" }),
+      "This pull request is no longer open, so the paused merge was discarded.",
+    );
+  });
+
+  /** A merge that pauses after `change` landed on the record in another window:
+   *  the record is kept, only the newcomer's worktree is aborted. */
+  async function refusedMergeKeepsTheRecord(
+    change: (pr: LocalPr) => LocalPr,
+    message: string,
+    aborted: LocalPrMergeAbortOutcome = DISCARDED,
+  ) {
+    const user = userEvent.setup();
+    const mergeWt = "C:/data/gd-resolve-fedcba987654";
+    const paused: LocalPrMergeOutcome = {
+      status: "conflicts",
+      conflicts: ["src/a.ts"],
+      baseTip: "abc1234",
+      worktreePath: mergeWt,
+      worktreeId: "fedcba987654",
+      opId: "op-m",
+      journalRepo: JOURNAL_REPO,
+    };
+    const run = deferred<LocalPrMergeOutcome>();
+    vi.mocked(gitMergeLocalPr).mockReturnValue(run.promise);
+    vi.mocked(gitAbortLocalPrMerge).mockResolvedValue(aborted);
+    records = [makePr({ approved: true })];
+    renderView();
+    await findStrip(/will conflict/);
+    await user.click(screen.getByRole("button", { name: "Merge" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Create a merge commit" }),
+    );
+    await user.click(await mergeConfirm());
+    await waitFor(() => expect(gitMergeLocalPr).toHaveBeenCalledTimes(1));
+    // The record changes in another window while the merge command runs.
+    records = [change(makePr({ approved: true }))];
+    const recorded = records[0];
+    await act(async () => run.resolve(paused));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        expect.objectContaining({ message }),
+      ),
+    );
+    await settle();
+    expect(records[0]).toEqual(recorded);
+    expect(gitAbortLocalPrMerge).toHaveBeenCalledTimes(1);
+    expect(gitAbortLocalPrMerge).toHaveBeenCalledWith(
+      REPO,
+      mergeWt,
+      "op-m",
+      JOURNAL_REPO,
+    );
+    expect(toast.warning).not.toHaveBeenCalled();
+    expect(toastError).toHaveBeenCalledTimes(1);
+  }
+
+  const CLOSED_DISCARDED =
+    "This pull request is no longer open, so the paused merge was discarded.";
+
+  it("a refused merge whose abort left the worktree says it is still there", async () => {
+    await refusedMergeKeepsTheRecord(
+      (pr) => ({ ...pr, status: "closed" }),
+      "This pull request is no longer open, and the paused merge couldn't be discarded, so it is still there.",
+      { removed: false, closed: false },
+    );
+    expect(toastError).not.toHaveBeenCalledWith(
+      expect.objectContaining({ message: CLOSED_DISCARDED }),
+    );
+  });
+
+  it("a remount while Update branch's stash-and-reapply runs keeps Update branch held", async () => {
+    repoStatus = statusOn("feat", false);
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(3));
+    vi.mocked(gitUpdateBranchFrom).mockRejectedValue(
+      new Error(
+        "error: Your local changes to the following files would be overwritten by merge: a.txt",
+      ),
+    );
+    const compound = deferred<{ kind: "reapplied" }>();
+    vi.mocked(gitMergeAutostash).mockReturnValue(compound.promise);
+    const user = userEvent.setup();
+    const view = renderView();
+    await findStrip("This branch is 3 commits behind main.");
+    await settle();
+    await user.click(screen.getByRole("button", { name: "Update branch" }));
+    await user.click(
+      await screen.findByRole("button", { name: /Stash and reapply/ }),
+    );
+    await waitFor(() =>
+      expect(gitMergeAutostash).toHaveBeenCalledWith(REPO, "main"),
+    );
+    // The remounted view's slot and recovery observer start empty.
+    view.remount();
+    await findStrip("Updating feat from main…");
+    await settle();
+    expect(strip()).not.toHaveTextContent("behind");
+    const held = screen.getByRole("button", { name: "Update branch" });
+    expect(held).toHaveAttribute("aria-disabled", "true");
+    expect(held).toHaveAccessibleDescription("Updating this branch…");
+    await act(async () => compound.resolve({ kind: "reapplied" }));
+  });
+
+  it("the palette and the keyboard start it only for the selected PR", async () => {
+    const user = userEvent.setup();
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    select("someone-else");
+    await settle();
+    act(() => void dispatchAction("pr-resolve-conflicts"));
+    await settle();
+    expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
+    select("a");
+    await settle();
+    act(() => void dispatchAction("pr-resolve-conflicts"));
+    await settle();
+    expect(gitUpdateLocalPrHead).toHaveBeenCalledWith(REPO, "main", "feat");
+    view.unmount();
+
+    vi.mocked(gitUpdateLocalPrHead).mockClear();
+    renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    stripButton("Resolve conflicts").focus();
+    await user.keyboard("{Enter}");
+    expect(gitUpdateLocalPrHead).toHaveBeenCalledTimes(1);
+  });
+
+  it("a closed PR still carrying an update shows the closed view", async () => {
+    records = [makePr({ status: "closed", pendingUpdate: { ...UPDATE } })];
+    renderView();
+    await screen.findByRole("button", { name: "Reopen" });
+    await settle();
+    expect(screen.queryByText(/Finishing updates/)).toBeNull();
+    expect(strip()).toBeNull();
+  });
+
+  it("the strip's Discard confirms, discards, and offers Resolve again", async () => {
+    const user = userEvent.setup();
+    const ask = vi.fn(async () => true);
+    useConfirm.setState({ ask });
+    vi.mocked(gitDiscardLocalPrUpdate).mockResolvedValue({
+      status: "discarded",
+    });
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await view.arrive([makePr({ pendingUpdate: { ...UPDATE } })]);
+    await findStrip(RESUME);
+    await user.click(stripButton("Discard"));
+    expect(ask).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Discard this update?" }),
+    );
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith("Update discarded"),
+    );
+    expect(gitDiscardLocalPrUpdate).toHaveBeenCalledWith(
+      REPO,
+      "feat",
+      WT,
+      "0123456789ab",
+      "op-1",
+      REPO,
+    );
+    await findStrip(/will conflict/);
+    expect(stripButton("Resolve conflicts")).toBeInTheDocument();
+  });
+
+  it("Back to PR returns to the PR, keeps the update, and re-entry reopens it", async () => {
+    const user = userEvent.setup();
+    records = [
+      makePr({ pendingUpdate: { ...UPDATE } }),
+      makePr({ id: "b", title: "PR B", head: "other" }),
+    ];
+    const view = renderView();
+    await screen.findByText(/Finishing updates/);
+    await user.click(screen.getByRole("button", { name: "Back to PR" }));
+    await findStrip(RESUME);
+    expect(stripButton("Discard")).toBeInTheDocument();
+    expect(stripButton("Continue resolving")).toBeInTheDocument();
+    expect(document.activeElement).toHaveAccessibleName("Pull request");
+    expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
+    expect(gitDiscardLocalPrUpdate).not.toHaveBeenCalled();
+    view.showPr("b");
+    await screen.findByRole("heading", { name: /PR B/ });
+    view.showPr("a");
+    expect((await screen.findByText(/Finishing updates/)).textContent).toBe(
+      HEADER,
+    );
+  });
+
+  it("a tab pick during the start leaves the editor closed", async () => {
+    const user = userEvent.setup();
+    const command = deferred<LocalPrUpdateOutcome>();
+    vi.mocked(gitUpdateLocalPrHead).mockReturnValue(command.promise);
+    renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await user.click(stripButton("Resolve conflicts"));
+    await user.click(screen.getByRole("button", { name: /^Commits/ }));
+    await act(async () => command.resolve(conflictsOutcome));
+    await waitFor(() =>
+      expect(toast.warning).toHaveBeenCalledWith(CONFLICTS_TOAST),
+    );
+    await findStrip(RESUME);
+    expect(screen.queryByText(/Finishing updates/)).toBeNull();
+  });
+
+  it("the composer's draft survives the editor and Back to PR", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(conflictsOutcome);
+    renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await user.type(
+      screen.getByRole("textbox", { name: "Leave a note" }),
+      "draft note",
+    );
+    await user.click(stripButton("Resolve conflicts"));
+    await screen.findByText(/Finishing updates/);
+    await user.click(screen.getByRole("button", { name: "Back to PR" }));
+    await findStrip(RESUME);
+    expect(screen.getByRole("textbox", { name: "Leave a note" })).toHaveValue(
+      "draft note",
+    );
+  });
+
+  it("an approved PR's Resolve carries the approval notice; the resume arm never does", async () => {
+    const note = "Merges main into feat. Finishing clears the approval.";
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await waitFor(() =>
+      expect(stripButton("Resolve conflicts")).toHaveAccessibleDescription(
+        note,
+      ),
+    );
+    expect(stripButton("Resolve conflicts")).toHaveAttribute("title", note);
+    await view.arrive([
+      makePr({ approved: true, pendingUpdate: { ...UPDATE } }),
+    ]);
+    await findStrip(RESUME);
+    for (const name of ["Discard", "Continue resolving"]) {
+      expect(stripButton(name)).not.toHaveAttribute("title");
+      expect(stripButton(name)).not.toHaveAccessibleDescription(note);
+    }
+    view.unmount();
+
+    records = [makePr()];
+    renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    expect(stripButton("Resolve conflicts")).not.toHaveAttribute("title");
+    expect(stripButton("Resolve conflicts")).not.toHaveAccessibleDescription(
+      note,
+    );
+  });
+
+  it("an approved PR whose start is held shows its reason, never the notice", async () => {
+    records = [makePr({ approved: true })];
+    repoStatus = statusOn("feat", true);
+    renderView();
+    await findStrip(/will conflict/);
+    await waitFor(() =>
+      expect(stripButton("Resolve conflicts")).toHaveAccessibleDescription(
+        DIRTY,
+      ),
+    );
+    expect(stripButton("Resolve conflicts")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(stripButton("Resolve conflicts")).not.toHaveAttribute("title");
+  });
+
+  it("two activations before the start's cache notice lands start once", async () => {
+    renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    act(() => void dispatchAction("pr-resolve-conflicts"));
+    act(() => void dispatchAction("pr-resolve-conflicts"));
+    await settle();
+    expect(gitUpdateLocalPrHead).toHaveBeenCalledTimes(1);
+  });
+
+  it("a head that turns dirty while preparing keeps the start's own reason", async () => {
+    const user = userEvent.setup();
+    repoStatus = statusOn("feat", false);
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await user.click(stripButton("Resolve conflicts"));
+    await waitFor(() =>
+      expect(stripButton("Preparing…")).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      ),
+    );
+    repoStatus = statusOn("feat", true);
+    const reads = vi.mocked(gitStatus).mock.calls.length;
+    // Not awaited: the forge probe under the same prefix never answers.
+    act(() => void view.client.invalidateQueries({ queryKey: ["repo", REPO] }));
+    await waitFor(() =>
+      expect(vi.mocked(gitStatus).mock.calls.length).toBeGreaterThan(reads),
+    );
+    await settle();
+    expect(stripButton("Preparing…")).toHaveAccessibleDescription("Preparing…");
+  });
+
+  it("another PR's start holds this PR's Resolve with its reason", async () => {
+    const user = userEvent.setup();
+    records = [makePr(), makePr({ id: "b", title: "PR B", head: "other" })];
+    const view = renderView("b");
+    await findStrip(/will conflict/);
+    await settle();
+    await user.click(stripButton("Resolve conflicts"));
+    view.showPr("a");
+    await screen.findByRole("heading", { name: /PR A/ });
+    await findStrip(/will conflict/);
+    await waitFor(() =>
+      expect(stripButton("Resolve conflicts")).toHaveAccessibleDescription(
+        "Another conflict resolution is being prepared…",
+      ),
+    );
+    expect(stripButton("Resolve conflicts")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("a discard in flight holds Continue resolving with its reason", async () => {
+    const user = userEvent.setup();
+    useConfirm.setState({ ask: vi.fn(async () => true) });
+    vi.mocked(gitDiscardLocalPrUpdate).mockReturnValue(
+      new Promise(() => undefined),
+    );
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await view.arrive([makePr({ pendingUpdate: { ...UPDATE } })]);
+    await findStrip(RESUME);
+    await user.click(stripButton("Discard"));
+    await waitFor(() =>
+      expect(stripButton("Continue resolving")).toHaveAccessibleDescription(
+        "Discarding this update…",
+      ),
+    );
+    expect(stripButton("Continue resolving")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("Update branch, offered over a failed prediction, holds while preparing", async () => {
+    const user = userEvent.setup();
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await user.click(stripButton("Resolve conflicts"));
+    vi.mocked(gitConflictPreview).mockRejectedValue(new Error("merge-tree"));
+    await act(() =>
+      view.client.invalidateQueries({ queryKey: conflictPreviewKey(REPO) }),
+    );
+    await waitFor(() =>
+      expect(stripButton(/^Update branch/)).toHaveAccessibleDescription(
+        PREPARING,
+      ),
+    );
+    expect(stripButton(/^Update branch/)).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("a start that settles while another PR's editor is open leaves it open", async () => {
+    const command = deferred<LocalPrUpdateOutcome>();
+    vi.mocked(gitUpdateLocalPrHead).mockReturnValue(command.promise);
+    const otherUpdate: PendingUpdate = {
+      ...UPDATE,
+      head: "other",
+      worktreePath: "C:/data/gd-resolve-fedcba987654",
+      worktreeId: "fedcba987654",
+    };
+    records = [
+      makePr(),
+      makePr({
+        id: "b",
+        title: "PR B",
+        head: "other",
+        pendingUpdate: otherUpdate,
+      }),
+    ];
+    const user = userEvent.setup();
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await user.click(stripButton("Resolve conflicts"));
+    view.showPr("b");
+    const header = "Merging main into other. Finishing updates other.";
+    expect((await screen.findByText(/Finishing updates/)).textContent).toBe(
+      header,
+    );
+    await act(async () => command.resolve(conflictsOutcome));
+    await waitFor(() =>
+      expect(toast.warning).toHaveBeenCalledWith(CONFLICTS_TOAST),
+    );
+    await settle();
+    expect(screen.getByText(/Finishing updates/).textContent).toBe(header);
+  });
+
+  it("a clean start whose PR was left before its reads answered holds on return", async () => {
+    const user = userEvent.setup();
+    const command = deferred<LocalPrUpdateOutcome>();
+    vi.mocked(gitUpdateLocalPrHead).mockReturnValue(command.promise);
+    records = [makePr(), makePr({ id: "b", title: "PR B", head: "other" })];
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await user.click(stripButton("Resolve conflicts"));
+    view.showPr("b");
+    await screen.findByRole("heading", { name: /PR B/ });
+    await findStrip(/will conflict/);
+    // A's own reads answer only when the test says; B's answer at once.
+    const previewRead = deferred<MergePreview>();
+    const compareRead = deferred<BranchComparison>();
+    vi.mocked(gitConflictPreview).mockImplementation((_repo, _base, head) =>
+      head === "feat"
+        ? previewRead.promise
+        : Promise.resolve(preview("conflict", ["src/a.ts"])),
+    );
+    vi.mocked(gitCompareBranches).mockImplementation((_repo, _base, head) =>
+      head === "feat" ? compareRead.promise : Promise.resolve(behindBy(2)),
+    );
+    await act(async () => command.resolve(updatedOutcome));
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith("Updated feat from main"),
+    );
+    await settle();
+    view.showPr("a");
+    await screen.findByRole("heading", { name: /PR A/ });
+    const s = await findStrip("Updating feat from main…");
+    for (const b of within(s).queryAllByRole("button"))
+      expect(b).toHaveAttribute("aria-disabled", "true");
+    // Control: A's cached prediction is still the pre-update conflict, which
+    // without the hold would offer Resolve conflicts enabled.
+    expect(
+      view.client.getQueryData([...conflictPreviewKey(REPO), "main", "feat"]),
+    ).toEqual(preview("conflict", ["src/a.ts"]));
+    await act(async () => {
+      previewRead.resolve(preview("clean"));
+      compareRead.resolve(behindBy(0));
+    });
+    await findStrip("No conflicts with main.");
+  });
+});
+
+describe("LocalPrView: the merge dialog", () => {
+  const MERGED: LocalPrMergeOutcome = {
+    status: "merged",
+    conflicts: [],
+    baseTip: "abc1234",
+    worktreePath: null,
+    worktreeId: null,
+    opId: "op-m",
+    journalRepo: REPO,
+  };
+  const PAUSED: LocalPrMergeOutcome = {
+    status: "conflicts",
+    conflicts: ["src/a.ts"],
+    baseTip: "abc1234",
+    worktreePath: "C:/data/gd-resolve-fedcba987654",
+    worktreeId: "fedcba987654",
+    opId: "op-m",
+    journalRepo: REPO,
+  };
+  const PENDING_MERGE: LocalPr["pendingMerge"] = {
+    base: "main",
+    head: "feat",
+    strategy: "merge",
+    message: "m",
+    worktreePath: WT,
+    worktreeId: "0123456789ab",
+    opId: "op-m",
+    startedAt: "2026-01-01T00:00:00Z",
+  };
+  const ALREADY: LocalPrMergeOutcome = {
+    ...MERGED,
+    status: "already-merged",
+    opId: null,
+  };
+  const ALREADY_LINE =
+    "feat is already part of main, so this merge writes no commit and there is no merge message to edit.";
+  const MERGE_DIRTY =
+    "Commit or stash your changes before merging into the current branch";
+
+  // A head with a commit of its own: an empty `ahead` means the head is
+  // already part of the base, which drops the dialog's editor.
+  beforeEach(() => {
+    vi.mocked(gitCompareBranches).mockResolvedValue({
+      ahead: [commit(9)],
+      behind: behindBy(2).behind,
+    });
+  });
+
+  /** Opens the dialog through the Merge menu's `item`, once the strip has read. */
+  async function openDialog(
+    user: ReturnType<typeof userEvent.setup>,
+    item = "Create a merge commit",
+  ) {
+    await findStrip(/will conflict/);
+    await user.click(screen.getByRole("button", { name: "Merge" }));
+    await user.click(await screen.findByRole("menuitem", { name: item }));
+    return screen.findByRole("dialog");
+  }
+
+  /** Opens the dialog for a head its base already holds, which the backend
+   *  always previews as clean, once the strip has read that preview. */
+  async function openAlreadyMergedDialog(
+    user: ReturnType<typeof userEvent.setup>,
+    item = "Create a merge commit",
+  ) {
+    await findStrip("This branch is 2 commits behind main.");
+    await user.click(screen.getByRole("button", { name: "Merge" }));
+    await user.click(await screen.findByRole("menuitem", { name: item }));
+    return screen.findByRole("dialog");
+  }
+
+  /** Opens the dialog's one editor and replaces its title. */
+  async function editTitle(
+    user: ReturnType<typeof userEvent.setup>,
+    dialog: HTMLElement,
+    title: string,
+  ) {
+    await user.click(
+      within(dialog).getByRole("button", { name: "Edit commit message" }),
+    );
+    const input = within(dialog).getByRole("textbox", { name: "Commit title" });
+    await user.clear(input);
+    await user.type(input, title);
+  }
+
+  /** Another pull request's local merge, started in the view's own cache. */
+  function OtherMerge() {
+    const otherMerge = useMergeLocalPr(REPO, localPrKey(REPO));
+    return (
+      <button
+        type="button"
+        onClick={() =>
+          void otherMerge.mutateAsync({
+            id: "b",
+            base: "main",
+            head: "other",
+            message: "m",
+            strategy: "merge",
+          })
+        }
+      >
+        start other merge
+      </button>
+    );
+  }
+
+  it("a menu item opens the dialog, focus inside it, and merges nothing", async () => {
+    const user = userEvent.setup();
+    records = [makePr({ approved: true })];
+    renderView();
+    const dialog = await openDialog(user);
+    expect(within(dialog).getByText("Merge local pull request?")).toBeVisible();
+    await settle();
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    expect(gitMergeLocalPr).not.toHaveBeenCalled();
+  });
+
+  for (const [body, message] of [
+    ["", "PR A"],
+    ["Body text  \n", "PR A\n\nBody text  \n"],
+  ] as const)
+    it(`an untouched confirm sends the message local merges always sent (${JSON.stringify(body)})`, async () => {
+      const user = userEvent.setup();
+      vi.mocked(gitMergeLocalPr).mockResolvedValue(MERGED);
+      records = [makePr({ approved: true, body })];
+      renderView();
+      await openDialog(user);
+      await user.click(await mergeConfirm());
+      await waitFor(() =>
+        expect(gitMergeLocalPr).toHaveBeenCalledWith(
+          REPO,
+          "main",
+          "feat",
+          message,
+          "merge",
+        ),
+      );
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    });
+
+  for (const [item, title, body, message, strategy] of [
+    ["Create a merge commit", "  PR A  ", "", "  PR A  ", "merge"],
+    [
+      "Squash and merge",
+      "PR A",
+      "Body text  \n",
+      "PR A\n\nBody text  \n",
+      "squash",
+    ],
+  ] as const)
+    it(`an untouched ${strategy} confirm sends the pull request's own text (${JSON.stringify(title)})`, async () => {
+      const user = userEvent.setup();
+      vi.mocked(gitMergeLocalPr).mockResolvedValue(MERGED);
+      records = [makePr({ approved: true, title, body })];
+      renderView();
+      await openDialog(user, item);
+      await user.click(await mergeConfirm(item));
+      await waitFor(() =>
+        expect(gitMergeLocalPr).toHaveBeenCalledWith(
+          REPO,
+          "main",
+          "feat",
+          message,
+          strategy,
+        ),
+      );
+      expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+    });
+
+  it("an edited confirm sends the edited message", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitMergeLocalPr).mockResolvedValue(MERGED);
+    records = [makePr({ approved: true, body: "Body text  \n" })];
+    renderView();
+    const dialog = await openDialog(user);
+    await editTitle(user, dialog, "New title");
+    await user.click(await mergeConfirm());
+    await waitFor(() =>
+      expect(gitMergeLocalPr).toHaveBeenCalledWith(
+        REPO,
+        "main",
+        "feat",
+        "New title\n\nBody text",
+        "merge",
+      ),
+    );
+  });
+
+  it("rebase says there is no message to edit and sends today's message", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitMergeLocalPr).mockResolvedValue(MERGED);
+    records = [makePr({ approved: true, body: "Body" })];
+    renderView();
+    const dialog = await openDialog(user, "Rebase and merge");
+    expect(
+      within(dialog).getByText(
+        "Rebase and merge keeps each commit's own message, so there is no merge message to edit.",
+      ),
+    ).toBeVisible();
+    expect(within(dialog).queryByRole("button", { name: /^Edit/ })).toBeNull();
+    await user.click(await mergeConfirm("Rebase and merge"));
+    await waitFor(() =>
+      expect(gitMergeLocalPr).toHaveBeenCalledWith(
+        REPO,
+        "main",
+        "feat",
+        "PR A\n\nBody",
+        "rebase",
+      ),
+    );
+  });
+
+  it("approval withdrawn while the dialog is open holds its confirm", async () => {
+    const user = userEvent.setup();
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    await openDialog(user);
+    await view.arrive([makePr({ approved: false })]);
+    const confirm = await mergeConfirm();
+    await waitFor(() =>
+      expect(confirm).toHaveAccessibleDescription(
+        "Approve the PR before merging",
+      ),
+    );
+    expect(confirm).toHaveAttribute("aria-disabled", "true");
+    expect(confirm).not.toHaveAttribute("disabled");
+    await user.click(confirm);
+    await settle();
+    expect(gitMergeLocalPr).not.toHaveBeenCalled();
+  });
+
+  it("a failed merge keeps an edited message open with its failure", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitMergeLocalPr).mockRejectedValue({
+      kind: "git",
+      message: "merge failed",
+    });
+    records = [makePr({ approved: true })];
+    renderView();
+    const dialog = await openDialog(user);
+    await editTitle(user, dialog, "Edited title");
+    await user.click(await mergeConfirm());
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("merge failed");
+    expect(alert).toHaveTextContent("Your edited message is still here.");
+    expect(
+      within(dialog).getByRole("textbox", { name: "Commit title" }),
+    ).toHaveValue("Edited title");
+    expect(dialog).toHaveAttribute("data-open");
+    expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failed merge's refusal reads without the error kind's lead", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitMergeLocalPr).mockRejectedValue({
+      kind: "invalidArgument",
+      message:
+        "invalid argument: The commit title is too long (1,100 characters; the limit is 1,024).",
+    });
+    records = [makePr({ approved: true })];
+    renderView();
+    const dialog = await openDialog(user);
+    await editTitle(user, dialog, "Edited title");
+    await user.click(await mergeConfirm());
+    const alert = await within(dialog).findByRole("alert");
+    expect(
+      within(alert).getByText(
+        "The commit title is too long (1,100 characters; the limit is 1,024).",
+      ),
+    ).toBeInTheDocument();
+    expect(dialog).not.toHaveTextContent(/invalid argument/i);
+  });
+
+  it("a failed merge's line matches its toast's sentence", async () => {
+    const user = userEvent.setup();
+    const err = { kind: "gh", message: "proxyconnect tcp: connection refused" };
+    vi.mocked(gitMergeLocalPr).mockRejectedValue(err);
+    records = [makePr({ approved: true })];
+    renderView();
+    const dialog = await openDialog(user);
+    await editTitle(user, dialog, "Edited title");
+    await user.click(await mergeConfirm());
+    const alert = await within(dialog).findByRole("alert");
+    const summary = presentError(err).summary;
+    expect(summary).not.toBe(err.message);
+    expect(alert.querySelector("p")?.textContent).toBe(summary);
+    expect(toastError).toHaveBeenCalledWith(err);
+  });
+
+  it("a failed merge with no edit closes the dialog", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitMergeLocalPr).mockRejectedValue({
+      kind: "git",
+      message: "merge failed",
+    });
+    records = [makePr({ approved: true })];
+    renderView();
+    await openDialog(user);
+    await user.click(await mergeConfirm());
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("a merge that pauses on conflicts closes the dialog", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitMergeLocalPr).mockResolvedValue(PAUSED);
+    // The paused merge's record write is not stored, so no takeover closes it.
+    vi.mocked(updateLocalPr).mockImplementation(async (_repo, id, mutate) =>
+      mutate(records.find((p) => p.id === id) as LocalPr),
+    );
+    records = [makePr({ approved: true })];
+    renderView();
+    await openDialog(user);
+    await user.click(await mergeConfirm());
+    await waitFor(() => expect(toast.warning).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("switching to another pull request closes the dialog and drops a kept failure", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitMergeLocalPr).mockRejectedValue({
+      kind: "git",
+      message: "merge failed",
+    });
+    records = [
+      makePr({ approved: true }),
+      makePr({ id: "b", title: "PR B", approved: true }),
+    ];
+    const view = renderView();
+    const dialog = await openDialog(user);
+    await editTitle(user, dialog, "Edited title");
+    await user.click(await mergeConfirm());
+    await within(dialog).findByRole("alert");
+    view.showPr("b");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // The same strategy on purpose: a failure kept across the switch would
+    // reopen here with the first pull request's text.
+    const next = await openDialog(user);
+    expect(
+      within(next).queryByRole("textbox", { name: "Commit title" }),
+    ).toBeNull();
+    expect(within(next).queryByRole("alert")).toBeNull();
+    expect(within(next).getByText("PR B")).toBeVisible();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    view.showPr("a");
+    const back = await openDialog(user);
+    expect(
+      within(back).queryByRole("textbox", { name: "Commit title" }),
+    ).toBeNull();
+    expect(within(back).queryByRole("alert")).toBeNull();
+    expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+  });
+
+  it("a merge whose record write fails closes the dialog and toasts", async () => {
+    const user = userEvent.setup();
+    const writeErr = new Error("store locked");
+    vi.mocked(gitMergeLocalPr).mockResolvedValue(MERGED);
+    records = [makePr({ approved: true })];
+    renderView();
+    const dialog = await openDialog(user);
+    await editTitle(user, dialog, "Edited title");
+    vi.mocked(updateLocalPr).mockRejectedValue(writeErr);
+    await user.click(await mergeConfirm());
+    // The merge landed: the failure says so, and nothing claims a success.
+    await waitFor(() =>
+      expect(toastErrorWithNote).toHaveBeenCalledWith(
+        writeErr,
+        MERGE_LANDED_UNRECORDED_NOTE,
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(toastErrorWithNote).not.toHaveBeenCalledWith(
+      writeErr,
+      alreadyMergedUnrecordedNote("feat", "main"),
+    );
+    expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it.each(["Create a merge commit", "Squash and merge", "Rebase and merge"])(
+    "%s: a head already in its base says so, and merging marks it merged",
+    async (label) => {
+      const user = userEvent.setup();
+      vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+      vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(2));
+      vi.mocked(gitMergeLocalPr).mockResolvedValue(ALREADY);
+      records = [makePr({ approved: true })];
+      renderView();
+      const dialog = await openAlreadyMergedDialog(user, label);
+      expect(await within(dialog).findByText(ALREADY_LINE)).toBeInTheDocument();
+      expect(
+        within(dialog).queryByRole("button", { name: /^Edit/ }),
+      ).toBeNull();
+      const confirm = await mergeConfirm(label);
+      expect(confirm).toBeEnabled();
+      expect(confirm).not.toHaveAttribute("aria-disabled", "true");
+      await user.click(confirm);
+      await waitFor(() =>
+        expect(toast.success).toHaveBeenCalledWith(
+          "feat is already part of main, so no commit was written. This pull request is marked merged.",
+        ),
+      );
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(records[0].status).toBe("merged");
+      expect(records[0].pendingMerge ?? null).toBeNull();
+      expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+      expect(toastErrorWithNote).not.toHaveBeenCalled();
+      expect(toastError).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a comparison still loading keeps the strategy's own row", async () => {
+    const user = userEvent.setup();
+    const compare = deferred<BranchComparison>();
+    records = [makePr({ approved: true })];
+    vi.mocked(gitCompareBranches).mockReturnValue(compare.promise);
+    renderView();
+    const dialog = await openDialog(user);
+    expect(
+      within(dialog).getByRole("button", { name: "Edit commit message" }),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByText(ALREADY_LINE)).toBeNull();
+  });
+
+  it("a comparison whose next read fails keeps the strategy's own row", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(2));
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    const dialog = await openAlreadyMergedDialog(user);
+    expect(await within(dialog).findByText(ALREADY_LINE)).toBeInTheDocument();
+    vi.mocked(gitCompareBranches).mockRejectedValue(
+      new Error("compare failed"),
+    );
+    await act(() =>
+      view.client.invalidateQueries({
+        queryKey: repoKeys.compare(REPO, "main", "feat"),
+      }),
+    );
+    expect(
+      await within(dialog).findByRole("button", {
+        name: "Edit commit message",
+      }),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByText(ALREADY_LINE)).toBeNull();
+  });
+
+  it("a head already in the current base merges over a dirty tree", async () => {
+    const user = userEvent.setup();
+    repoStatus = statusOn("main", true);
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(2));
+    vi.mocked(gitMergeLocalPr).mockResolvedValue(ALREADY);
+    records = [makePr({ approved: true })];
+    renderView();
+    await waitFor(() => {
+      expect(gitStatus).toHaveBeenCalled();
+      expect(gitCompareBranches).toHaveBeenCalled();
+    });
+    await settle();
+    const merge = screen.getByRole("button", { name: "Merge" });
+    expect(merge).not.toHaveAccessibleDescription(MERGE_DIRTY);
+    expect(screen.queryAllByText(MERGE_DIRTY)).toHaveLength(0);
+    const dialog = await openAlreadyMergedDialog(user);
+    expect(await within(dialog).findByText(ALREADY_LINE)).toBeInTheDocument();
+    await user.click(await mergeConfirm());
+    await waitFor(() => expect(gitMergeLocalPr).toHaveBeenCalledTimes(1));
+  });
+
+  it("a head ahead of the current base stays held by a dirty tree", async () => {
+    repoStatus = statusOn("main", true);
+    records = [makePr({ approved: true })];
+    renderView();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Merge" }),
+      ).toHaveAccessibleDescription(MERGE_DIRTY),
+    );
+    // The reason also shows as the footer's own visible line.
+    expect(screen.getAllByText(MERGE_DIRTY).length).toBeGreaterThan(1);
+  });
+
+  it("an already-merged start whose record write fails says nothing was merged by it", async () => {
+    const user = userEvent.setup();
+    const writeErr = new Error("store locked");
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(2));
+    vi.mocked(gitMergeLocalPr).mockResolvedValue(ALREADY);
+    records = [makePr({ approved: true })];
+    renderView();
+    await openAlreadyMergedDialog(user);
+    vi.mocked(updateLocalPr).mockRejectedValue(writeErr);
+    await user.click(await mergeConfirm());
+    await waitFor(() =>
+      expect(toastErrorWithNote).toHaveBeenCalledWith(
+        writeErr,
+        "feat is already part of main, but this pull request's record couldn't be updated.",
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(toastErrorWithNote).not.toHaveBeenCalledWith(
+      writeErr,
+      MERGE_LANDED_UNRECORDED_NOTE,
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a landed merge's record write holds Close with its saving reason", async () => {
+    const user = userEvent.setup();
+    const write = deferred<LocalPr>();
+    vi.mocked(gitMergeLocalPr).mockResolvedValue(MERGED);
+    vi.mocked(updateLocalPr).mockReturnValue(write.promise);
+    records = [makePr({ approved: true })];
+    renderView();
+    await openDialog(user);
+    await user.click(await mergeConfirm());
+    await waitFor(() => expect(updateLocalPr).toHaveBeenCalledTimes(1));
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const close = screen.getByRole("button", { name: "Close" });
+    expect(close).toHaveAttribute("aria-disabled", "true");
+    expect(close).toHaveAccessibleDescription("Saving…");
+    await act(async () =>
+      write.resolve(makePr({ approved: true, status: "merged" })),
+    );
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith("Merged feat into main"),
+    );
+  });
+
+  it("this pull request's own merge holds Approve, and a press writes nothing", async () => {
+    const user = userEvent.setup();
+    const run = deferred<LocalPrMergeOutcome>();
+    vi.mocked(gitMergeLocalPr).mockReturnValue(run.promise);
+    records = [makePr({ approved: true })];
+    renderView();
+    await openDialog(user);
+    await user.click(await mergeConfirm());
+    await waitFor(() => expect(gitMergeLocalPr).toHaveBeenCalledTimes(1));
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const writes = vi.mocked(updateLocalPr).mock.calls.length;
+    const toggles = screen.getAllByRole("button", { name: "Approved" });
+    for (const approve of toggles) {
+      expect(approve).toHaveAttribute("aria-disabled", "true");
+      await user.click(approve);
+      approve.focus();
+      await user.keyboard("{Enter}");
+    }
+    expect(updateLocalPr).toHaveBeenCalledTimes(writes);
+    await act(async () => run.resolve(MERGED));
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith("Merged feat into main"),
+    );
+    expect(records.find((p) => p.id === "a")?.approved).toBe(true);
+  });
+
+  it("a refused merge aborts its worktree in the repository it started in", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listLocalPrs).mockImplementation(async () => records);
+    const run = deferred<LocalPrMergeOutcome>();
+    vi.mocked(gitMergeLocalPr).mockReturnValue(run.promise);
+    vi.mocked(gitAbortLocalPrMerge).mockResolvedValue(DISCARDED);
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    await openDialog(user);
+    await user.click(await mergeConfirm());
+    await waitFor(() => expect(gitMergeLocalPr).toHaveBeenCalledTimes(1));
+    view.client.setQueryData(localPrKey(OTHER_REPO), records);
+    view.showRepo(OTHER_REPO);
+    // Another window closes the record while the merge command runs.
+    records = [makePr({ approved: true, status: "closed" })];
+    await act(async () => run.resolve(PAUSED));
+    await waitFor(() => expect(gitAbortLocalPrMerge).toHaveBeenCalledTimes(1));
+    expect(gitAbortLocalPrMerge).toHaveBeenCalledWith(
+      REPO,
+      PAUSED.worktreePath,
+      "op-m",
+      REPO,
+    );
+  });
+
+  it("a takeover closes the dialog, and it stays closed once the takeover ends", async () => {
+    const user = userEvent.setup();
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    await openDialog(user);
+    await view.arrive([
+      makePr({ approved: true, pendingMerge: PENDING_MERGE }),
+    ]);
+    await screen.findByText(/^Resolving conflicts/);
+    await view.arrive([makePr({ approved: true })]);
+    await findStrip(/will conflict/);
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a record that closes closes the dialog", async () => {
+    const user = userEvent.setup();
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    await openDialog(user);
+    await view.arrive([makePr({ approved: true, status: "closed" })]);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("a record that goes missing closes the dialog, and it stays closed when it returns", async () => {
+    const user = userEvent.setup();
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    await openDialog(user);
+    await view.arrive([]);
+    await screen.findByText("This local pull request no longer exists");
+    await view.arrive([makePr({ approved: true })]);
+    await findStrip(/will conflict/);
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a second press while the record write runs merges once", async () => {
+    const user = userEvent.setup();
+    const write = deferred<LocalPr>();
+    vi.mocked(gitMergeLocalPr).mockResolvedValue(MERGED);
+    vi.mocked(updateLocalPr).mockReturnValue(write.promise);
+    records = [makePr({ approved: true })];
+    renderView();
+    const dialog = await openDialog(user);
+    await user.click(
+      within(dialog).getByRole("button", { name: "Edit commit message" }),
+    );
+    const confirm = await mergeConfirm();
+    await user.click(confirm);
+    await waitFor(() => expect(updateLocalPr).toHaveBeenCalledTimes(1));
+    await user.click(confirm);
+    await user.click(
+      within(dialog).getByRole("textbox", { name: "Commit title" }),
+    );
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await settle();
+    expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveAttribute("aria-disabled", "true");
+    expect(confirm).not.toHaveAttribute("disabled");
+    expect(confirm).toHaveAccessibleDescription(ACT_PENDING_REASON);
+    await act(async () => write.resolve(makePr({ approved: true })));
+    // A press queued behind the first would fire once it settles.
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await settle();
+    expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+    expect(updateLocalPr).toHaveBeenCalledTimes(1);
+  });
+
+  it("a second awaited press while its own merge runs merges once", async () => {
+    const user = userEvent.setup();
+    const run = deferred<LocalPrMergeOutcome>();
+    vi.mocked(gitMergeLocalPr).mockReturnValue(run.promise);
+    records = [makePr({ approved: true })];
+    renderView();
+    await openDialog(user);
+    const confirm = await mergeConfirm();
+    await user.click(confirm);
+    await user.click(confirm);
+    await settle();
+    expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+    await act(async () => run.resolve(MERGED));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await settle();
+    expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+  });
+
+  it("two presses before the merge's cache notice lands merge once", async () => {
+    // Plain clicks, not awaited user-event presses: nothing between them lets the
+    // mutation cache's notice land, so only the click-time slot refuses the second.
+    const user = userEvent.setup();
+    const run = deferred<LocalPrMergeOutcome>();
+    vi.mocked(gitMergeLocalPr).mockReturnValue(run.promise);
+    records = [makePr({ approved: true })];
+    renderView();
+    await openDialog(user);
+    const confirm = await mergeConfirm();
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    await settle();
+    expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+    await act(async () => run.resolve(MERGED));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await settle();
+    expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+  });
+
+  it("another checkout of the same pull request drops a kept failure and reopens at rest", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitMergeLocalPr).mockRejectedValue({
+      kind: "git",
+      message: "merge failed",
+    });
+    // Both checkouts list the record: a sibling worktree shares its id.
+    vi.mocked(listLocalPrs).mockImplementation(async () => records);
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    const dialog = await openDialog(user);
+    await editTitle(user, dialog, "Edited title");
+    await user.click(await mergeConfirm());
+    await within(dialog).findByRole("alert");
+    // Already read there, so the record never goes missing in between.
+    view.client.setQueryData(localPrKey(OTHER_REPO), records);
+    view.showRepo(OTHER_REPO);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // The same strategy on purpose: a session kept across the checkouts would
+    // reopen here with the first checkout's text and failure.
+    const next = await openDialog(user);
+    expect(
+      within(next).queryByRole("textbox", { name: "Commit title" }),
+    ).toBeNull();
+    expect(within(next).queryByRole("alert")).toBeNull();
+    expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+  });
+
+  it("a landed merge records itself in the repository it started in", async () => {
+    const user = userEvent.setup();
+    vi.mocked(listLocalPrs).mockImplementation(async () => records);
+    const run = deferred<LocalPrMergeOutcome>();
+    vi.mocked(gitMergeLocalPr).mockReturnValue(run.promise);
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    await openDialog(user);
+    await user.click(await mergeConfirm());
+    await waitFor(() => expect(gitMergeLocalPr).toHaveBeenCalledTimes(1));
+    view.showRepo(OTHER_REPO);
+    const invalidate = vi.spyOn(view.client, "invalidateQueries");
+    await act(async () => run.resolve(MERGED));
+    await waitFor(() => expect(updateLocalPr).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(updateLocalPr).mock.calls[0].slice(0, 2)).toEqual([
+      REPO,
+      "a",
+    ]);
+    // The list re-read is the starting repository's too, not the one on screen.
+    await waitFor(() =>
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: localPrKey(REPO) }),
+    );
+    expect(invalidate).not.toHaveBeenCalledWith({
+      queryKey: localPrKey(OTHER_REPO),
+    });
+    // Once the merge settled, its one write left the merged record.
+    expect(updateLocalPr).toHaveBeenCalledTimes(1);
+    expect(records.find((p) => p.id === "a")).toMatchObject({
+      status: "merged",
+      mergedAt: expect.any(String),
+    });
+  });
+
+  it("a branch rule that forbids the method while the dialog is open holds its confirm", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitMergeLocalPr).mockResolvedValue(MERGED);
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    await openDialog(user);
+    const confirm = await mergeConfirm();
+    expect(confirm).not.toHaveAttribute("aria-disabled");
+    vi.mocked(loadSharedBranchRules).mockResolvedValue({
+      ...EMPTY_BRANCH_RULES,
+      protections: [
+        {
+          id: "main",
+          pattern: "main",
+          blockDeletion: false,
+          blockForcePush: false,
+          requirePr: false,
+          allowedMergeMethods: ["squash", "rebase"],
+        },
+      ],
+    });
+    await act(() =>
+      view.client.invalidateQueries({
+        queryKey: sharedBranchRulesOptions(REPO).queryKey,
+      }),
+    );
+    await waitFor(() =>
+      expect(confirm).toHaveAccessibleDescription(
+        "A branch rule blocks this merge method.",
+      ),
+    );
+    expect(confirm).toHaveAttribute("aria-disabled", "true");
+    expect(confirm).not.toHaveAttribute("disabled");
+    await user.click(confirm);
+    await settle();
+    expect(gitMergeLocalPr).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toHaveAttribute("data-open");
+  });
+
+  it("another pull request's local merge holds the confirm with its reason", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitMergeLocalPr).mockReturnValue(new Promise(() => undefined));
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    await openDialog(user);
+    const confirm = await mergeConfirm();
+    render(
+      <QueryClientProvider client={view.client}>
+        <OtherMerge />
+      </QueryClientProvider>,
+    );
+    act(() =>
+      fireEvent.click(
+        screen.getByRole("button", { name: "start other merge", hidden: true }),
+      ),
+    );
+    await waitFor(() =>
+      expect(confirm).toHaveAccessibleDescription("Merging other into main…"),
+    );
+    expect(confirm).toHaveAttribute("aria-disabled", "true");
+    expect(confirm).not.toHaveAttribute("disabled");
+    expect(within(confirm).queryByRole("status")).toBeNull();
+    await user.click(confirm);
+    await settle();
+    expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+  });
+});

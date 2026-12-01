@@ -10,7 +10,11 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { CommitAuthorAvatar } from "@/components/commit-author-avatar";
-import { DetailRail, DetailRailRow } from "@/components/detail-rail";
+import {
+  DetailRail,
+  DetailRailFilterStatus,
+  DetailRailRow,
+} from "@/components/detail-rail";
 import { DiffStat } from "@/components/diff-stat";
 import type { MarkdownRefs } from "@/components/markdown/markdown-refs";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
@@ -26,6 +30,11 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  FILE_FILTER_SURFACES,
+  type FileFilterSurface,
+  useFileListFilter,
+} from "@/components/use-file-list-filter";
 import { AmendForcePushDialog } from "@/features/commit/AmendForcePushDialog";
 import {
   DegradedListNotice,
@@ -44,6 +53,7 @@ import {
   placeholderPaneView,
   type SlotRead,
   useFileSlots,
+  usePaintedView,
   useSlotRead,
   useSlotWidget,
 } from "@/features/diff/file-slot";
@@ -52,17 +62,22 @@ import {
   CommitComments,
   CommitLineComposer,
   type DiffSections,
+  useCommentPins,
   useCommitCommentsGate,
   useCommitLineAnchors,
 } from "@/features/pulls/CommitComments";
 import { usePrCapabilities } from "@/features/pulls/usePrCapabilities";
+import { isConflictedEntry } from "@/features/repository/bulk-row-targets";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
+import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
 import { presentError } from "@/lib/error-summary";
-import type { CommitParent } from "@/lib/git/api";
+import { type CommitParent, headBranchPin } from "@/lib/git/api";
+import { sameDiffContent } from "@/lib/git/diff-content";
 import { splitUnifiedDiff } from "@/lib/git/diff-split";
 import {
   commitParentsOptions,
+  opStateOptions,
   repoStatusOptions,
   useCheckoutCommit,
   useCherryPick,
@@ -81,14 +96,19 @@ import {
 } from "@/lib/git/queries";
 import {
   type CommitCommentOut,
+  type FileDiff,
   type ForgeProvider,
   providerLabel,
   type RepoStatus,
 } from "@/lib/git/types";
+import { dispatchAction } from "@/lib/hotkeys/handler-registry";
+import { useAvailableActions } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { useConfirm } from "@/lib/stores/confirm";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
+import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn, PLACEHOLDER_FADE } from "@/lib/utils";
@@ -99,8 +119,11 @@ import {
   checkoutCommitSuccessToast,
   cherryPickCommitConfirm,
   type MergeParentOp,
+  OP_IN_PROGRESS_HINT,
   revertCommitConfirm,
 } from "./commit-confirms";
+import { EditDatesDialog, type EditDatesTarget } from "./EditDatesDialog";
+import { RESOLVE_CONFLICTS_HINT } from "./edit-dates-route";
 import { headAgrees } from "./editable-set";
 import { FileRowActions } from "./FileRowActions";
 import { MergeParentDialog, type MergePickTarget } from "./HistoryDialogs";
@@ -109,6 +132,54 @@ import { useAmendWithConfirm } from "./useAmendCommit";
 /** Where a revert or cherry-pick from the detail view goes once the commit's
  *  parents are read. */
 type MergeRoute = "dialog" | "plain" | "stale";
+
+/** Whether the meta row also shows the committer date: both dates parse and
+ *  their instants (one instant can carry two offsets) differ by at least one
+ *  minute, either way. Otherwise the row shows the author date alone, or no
+ *  date when that doesn't parse. */
+function datesDiffer(authored: string, committed: string): boolean {
+  if (!parseableDate(authored) || !parseableDate(committed)) return false;
+  return Math.abs(Date.parse(committed) - Date.parse(authored)) >= 60_000;
+}
+
+/** A meta-row item's leading separator, hung in the item's left padding. */
+function MetaSeparator({ className }: { className?: string }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={cn("absolute left-0 w-5 text-center", className)}
+    >
+      •
+    </span>
+  );
+}
+
+/** Edit dates' reason off HEAD where History's route isn't live for this
+ *  commit and no History row is known to explain it: the commit isn't
+ *  History's selection, or this view is shown outside the History tab. */
+const EDIT_DATES_ELSEWHERE_HINT =
+  " (only the latest commit, or an unpushed commit in History)";
+
+/** Edit dates' reason off HEAD for History's own selection, shown in the
+ *  History tab, while History holds the route: the commit's row there says
+ *  why. */
+const EDIT_DATES_HISTORY_ROW_HINT = " (see its row in History)";
+
+/** Edit dates' reason in the History tab while History offers no single
+ *  commit, mirroring its palette action's gate. */
+const HISTORY_DATES_HOLD_HINT: Record<HistoryDatesHold, string> = {
+  "multi-select": " (select only this commit in History)",
+  search: " (clear History's search first)",
+};
+
+/** The same hold's sentence when a route reaches Edit dates anyway. */
+const HISTORY_DATES_HOLD_TOAST: Record<HistoryDatesHold, string> = {
+  "multi-select": "Select only this commit in History to edit its dates.",
+  search: "Clear History's search to edit this commit's dates.",
+};
+
+/** Unmerged entries with no operation stopped: Edit dates refuses. */
+const selectUnresolved = (s: RepoStatus) => s.entries.some(isConflictedEntry);
 
 /** Module-level so the selector's identity is stable; structural sharing keeps
  *  an equal result stable too, so working-tree edits in the polled status don't
@@ -121,9 +192,12 @@ const selectHead = (s: RepoStatus) => ({
 export function CommitDetailView({
   repoPath,
   hash,
+  filterSurface = "history",
 }: {
   repoPath: string;
   hash: string;
+  /** The host pane whose file-filter text this view shares. */
+  filterSurface?: FileFilterSurface;
 }) {
   const details = useCommitDetails(repoPath, hash);
   const files = useCommitFiles(repoPath, hash);
@@ -137,12 +211,16 @@ export function CommitDetailView({
     setLastHash(hash);
     setSelectedPath(null);
   }
-  // Default to the first changed file until the user picks one (derived, so
-  // there's no empty-selection frame while an effect catches up).
-  const effectivePath =
-    selectedPath && files.data?.some((f) => f.path === selectedPath)
-      ? selectedPath
-      : (files.data?.[0]?.path ?? null);
+  const filter = useFileListFilter({
+    ...FILE_FILTER_SURFACES[filterSurface],
+    files: files.data ?? [],
+    settled: files.data !== undefined && !files.isPlaceholderData,
+    picked: selectedPath,
+    onPick: setSelectedPath,
+  });
+  // The user's pick, else the first match under a filter, else the first file
+  // (derived, so there's no empty-selection frame while an effect catches up).
+  const effectivePath = filter.openPath;
   // Drive the diff off a deferred path so rapidly arrowing the file list only
   // fetches + renders the file you land on, not every one passed (each fetch's
   // large IPC payload otherwise deserializes on the main thread and stalls
@@ -163,14 +241,10 @@ export function CommitDetailView({
     ? keyedPaneView(repoPath, hash, deferredPath, deferredPath)
     : placeholderPaneView(hash);
   const diffSlots = useFileSlots(diffTarget);
-  // The shown file's own diff read (the slot's query): a binary one renders no
-  // line anchors, so its comments stay in the pane's labelled group.
-  const shownDiff = useCommitFileDiff(
-    repoPath,
-    hash,
-    deferredPath,
-    deferredPath !== null && diffEnabledFor(deferredPath),
-  );
+  // What the visible slot has mounted, which the comment list reads.
+  const painted = usePaintedView(diffSlots);
+  // Open list edits: kept out of the pane's anchors and in the list.
+  const pins = useCommentPins();
   // The commit the header shows: while the selected one's details are still a
   // placeholder, the last one whose details settled (the placeholder's source).
   const [settledHash, setSettledHash] = useState(hash);
@@ -240,6 +314,14 @@ export function CommitDetailView({
     () => splitUnifiedDiff(remoteDiff.data ?? ""),
     [remoteDiff.data],
   );
+  // The one patch the slot's anchors, its line composer and the comment list
+  // all resolve a `position` against, so a comment never resolves on one side
+  // only. A failed refetch keeps its answer, still this commit's: the read is
+  // sha-addressed.
+  const commentPatch =
+    providerKey === "github" && remoteDiff.data !== undefined
+      ? remoteSections
+      : undefined;
 
   // Line-anchored comments + the inline composer target the RENDERED file: each
   // diff slot computes them for its own path (CommitFileDiffSlot), so a held
@@ -252,6 +334,7 @@ export function CommitDetailView({
   // While the header lags the selection, the diff is still the rendered commit's
   // only as long as the file list is a placeholder too: a settled list starts
   // the selected commit's diff, which must not take the rendered one's anchors.
+  // The slot folds this into the one gate its anchors and its report share.
   const anchorsMatchDiff = renderedHash === hash || files.isPlaceholderData;
   // Both commit queries keep serving the PREVIOUS commit while the selected one
   // loads, so everything derived from them is that commit's until it lands.
@@ -267,6 +350,41 @@ export function CommitDetailView({
     select: selectHead,
   }).data;
   const { requestAmend, forcePushDialog } = useAmendWithConfirm(repoPath);
+  // HEAD's dates change here; any other commit routes through History's
+  // palette action, which owns the editable set, and only for the commit
+  // History has selected.
+  const [editDates, setEditDates] = useState<EditDatesTarget | null>(null);
+  const datesRouteLive = useAvailableActions().has("edit-commit-dates");
+  const storeSelectedHash = useUiStore((s) => s.selectedCommitHash);
+  // Compare and a local pull request host this view too; there, History's
+  // row isn't on screen to explain a held route.
+  const inHistoryTab = useUiStore((s) => s.repoTab === "history");
+  // History's own multi-selection or search holds both routes there; other
+  // hosts have no History selection to defer to.
+  const historyHold = useUiStore((s) => s.historyDatesHold);
+  const selectionHold = inHistoryTab ? historyHold : null;
+  // Edit dates holds through a merge/rebase/cherry-pick/revert, as History's
+  // row does. Fetched only while the actions menu is open; otherwise it serves
+  // whatever the cache holds. A pending or failed read holds nothing (the
+  // dialog still refuses).
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const opState = useQuery({
+    ...opStateOptions(repoPath),
+    enabled: actionsOpen,
+  }).data;
+  const opInProgress = Boolean(
+    opState?.merging ||
+      opState?.rebasing ||
+      opState?.cherryPicking ||
+      opState?.reverting,
+  );
+  // From the status read `head` already observes, so it adds no fetch.
+  const unresolved =
+    useQuery({
+      ...repoStatusOptions(repoPath),
+      select: selectUnresolved,
+    }).data === true;
+  const datesHeld = opInProgress || unresolved;
   const checkoutCommit = useCheckoutCommit(repoPath);
   const revertCommit = useRevertCommit(repoPath);
   const cherryPick = useCherryPick(repoPath);
@@ -285,7 +403,61 @@ export function CommitDetailView({
   // Amend needs the log top AND status HEAD: an outside commit reaches status
   // first, and an amend chosen in that window would land already held.
   const isHead = isLatest && headAgrees(logTop, head?.oid);
+  const datesViaHistory = datesRouteLive && storeSelectedHash === hash;
+  // After Edit dates changes the commit, focus lands on the actions trigger:
+  // the dialog's close lands it when the trigger is mounted, else the
+  // trigger's ref does once the rewritten commit's view renders it. The landing
+  // is stamped with its repo: this instance survives a repo switch, and a
+  // trigger mounted for another repo is not the one the change was made from.
+  const actionsTrigger = useRef<HTMLButtonElement | null>(null);
+  const landOnActions = useRef<{ repo: string } | null>(null);
+  const actionsTriggerRef = (node: HTMLButtonElement | null) => {
+    actionsTrigger.current = node;
+    if (node === null || landOnActions.current === null) return;
+    if (landOnActions.current.repo !== repoPath) {
+      landOnActions.current = null;
+      return;
+    }
+    // Focus on the body or a container of the trigger (the view's focus
+    // host) is focus nobody placed. Containment, not identity: this ref runs
+    // before the host's own ref re-attaches in the same commit.
+    const active = document.activeElement;
+    if (active !== null && !active.contains(node)) {
+      // Focus still in the closing dialog is landed by its close; anywhere
+      // else the user moved on, and a later mount must not take focus back.
+      if (active.closest("[data-edit-dates-dialog]") === null)
+        landOnActions.current = null;
+      return;
+    }
+    landOnActions.current = null;
+    node.focus();
+  };
   const onError = (e: unknown) => toastError(e);
+
+  function openEditDates() {
+    if (datesHeld) return;
+    if (selectionHold !== null) {
+      toast.info(HISTORY_DATES_HOLD_TOAST[selectionHold]);
+      return;
+    }
+    if (!isHead) {
+      dispatchAction("edit-commit-dates");
+      return;
+    }
+    // The pin comes from the cached status branch: `head` above has no
+    // detached flag to build one from. The cache can already name a newer HEAD
+    // than this render's, and a pin on it would amend a commit never shown.
+    const shownHead = queryClient.getQueryData<RepoStatus>(
+      repoStatusOptions(repoPath).queryKey,
+    )?.branch;
+    if (!shownHead?.oid || shownHead.oid !== hash) return;
+    setEditDates({
+      hash,
+      repo: repoPath,
+      expectedHead: shownHead.oid,
+      expectedBranch: headBranchPin(shownHead),
+    });
+  }
 
   // The commit renders only with both reads loaded, so the ladder merges them:
   // a failure beside the other read's refetch in flight hasn't settled.
@@ -327,6 +499,37 @@ export function CommitDetailView({
     if (document.activeElement === document.body)
       focusHost.current?.focus({ preventScroll: true });
   }, [viewFrame]);
+  // True exactly when the early returns below fall through to the content; they
+  // keep their own pane comparisons, which the detail-pane retention scan reads.
+  const commit = details.data;
+  // The header's subject and body scrollers open each commit at the top. Reset
+  // in place, never by a re-key, so a focused subject keeps focus; only for a
+  // commit other than the last one reset for, since an <Activity> re-show
+  // replays this effect over the same commit.
+  const subjectRef = useRef<HTMLHeadingElement | null>(null);
+  const bodyRef = useRef<HTMLParagraphElement | null>(null);
+  const shownHash = commit?.hash;
+  const resetFor = useRef(shownHash);
+  useLayoutEffect(() => {
+    if (shownHash === undefined || shownHash === resetFor.current) return;
+    resetFor.current = shownHash;
+    for (const el of [subjectRef.current, bodyRef.current])
+      if (el) el.scrollTop = 0;
+  }, [shownHash]);
+  const fileList = files.data;
+  const contentArm =
+    pane !== "skeleton" &&
+    pane !== "offline" &&
+    pane !== "error" &&
+    !!commit &&
+    !!fileList;
+  const errorArm = pane !== "skeleton" && pane !== "offline" && !contentArm;
+  // The status counts only while its list is on screen: the skeleton and error
+  // arms render none, though the files read may have settled under them.
+  const statusFilter = {
+    ...filter.rail,
+    settled: filter.rail.settled && contentArm,
+  };
   const shell = (content: ReactNode) => (
     <div
       ref={(node) => {
@@ -334,8 +537,12 @@ export function CommitDetailView({
         focusHost.current = node;
       }}
       tabIndex={-1}
+      // History's rewritten-row landing treats focus here as an app move.
+      data-commit-detail-focus-host=""
       className="flex h-full flex-col outline-none"
     >
+      {/* Outside the content's aria-busy wrapper, in every arm. */}
+      <DetailRailFilterStatus filter={statusFilter} blank={errorArm} />
       {content}
     </div>
   );
@@ -351,7 +558,7 @@ export function CommitDetailView({
       </div>,
     );
   }
-  if (pane === "error" || !details.data || !files.data) {
+  if (pane === "error" || !contentArm) {
     const reason = details.isError
       ? details.error
       : files.isError
@@ -382,9 +589,8 @@ export function CommitDetailView({
     );
   }
 
-  const commit = details.data;
-  const totalAdded = files.data.reduce((sum, f) => sum + f.added, 0);
-  const totalDeleted = files.data.reduce((sum, f) => sum + f.deleted, 0);
+  const totalAdded = fileList.reduce((sum, f) => sum + f.added, 0);
+  const totalDeleted = fileList.reduce((sum, f) => sum + f.deleted, 0);
   // Fade the stale content so the pane never passes it off as current. The ⋯
   // actions act on the `hash` prop, so they stay solid.
   const staleDim = stale && "opacity-80";
@@ -403,13 +609,8 @@ export function CommitDetailView({
   // Identity comes from the `hash` PROP, never `commit.hash`: while the next
   // commit's details load, `details.data` is still the previous commit's
   // placeholder — copying from it would hand over the wrong SHA.
-  async function copyHash() {
-    try {
-      await navigator.clipboard.writeText(hash);
-      toast.success("Commit hash copied");
-    } catch {
-      toast.error("Could not copy to clipboard");
-    }
+  function copyHash() {
+    copyText(hash, "Commit hash copied");
   }
 
   // Each of these asks before it runs, in the same words as the History list's
@@ -492,7 +693,6 @@ export function CommitDetailView({
     }
   }
 
-  const fileList = files.data;
   // The comments pane's file jumps carry a FORGE-derived path (GitHub's patch),
   // but the sidebar + effectivePath guard come from LOCAL `useCommitFiles`. On a
   // rename the two can name the same file differently, so a raw setSelectedPath
@@ -507,8 +707,8 @@ export function CommitDetailView({
   // landed on. No neighbor prefetch on arrow: it fired on every pause and
   // stalled input. Mouse hover still warms a row's diff.
   const onFilesKeyDown = listKeyboardNav({
-    items: fileList,
-    activeIndex: fileList.findIndex((f) => f.path === effectivePath),
+    items: filter.visible,
+    activeIndex: filter.activeIndex,
     onActivate: (file) => setSelectedPath(file.path),
     rowKey: (file) => file.path,
     rowAttr: "data-path",
@@ -521,11 +721,20 @@ export function CommitDetailView({
         aria-busy={Boolean(staleDim)}
       >
         <header className="flex flex-col gap-1 border-b px-4 py-3">
-          <h2 className={cn("text-sm font-medium", PLACEHOLDER_FADE, staleDim)}>
+          <h2
+            ref={subjectRef}
+            tabIndex={0}
+            className={cn(
+              "max-h-10 overflow-y-auto text-sm font-medium break-words outline-none focus-visible:ring-1 focus-visible:ring-ring/50",
+              PLACEHOLDER_FADE,
+              staleDim,
+            )}
+          >
             {commit.subject}
           </h2>
           {commit.body && (
             <p
+              ref={bodyRef}
               className={cn(
                 "max-h-24 overflow-y-auto text-xs whitespace-pre-wrap text-muted-foreground",
                 PLACEHOLDER_FADE,
@@ -535,91 +744,182 @@ export function CommitDetailView({
               {commit.body}
             </p>
           )}
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <span
-              className={cn(
-                "flex items-center gap-2",
-                PLACEHOLDER_FADE,
-                staleDim,
-              )}
-            >
-              <CommitAuthorAvatar
-                name={commit.author}
-                email={commit.authorEmail}
-              />
-              <span>{commit.author}</span>
-              <span>•</span>
-              <span>
-                <RelativeTime date={commit.date} />
-              </span>
-              <span>•</span>
-            </span>
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 font-mono hover:text-foreground"
-              onClick={copyHash}
-              title="Copy full hash"
-            >
-              {hash.slice(0, 7)}
-              <CopyIcon className="size-3" />
-            </button>
-            <span className="flex-1" />
-            <DiffStat
-              added={totalAdded}
-              deleted={totalDeleted}
-              className={cn(
-                "flex items-center gap-2",
-                PLACEHOLDER_FADE,
-                staleDim,
-              )}
-            />
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="Commit actions"
-                  />
-                }
+          {/* The row wraps by item. Each separator hangs in its item's leading
+            slot and the lane is pulled left by that slot inside a clip box, so a
+            line-starting item's separator never paints and none ends a line.
+            The clip box's 4px pad keeps focus rings inside it. */}
+          <div className="-m-1 overflow-hidden p-1">
+            <div className="-ml-5 flex flex-wrap items-center gap-y-1 text-xs text-muted-foreground">
+              <span
+                className={cn(
+                  "relative flex min-w-0 items-center gap-2 pl-5",
+                  PLACEHOLDER_FADE,
+                  staleDim,
+                )}
               >
-                <DotsThreeVerticalIcon />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent className="min-w-56" align="end">
-                <DropdownMenuItem
-                  className={MENU_HELD_ROW_CLASS}
-                  disabled={!isHead}
-                  onClick={() => requestAmend(hash)}
+                <MetaSeparator />
+                <CommitAuthorAvatar
+                  name={commit.author}
+                  email={commit.authorEmail}
+                />
+                <span
+                  className="min-w-0 truncate"
+                  onMouseEnter={clipTitleFromText}
                 >
-                  Amend commit…
-                  {(() => {
-                    // Only HEAD can be amended; until the log and status agree
-                    // on it, the row waits rather than claiming out of reach.
-                    // A log that failed with nothing loaded (and isn't retrying)
-                    // isn't refreshing.
-                    if (isHead) return null;
-                    if (log.data === undefined && refreshFailed(log))
-                      return AMEND_HOLD_HINT["log-unread"];
-                    if (logTop === undefined || isLatest || hash === head?.oid)
-                      return AMEND_HOLD_HINT.refreshing;
-                    return AMEND_HOLD_HINT["not-latest"];
-                  })()}
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={doCheckoutCommit}>
-                  Checkout commit
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={doRevertCommit}>
-                  Revert changes in commit
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={doCherryPick}>
-                  Cherry-pick commit
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={() => copyText(hash, "SHA copied")}>
-                  Copy SHA
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+                  {commit.author}
+                </span>
+              </span>
+              {parseableDate(commit.date) &&
+                (datesDiffer(commit.date, commit.committerDate) ? (
+                  <div
+                    className={cn(
+                      "relative min-w-0 pl-5",
+                      PLACEHOLDER_FADE,
+                      staleDim,
+                    )}
+                  >
+                    <MetaSeparator />
+                    <div className="overflow-hidden">
+                      <div className="-ml-5 flex flex-wrap gap-y-1">
+                        <span className="relative whitespace-nowrap pl-5">
+                          <MetaSeparator />
+                          authored <RelativeTime date={commit.date} />
+                        </span>
+                        <span className="relative whitespace-nowrap pl-5">
+                          <MetaSeparator />
+                          committed <RelativeTime date={commit.committerDate} />
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <span
+                    className={cn(
+                      "relative shrink-0 whitespace-nowrap pl-5",
+                      PLACEHOLDER_FADE,
+                      staleDim,
+                    )}
+                  >
+                    <MetaSeparator />
+                    <RelativeTime date={commit.date} />
+                  </span>
+                ))}
+              <span className="relative shrink-0 pl-5">
+                <MetaSeparator className={cn(PLACEHOLDER_FADE, staleDim)} />
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 font-mono hover:text-foreground"
+                  onClick={copyHash}
+                  title="Copy full hash"
+                >
+                  {hash.slice(0, 7)}
+                  <CopyIcon className="size-3" />
+                </button>
+              </span>
+              <div className="ml-auto flex shrink-0 items-center gap-2 pl-2">
+                <DiffStat
+                  added={totalAdded}
+                  deleted={totalDeleted}
+                  className={cn(
+                    "flex items-center gap-2",
+                    PLACEHOLDER_FADE,
+                    staleDim,
+                  )}
+                />
+                <DropdownMenu onOpenChange={setActionsOpen}>
+                  <DropdownMenuTrigger
+                    ref={actionsTriggerRef}
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label="Commit actions"
+                      />
+                    }
+                  >
+                    <DotsThreeVerticalIcon />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent className="min-w-56" align="end">
+                    <DropdownMenuItem
+                      className={MENU_HELD_ROW_CLASS}
+                      disabled={!isHead}
+                      onClick={() => requestAmend(hash)}
+                    >
+                      Amend commit…
+                      {(() => {
+                        // Only HEAD can be amended; until the log and status agree
+                        // on it, the row waits rather than claiming out of reach.
+                        // A log that failed with nothing loaded (and isn't retrying)
+                        // isn't refreshing.
+                        if (isHead) return null;
+                        if (log.data === undefined && refreshFailed(log))
+                          return AMEND_HOLD_HINT["log-unread"];
+                        if (
+                          logTop === undefined ||
+                          isLatest ||
+                          hash === head?.oid
+                        )
+                          return AMEND_HOLD_HINT.refreshing;
+                        return AMEND_HOLD_HINT["not-latest"];
+                      })()}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      className={MENU_HELD_ROW_CLASS}
+                      disabled={
+                        datesHeld ||
+                        selectionHold !== null ||
+                        (!isHead && !datesViaHistory)
+                      }
+                      onClick={openEditDates}
+                    >
+                      Edit dates…
+                      {(() => {
+                        // The operation first, as History orders it; then
+                        // History's selection, then Amend's own log and HEAD
+                        // holds, then the route's.
+                        switch (true) {
+                          case opInProgress:
+                            return OP_IN_PROGRESS_HINT;
+                          case unresolved:
+                            return RESOLVE_CONFLICTS_HINT;
+                          case selectionHold !== null:
+                            return HISTORY_DATES_HOLD_HINT[selectionHold];
+                          case isHead || datesViaHistory:
+                            return null;
+                          case log.data === undefined && refreshFailed(log):
+                            return AMEND_HOLD_HINT["log-unread"];
+                          case logTop === undefined ||
+                            isLatest ||
+                            hash === head?.oid:
+                            return AMEND_HOLD_HINT.refreshing;
+                          case storeSelectedHash === hash &&
+                            inHistoryTab &&
+                            !datesRouteLive:
+                            return EDIT_DATES_HISTORY_ROW_HINT;
+                          default:
+                            return EDIT_DATES_ELSEWHERE_HINT;
+                        }
+                      })()}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onClick={doCheckoutCommit}>
+                      Checkout commit
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onClick={doRevertCommit}>
+                      Revert changes in commit
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onClick={doCherryPick}>
+                      Cherry-pick commit
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      onClick={() => copyText(hash, "SHA copied")}
+                    >
+                      Copy SHA
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+            </div>
           </div>
           {/* Inert as well as faded while the details are a placeholder: these
             are CLICKABLE links mined from the previous commit's message, kept
@@ -658,12 +958,7 @@ export function CommitDetailView({
           <DetailRail
             ariaLabel="Changed files"
             className={cn(PLACEHOLDER_FADE, staleDim)}
-            header={
-              <p className="truncate text-xs text-muted-foreground">
-                {files.data.length} changed file
-                {files.data.length === 1 ? "" : "s"}
-              </p>
-            }
+            filter={filter.rail}
           >
             {/* overflow-hidden contains the list's natural height (vendored Root is
               `relative`-only) so a long file list can't leak a window scrollbar. */}
@@ -673,7 +968,7 @@ export function CommitDetailView({
                 blameRev={hash}
                 onKeyDown={onFilesKeyDown}
               >
-                {files.data.map((file) => (
+                {filter.visible.map((file) => (
                   <button
                     type="button"
                     key={file.path}
@@ -695,6 +990,7 @@ export function CommitDetailView({
                       added={file.added}
                       deleted={file.deleted}
                       isBinary={file.isBinary}
+                      binaryKind={file.binaryKind}
                     />
                   </button>
                 ))}
@@ -717,16 +1013,17 @@ export function CommitDetailView({
                   <CommitFileDiffSlot
                     repoPath={repoPath}
                     hash={hash}
+                    renderedHash={renderedHash}
                     path={view.file}
                     enabled={diffEnabledFor(view.file)}
                     stale={stale}
                     comments={comments.data}
                     commentsReady={commentsReady}
-                    anchorsOn={commentsReady && anchorsMatchDiff}
+                    mayPaintRendered={anchorsMatchDiff}
+                    pinned={pins.pinned}
                     commentRefs={commentRefs}
                     providerKey={providerKey}
-                    remoteSections={remoteSections}
-                    remoteDiffReady={remoteDiff.isSuccess}
+                    commentPatch={commentPatch}
                     reportRead={diffSlots.reportRead}
                   />
                 ) : (
@@ -746,24 +1043,40 @@ export function CommitDetailView({
           sha={renderedHash}
           canComment={canCommentCommits}
           remoteLabel={remoteLabel}
-          diffSections={providerKey === "github" ? remoteSections : undefined}
+          diffSections={commentPatch}
           // Only GitHub resolves a comment's line through the fetched patch, so only
           // GitHub has to wait for it; the others anchor by plain line and are always
           // ready.
-          diffReady={providerKey !== "github" || remoteDiff.isSuccess}
-          // Inline anchors are off while the diff isn't the rendered commit's, so
-          // the list keeps that file's comments too.
-          selectedPath={anchorsMatchDiff ? deferredPath : null}
-          // A placeholder is the previous file's diff, not the selected one's.
-          selectedBinary={
-            !shownDiff.isPlaceholderData && shownDiff.data?.isBinary === true
-          }
+          diffReady={providerKey !== "github" || commentPatch !== undefined}
+          painted={painted}
+          pins={pins}
           onSelectFile={selectFileFromComments}
           lens="origin"
           stale={stale}
         />
 
         <AmendForcePushDialog {...forcePushDialog} />
+        <EditDatesDialog
+          key={`edit-dates:${repoPath}`}
+          repoPath={repoPath}
+          target={editDates}
+          onClose={() => setEditDates((t) => (t === editDates ? null : t))}
+          // A change landing after the dialog was dismissed arms nothing.
+          onDatesChanged={(_old, _new, closed) => {
+            landOnActions.current = closed ? { repo: repoPath } : null;
+          }}
+          landFocus={() => {
+            const trigger = actionsTrigger.current;
+            if (
+              landOnActions.current?.repo !== repoPath ||
+              !trigger?.isConnected
+            ) {
+              return null;
+            }
+            landOnActions.current = null;
+            return trigger;
+          }}
+        />
         <MergeParentDialog
           repoPath={repoPath}
           target={mergePick}
@@ -786,41 +1099,79 @@ export function CommitDetailView({
 function CommitFileDiffSlot({
   repoPath,
   hash,
+  renderedHash,
   path,
   enabled,
   stale,
   comments,
   commentsReady,
-  anchorsOn,
+  mayPaintRendered,
+  pinned,
   commentRefs,
   providerKey,
-  remoteSections,
-  remoteDiffReady,
+  commentPatch,
   reportRead,
 }: {
   repoPath: string;
   hash: string;
+  /** The commit the header and `comments` describe, which lags `hash` while
+   *  the selected commit's details are a placeholder. */
+  renderedHash: string;
   path: string;
   enabled: boolean;
   /** The commit's details or file list are still the previous commit's. */
   stale: boolean;
   comments: CommitCommentOut[] | undefined;
   commentsReady: boolean;
-  /** Inline anchors are on: the diff is the rendered commit's. */
-  anchorsOn: boolean;
+  /** The diff may still be the rendered commit's (the header's selection
+   *  hasn't moved past it with a settled file list). */
+  mayPaintRendered: boolean;
+  /** The host's open list edits, which draw no anchor here. */
+  pinned: ReadonlySet<string>;
   commentRefs: MarkdownRefs | undefined;
   providerKey: ForgeProvider;
-  remoteSections: DiffSections;
-  remoteDiffReady: boolean;
+  /** GitHub's patch of the rendered commit, the list's too; undefined until
+   *  read, and on every other forge. */
+  commentPatch: DiffSections | undefined;
   reportRead: (read: SlotRead) => void;
 }) {
   const diff = useCommitFileDiff(repoPath, hash, path, enabled);
   useSlotRead(reportRead, diff);
-  const lineAnchors = useCommitLineAnchors(
+  // A placeholder anchors only when its content is this slot's last settled read
+  // of the rendered commit's path: FileDiff echoes only the path, a placeholder
+  // can be a settled read this slot never rendered, and other lines would
+  // misplace its comments or duplicate ones the binary group lists.
+  const [settledRead, setSettledRead] = useState<{
+    hash: string;
+    path: string;
+    data: FileDiff;
+  } | null>(null);
+  if (
+    !diff.isPlaceholderData &&
+    diff.data !== undefined &&
+    (settledRead?.hash !== hash ||
+      settledRead.path !== path ||
+      settledRead.data !== diff.data)
+  )
+    setSettledRead({ hash, path, data: diff.data });
+  // A read of its own key is the rendered commit's only when the selection is:
+  // a cached diff of the selected commit can answer, its fetch disabled, while
+  // the header and comments are still the previous commit's.
+  const diffIsRendered =
+    (!diff.isPlaceholderData && hash === renderedHash) ||
+    (settledRead?.hash === renderedHash &&
+      settledRead.path === path &&
+      sameDiffContent(settledRead.data, diff.data));
+  // Whether the paint is the commit the comments name: the one gate for the
+  // anchors and the pane's painted report, so the list never judges a comment
+  // against another commit's patch.
+  const paintsRendered = mayPaintRendered && diffIsRendered;
+  const { anchors: lineAnchors, renderAnchor } = useCommitLineAnchors(
     comments,
-    providerKey === "github" ? remoteSections : undefined,
-    anchorsOn ? path : null,
+    commentPatch,
+    commentsReady && paintsRendered ? path : null,
     commentRefs,
+    pinned,
   );
   // The diff query outlasts the commit's own stale window with the previous
   // FILE's diff, so the rendered lines can belong to another file or commit than
@@ -832,16 +1183,17 @@ function CommitFileDiffSlot({
     // with a path and line read off the previous one's diff.
     if (diffStale) return undefined;
     // On GitHub the composer recovers its `position` from the FORGE diff; until
-    // that fetch succeeds `remoteSections` is empty, so every line would open the
+    // that read answers there is no patch, so every line would open the
     // composer disabled with "This line isn't in the commit's diff for this file"
     // — a reason that blames the line rather than the missing patch. So keep the
     // line numbers un-clickable (read-only diff) until the remote diff loads; the
     // whole-commit composer in the pane below still works. GitLab/Bitbucket anchor
     // by plain line and need no remote diff, so they're unaffected.
-    if (providerKey === "github" && !remoteDiffReady) return undefined;
+    if (providerKey === "github" && commentPatch === undefined)
+      return undefined;
     return {
       enabled: true,
-      render: ({ side, line, fromLine, onClose }) => (
+      render: ({ side, line, fromLine, onClose, rowsBehind }) => (
         <CommitLineComposer
           repoPath={repoPath}
           sha={hash}
@@ -850,11 +1202,10 @@ function CommitFileDiffSlot({
           line={line}
           fromLine={fromLine}
           provider={providerKey}
-          fileSection={
-            providerKey === "github" ? remoteSections.get(path) : undefined
-          }
+          fileSection={commentPatch?.get(path)}
           onClose={onClose}
           lens="origin"
+          rowsBehind={rowsBehind}
         />
       ),
     };
@@ -865,8 +1216,7 @@ function CommitFileDiffSlot({
     repoPath,
     hash,
     providerKey,
-    remoteSections,
-    remoteDiffReady,
+    commentPatch,
   ]);
   const lineWidget = useSlotWidget(widget);
   return (
@@ -877,7 +1227,9 @@ function CommitFileDiffSlot({
       imageRevs={{ old: `${hash}~1`, new: hash }}
       contentRevs={{ oldRev: `${hash}~1`, newRev: hash }}
       lineAnchors={lineAnchors}
+      renderAnchor={renderAnchor}
       lineWidget={lineWidget}
+      paintsOtherCommit={!paintsRendered}
     />
   );
 }

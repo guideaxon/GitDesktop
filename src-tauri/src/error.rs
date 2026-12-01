@@ -45,8 +45,46 @@ pub enum AppError {
         remote: String,
         remote_branch: String,
     },
+    /// A push, Publish or Create PR refused because the branch carries the Keep local
+    /// mark; the Display line is what GUI toasts and MCP clients read.
+    #[error("\"{branch}\" is marked Keep local, so GitDesktop won't push or publish it. Turn off Keep local in the branch menu to push it.")]
+    BranchKeptLocal { branch: String },
+    /// A push refused before git runs because its remote is a mirror: a bare push there
+    /// mirrors every ref and deletes what the clone lacks.
+    #[error("\"{remote}\" is a mirror remote, so GitDesktop won't push to it. Push from a terminal instead.")]
+    PushRemoteIsMirror { remote: String },
+    /// A push refused because the branch tracks a LOCAL branch (upstream remote `.`): git
+    /// would push into this repository. `upstream` is the bare local branch name.
+    #[error("Push blocked — {branch} tracks a local branch ({upstream}), not a remote.")]
+    PushUpstreamIsLocal { branch: String, upstream: String },
+    /// A push or publish refused because the branch itself is an agent-session branch.
+    #[error("\"{branch}\" is in gd/session/, which is reserved for agent sessions, so GitDesktop won't push or publish it.")]
+    BranchIsAgentSession { branch: String },
+    /// A push refused because it would land on an agent-session branch of `remote`;
+    /// `branch` is the local branch, `dest` the remote branch it resolves to.
+    #[error("\"{branch}\" would push to {remote}/{dest}, which is in gd/session/ — reserved for agent sessions, so GitDesktop won't push to it.")]
+    PushDestinationIsAgentSession {
+        branch: String,
+        remote: String,
+        dest: String,
+    },
+    #[error("{}", crate::git::worktree::diverged_message(shown_path, commits.len(), *more, *dirty))]
+    WorktreeDiverged {
+        path: String,
+        /// git's spelling of the worktree, shown through the Display (`message`); never a wire key.
+        shown_path: String,
+        head: String,
+        commits: Vec<crate::git::worktree::DivergedCommit>,
+        more: bool,
+        dirty: bool,
+        untracked: u32,
+    },
     #[error("not a git repository: {0}")]
     NotARepo(String),
+    /// The OS default action would run this file instead of opening it, so it was
+    /// never handed over. `name` is the file name the frontend's notice shows.
+    #[error("{name} isn't opened with its default program because it would run.")]
+    DefaultOpenRefused { name: String },
     #[error("git executable not found")]
     GitNotFound,
     #[error("GitHub CLI (gh) not found")]
@@ -61,7 +99,9 @@ pub enum AppError {
     Glab(String),
     #[error("{0}")]
     Bitbucket(String),
-    #[error("No Bitbucket account is connected. Add your Atlassian API token in Settings → Accounts.")]
+    #[error(
+        "No Bitbucket account is connected. Add your Atlassian API token in Settings → Accounts."
+    )]
     BitbucketNotConfigured,
     #[error("{0}")]
     Jira(String),
@@ -75,6 +115,89 @@ pub enum AppError {
     Io(#[from] std::io::Error),
     #[error("git operation timed out after {0}s")]
     Timeout(u64),
+    /// A forge write that timed out and may have landed. Built only in forge/mod.rs
+    /// (`write_timed_out`, `request_timed_out`, and `timed_out_write`'s re-lead of one
+    /// already built). Its sentence never starts with `Timeout`'s lead, which is how the
+    /// frontend's `mayHaveLanded` tells the two apart under one kind.
+    #[error("{0}")]
+    WriteTimedOut(String),
+    /// A push that names no remote refused before any spawn because the configured push
+    /// remote (`key`, the winning one of `branch.<b>.pushRemote` / `remote.pushDefault`)
+    /// is empty, an invalid name or not a remote of this repository.
+    #[error("{}", push_remote_unusable_message(branch, key, value))]
+    PushRemoteUnusable {
+        branch: String,
+        key: String,
+        value: String,
+    },
+    /// A push carrying the create-only lease refused because `remote` already holds
+    /// `dest` at another commit; the same commit is not refused. Only `branch` is named as
+    /// not pushed: a tag the same push follows can still land.
+    #[error("{remote} already has a branch named {dest}, and it points at a different commit, so {branch} wasn't pushed.")]
+    PushDestinationExists {
+        branch: String,
+        remote: String,
+        dest: String,
+    },
+    /// A push pinned to the branch it was pressed on, refused because HEAD moved off
+    /// it; `expected` is that branch's short name, or `HEAD` for a detached HEAD.
+    #[error("{}", push_head_moved_message(expected))]
+    PushHeadMoved { expected: String },
+    /// A push pinned to the tip its confirm showed, refused because the branch moved.
+    #[error(
+        "{branch} changed after you confirmed, so nothing was pushed. Review it and push again."
+    )]
+    PushTipMoved { branch: String },
+    /// A pinned bare FORCE push of `branch` refused before any spawn because git's own
+    /// routing would also send other refs: `push.default=matching`, or `remote` (git's
+    /// bare push remote) carrying `remote.<r>.push` refspecs.
+    #[error("{}", push_force_multi_ref_message(branch, remote, *cause))]
+    PushForceMultiRef {
+        branch: String,
+        remote: String,
+        cause: PushMultiRefCause,
+    },
+}
+
+/// Why a bare push would send more than one ref; serialized as `cause`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushMultiRefCause {
+    /// `push.default=matching`.
+    Matching,
+    /// The push remote's own `remote.<r>.push` refspecs.
+    Refspecs,
+}
+
+impl PushMultiRefCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PushMultiRefCause::Matching => "matching",
+            PushMultiRefCause::Refspecs => "refspecs",
+        }
+    }
+}
+
+fn push_force_multi_ref_message(branch: &str, remote: &str, cause: PushMultiRefCause) -> String {
+    match cause {
+        PushMultiRefCause::Matching => format!("push.default is \"matching\" in this repository, so a force push could also rewrite other matching branches. Nothing was pushed. Force-push {branch} from a terminal, naming the branch."),
+        PushMultiRefCause::Refspecs => format!("{remote} has push refspecs of its own, so a force push could rewrite other branches too. Nothing was pushed. Force-push {branch} from a terminal, naming the branch."),
+    }
+}
+
+fn push_remote_unusable_message(branch: &str, key: &str, value: &str) -> String {
+    if value.is_empty() {
+        format!("{key} is set but empty, so \"{branch}\" has no push destination and nothing was pushed. Unset {key}, or set it to the name of one of this repository's remotes.")
+    } else {
+        format!("\"{branch}\" is set to push to \"{value}\" ({key}), which GitDesktop can't use as a push remote, so nothing was pushed. Set {key} to the name of one of this repository's remotes, or unset it.")
+    }
+}
+
+fn push_head_moved_message(expected: &str) -> String {
+    if expected == "HEAD" {
+        "HEAD is no longer detached, so nothing was pushed.".to_string()
+    } else {
+        format!("HEAD is no longer on {expected}, so nothing was pushed.")
+    }
 }
 
 fn git_message(code: i32, stderr: &str) -> String {
@@ -92,8 +215,7 @@ fn git_message(code: i32, stderr: &str) -> String {
 fn busy_message(holder: &str) -> String {
     let mut chars = holder.chars();
     let Some(first) = chars.next() else {
-        return "Another Git operation is still running — try again when it finishes."
-            .to_string();
+        return "Another Git operation is still running — try again when it finishes.".to_string();
     };
     format!(
         "{}{} is still running — try again when it finishes.",
@@ -128,7 +250,16 @@ impl Serialize for AppError {
             AppError::Busy { .. } => "busy",
             AppError::BranchHeld { .. } => "branchHeld",
             AppError::PushUpstreamNameMismatch { .. } => "pushUpstreamNameMismatch",
+            AppError::BranchKeptLocal { .. } => "branchKeptLocal",
+            AppError::PushRemoteIsMirror { .. } => "pushRemoteIsMirror",
+            AppError::PushUpstreamIsLocal { .. } => "pushUpstreamIsLocal",
+            AppError::BranchIsAgentSession { .. } => "branchIsAgentSession",
+            AppError::PushDestinationIsAgentSession { .. } => "pushDestinationIsAgentSession",
+            AppError::WorktreeDiverged { .. } => "worktreeDiverged",
             AppError::NotARepo(_) => "notARepo",
+            // Stable serialized kind — `openWithDefault` catches exactly this one
+            // and shows its own notice with a Show in Explorer action.
+            AppError::DefaultOpenRefused { .. } => "defaultOpenRefused",
             AppError::GitNotFound => "gitNotFound",
             AppError::GhNotFound => "ghNotFound",
             AppError::Gh(_) => "gh",
@@ -145,6 +276,14 @@ impl Serialize for AppError {
             AppError::Command(_) => "command",
             AppError::Io(_) => "io",
             AppError::Timeout(_) => "timeout",
+            // Same kind as `Timeout`, so the label stays "Timed out" and the network
+            // rewrite (forge kinds only) never replaces the sentence.
+            AppError::WriteTimedOut(_) => "timeout",
+            AppError::PushRemoteUnusable { .. } => "pushRemoteUnusable",
+            AppError::PushDestinationExists { .. } => "pushDestinationExists",
+            AppError::PushHeadMoved { .. } => "pushHeadMoved",
+            AppError::PushTipMoved { .. } => "pushTipMoved",
+            AppError::PushForceMultiRef { .. } => "pushForceMultiRef",
         };
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("kind", kind)?;
@@ -156,6 +295,9 @@ impl Serialize for AppError {
             }
             AppError::Busy { holder } => {
                 map.serialize_entry("holder", holder)?;
+            }
+            AppError::DefaultOpenRefused { name } => {
+                map.serialize_entry("name", name)?;
             }
             AppError::BranchHeld {
                 holder,
@@ -176,6 +318,44 @@ impl Serialize for AppError {
                 map.serialize_entry("remote", remote)?;
                 map.serialize_entry("remoteBranch", remote_branch)?;
             }
+            AppError::BranchKeptLocal { branch } => {
+                map.serialize_entry("branch", branch)?;
+            }
+            AppError::PushRemoteIsMirror { remote } => {
+                map.serialize_entry("remote", remote)?;
+            }
+            AppError::PushUpstreamIsLocal { branch, upstream } => {
+                map.serialize_entry("branch", branch)?;
+                map.serialize_entry("upstream", upstream)?;
+            }
+            AppError::BranchIsAgentSession { branch } => {
+                map.serialize_entry("branch", branch)?;
+            }
+            AppError::PushDestinationIsAgentSession {
+                branch,
+                remote,
+                dest,
+            } => {
+                map.serialize_entry("branch", branch)?;
+                map.serialize_entry("remote", remote)?;
+                map.serialize_entry("dest", dest)?;
+            }
+            AppError::WorktreeDiverged {
+                path,
+                shown_path: _,
+                head,
+                commits,
+                more,
+                dirty,
+                untracked,
+            } => {
+                map.serialize_entry("path", path)?;
+                map.serialize_entry("head", head)?;
+                map.serialize_entry("commits", commits)?;
+                map.serialize_entry("more", more)?;
+                map.serialize_entry("dirty", dirty)?;
+                map.serialize_entry("untracked", untracked)?;
+            }
             AppError::Conflict { op, paths, report } => {
                 map.serialize_entry("op", op)?;
                 map.serialize_entry("paths", paths)?;
@@ -192,6 +372,35 @@ impl Serialize for AppError {
                 map.serialize_entry("mergeBase", &d.merge_base)?;
                 map.serialize_entry("forkPoint", &d.fork_point)?;
                 map.serialize_entry("commits", &d.commits)?;
+            }
+            AppError::PushRemoteUnusable { branch, key, value } => {
+                map.serialize_entry("branch", branch)?;
+                map.serialize_entry("key", key)?;
+                map.serialize_entry("value", value)?;
+            }
+            AppError::PushDestinationExists {
+                branch,
+                remote,
+                dest,
+            } => {
+                map.serialize_entry("branch", branch)?;
+                map.serialize_entry("remote", remote)?;
+                map.serialize_entry("dest", dest)?;
+            }
+            AppError::PushHeadMoved { expected } => {
+                map.serialize_entry("expected", expected)?;
+            }
+            AppError::PushTipMoved { branch } => {
+                map.serialize_entry("branch", branch)?;
+            }
+            AppError::PushForceMultiRef {
+                branch,
+                remote,
+                cause,
+            } => {
+                map.serialize_entry("branch", branch)?;
+                map.serialize_entry("remote", remote)?;
+                map.serialize_entry("cause", cause.as_str())?;
             }
             _ => {}
         }
@@ -333,12 +542,203 @@ mod tests {
         assert!(!wire.contains("remote_branch"), "{wire}");
     }
 
+    /// The TS union reads `branch` by key and the toast shows `message`, so both are the contract.
+    #[test]
+    fn branch_kept_local_serializes_to_the_pinned_wire_shape() {
+        let err = AppError::BranchKeptLocal {
+            branch: "feat/x".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"kind":"branchKeptLocal","message":"\"feat/x\" is marked Keep local, so GitDesktop won't push or publish it. Turn off Keep local in the branch menu to push it.","branch":"feat/x"}"#
+        );
+    }
+
+    /// The TS union reads `remote` by key and the toast shows `message`, so both are the contract.
+    #[test]
+    fn push_remote_is_mirror_serializes_to_the_pinned_wire_shape() {
+        let err = AppError::PushRemoteIsMirror {
+            remote: "origin".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"kind":"pushRemoteIsMirror","message":"\"origin\" is a mirror remote, so GitDesktop won't push to it. Push from a terminal instead.","remote":"origin"}"#
+        );
+    }
+
+    /// The TS union reads `branch` and `upstream` by key and the toast shows `message`.
+    #[test]
+    fn push_upstream_is_local_serializes_to_the_pinned_wire_shape() {
+        let err = AppError::PushUpstreamIsLocal {
+            branch: "feat".to_string(),
+            upstream: "main".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "Push blocked — feat tracks a local branch (main), not a remote."
+        );
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"kind":"pushUpstreamIsLocal","message":"Push blocked — feat tracks a local branch (main), not a remote.","branch":"feat","upstream":"main"}"#
+        );
+    }
+
+    /// The TS union reads `branch` by key and the toast shows `message`, so both are the contract.
+    #[test]
+    fn branch_is_agent_session_serializes_to_the_pinned_wire_shape() {
+        let err = AppError::BranchIsAgentSession {
+            branch: "gd/session/x".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "\"gd/session/x\" is in gd/session/, which is reserved for agent sessions, so GitDesktop won't push or publish it."
+        );
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"kind":"branchIsAgentSession","message":"\"gd/session/x\" is in gd/session/, which is reserved for agent sessions, so GitDesktop won't push or publish it.","branch":"gd/session/x"}"#
+        );
+    }
+
+    /// The TS union reads `branch`, `remote` and `dest` by key and the toast shows `message`.
+    #[test]
+    fn push_destination_is_agent_session_serializes_to_the_pinned_wire_shape() {
+        let err = AppError::PushDestinationIsAgentSession {
+            branch: "topic".to_string(),
+            remote: "origin".to_string(),
+            dest: "gd/session/x".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "\"topic\" would push to origin/gd/session/x, which is in gd/session/ — reserved for agent sessions, so GitDesktop won't push to it."
+        );
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"kind":"pushDestinationIsAgentSession","message":"\"topic\" would push to origin/gd/session/x, which is in gd/session/ — reserved for agent sessions, so GitDesktop won't push to it.","branch":"topic","remote":"origin","dest":"gd/session/x"}"#
+        );
+    }
+
+    /// `openWithDefault` matches the kind and names the file from `name`.
+    #[test]
+    fn default_open_refused_serializes_to_the_pinned_wire_shape() {
+        let err = AppError::DefaultOpenRefused {
+            name: "x.bat".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"kind":"defaultOpenRefused","message":"x.bat isn't opened with its default program because it would run.","name":"x.bat"}"#
+        );
+    }
+
     /// A payload-free variant carries kind + message and nothing else.
     #[test]
     fn a_plain_variant_carries_no_payload_keys() {
         assert_eq!(
             serde_json::to_string(&AppError::GitNotFound).unwrap(),
             r#"{"kind":"gitNotFound","message":"git executable not found"}"#
+        );
+    }
+
+    /// `mayHaveLanded` reads kind `timeout` plus a message that is not the bare lead.
+    #[test]
+    fn write_timed_out_serializes_as_a_timeout_with_its_sentence() {
+        let value = serde_json::to_value(AppError::WriteTimedOut("x".to_string())).unwrap();
+        let map = value.as_object().unwrap();
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["kind", "message"]);
+        assert_eq!(map["kind"], "timeout");
+        assert_eq!(map["message"], "x");
+    }
+
+    /// The TS union reads `branch`, `key` and `value` by key; both sentences are pinned.
+    #[test]
+    fn push_remote_unusable_serializes_to_the_pinned_wire_shape() {
+        let err = AppError::PushRemoteUnusable {
+            branch: "feat".to_string(),
+            key: "branch.feat.pushRemote".to_string(),
+            value: "nope".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"kind":"pushRemoteUnusable","message":"\"feat\" is set to push to \"nope\" (branch.feat.pushRemote), which GitDesktop can't use as a push remote, so nothing was pushed. Set branch.feat.pushRemote to the name of one of this repository's remotes, or unset it.","branch":"feat","key":"branch.feat.pushRemote","value":"nope"}"#
+        );
+        let empty = AppError::PushRemoteUnusable {
+            branch: "feat".to_string(),
+            key: "remote.pushDefault".to_string(),
+            value: String::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&empty).unwrap(),
+            r#"{"kind":"pushRemoteUnusable","message":"remote.pushDefault is set but empty, so \"feat\" has no push destination and nothing was pushed. Unset remote.pushDefault, or set it to the name of one of this repository's remotes.","branch":"feat","key":"remote.pushDefault","value":""}"#
+        );
+    }
+
+    /// The TS union reads `branch`, `remote` and `dest` by key.
+    #[test]
+    fn push_destination_exists_serializes_to_the_pinned_wire_shape() {
+        let err = AppError::PushDestinationExists {
+            branch: "feat".to_string(),
+            remote: "fork".to_string(),
+            dest: "feat".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"kind":"pushDestinationExists","message":"fork already has a branch named feat, and it points at a different commit, so feat wasn't pushed.","branch":"feat","remote":"fork","dest":"feat"}"#
+        );
+    }
+
+    /// The TS union reads `expected`; a detached pin gets its own sentence.
+    #[test]
+    fn push_head_moved_serializes_to_the_pinned_wire_shape() {
+        let err = AppError::PushHeadMoved {
+            expected: "feat".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"kind":"pushHeadMoved","message":"HEAD is no longer on feat, so nothing was pushed.","expected":"feat"}"#
+        );
+        let detached = AppError::PushHeadMoved {
+            expected: "HEAD".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_string(&detached).unwrap(),
+            r#"{"kind":"pushHeadMoved","message":"HEAD is no longer detached, so nothing was pushed.","expected":"HEAD"}"#
+        );
+    }
+
+    /// The TS union reads `branch`.
+    #[test]
+    fn push_tip_moved_serializes_to_the_pinned_wire_shape() {
+        let err = AppError::PushTipMoved {
+            branch: "feat".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_string(&err).unwrap(),
+            r#"{"kind":"pushTipMoved","message":"feat changed after you confirmed, so nothing was pushed. Review it and push again.","branch":"feat"}"#
+        );
+    }
+
+    /// The TS union reads `branch`, `remote` and `cause`; both causes' sentences are pinned.
+    #[test]
+    fn push_force_multi_ref_serializes_to_the_pinned_wire_shape() {
+        use super::PushMultiRefCause;
+        let matching = AppError::PushForceMultiRef {
+            branch: "feat".to_string(),
+            remote: "origin".to_string(),
+            cause: PushMultiRefCause::Matching,
+        };
+        assert_eq!(
+            serde_json::to_string(&matching).unwrap(),
+            r#"{"kind":"pushForceMultiRef","message":"push.default is \"matching\" in this repository, so a force push could also rewrite other matching branches. Nothing was pushed. Force-push feat from a terminal, naming the branch.","branch":"feat","remote":"origin","cause":"matching"}"#
+        );
+        let refspecs = AppError::PushForceMultiRef {
+            branch: "feat".to_string(),
+            remote: "fork".to_string(),
+            cause: PushMultiRefCause::Refspecs,
+        };
+        assert_eq!(
+            serde_json::to_string(&refspecs).unwrap(),
+            r#"{"kind":"pushForceMultiRef","message":"fork has push refspecs of its own, so a force push could rewrite other branches too. Nothing was pushed. Force-push feat from a terminal, naming the branch.","branch":"feat","remote":"fork","cause":"refspecs"}"#
         );
     }
 

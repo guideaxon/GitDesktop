@@ -1,6 +1,13 @@
 import { Popover } from "@base-ui/react/popover";
 import { CheckIcon, LockSimpleIcon, NoteIcon } from "@phosphor-icons/react";
-import { Fragment, memo, type ReactNode, useId, useRef } from "react";
+import {
+  Fragment,
+  type KeyboardEvent,
+  memo,
+  type ReactNode,
+  useId,
+  useRef,
+} from "react";
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
 import { Markdown } from "@/components/markdown/markdown";
 import { usePanelPortalContainer } from "@/components/panel-portal";
@@ -25,6 +32,7 @@ import { prPill } from "@/lib/pulls/pr-state";
 import { parseableDate } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import { valueBelongsTo } from "./board-model";
+import { sameRepoSlug } from "./card-destination";
 
 /** How many assignee faces a card shows before the rest collapse into "+N" —
  *  three is what fits beside the number on the narrowest column. */
@@ -427,10 +435,9 @@ export const BoardCard = memo(function BoardCard({
   selected: boolean;
   /** {@link CardTitle}'s tick: selected, in a selection of several. */
   checked: boolean;
-  /** A write is changing this card in place — a draft being converted to an issue, or
-   *  one being edited. BUSY, not disabled: the card is still a real card and still
-   *  opens, and the menu rows that could collide with the write are held by the
-   *  panel. */
+  /** A write is changing this card in place (a draft converted or edited), or its
+   *  open has outlasted the wait threshold. BUSY, not disabled: the card keeps focus,
+   *  still opens, and the menu rows a write could collide with are held by the panel. */
   busy: boolean;
   /** This card's details peek is the one open. Drafts ignore it — their popover is
    *  the card's own trigger and Base UI owns its state. */
@@ -462,6 +469,20 @@ export const BoardCard = memo(function BoardCard({
   // (caller props merge last), which is safe here precisely BECAUSE there is no
   // trigger holding the old one in an `aria-controls`.
   const peekId = useId();
+  // A native button arms its Space activation on the KEYDOWN and clicks on the
+  // keyup, so a chord is judged at the keydown: a modifier released before Space
+  // must not let the keyup open the card. Repeats keep the first press's verdict.
+  const chordSpace = useRef(false);
+  const noteChordSpace = (e: KeyboardEvent) => {
+    if (e.code !== "Space" && e.key !== " ") return;
+    if (hasChordModifier(e)) chordSpace.current = true;
+    else if (!e.repeat) chordSpace.current = false;
+  };
+  const cancelChordSpace = (e: KeyboardEvent) => {
+    if (e.code !== "Space" && e.key !== " ") return;
+    if (chordSpace.current) e.preventDefault();
+    chordSpace.current = false;
+  };
   const content = item.content;
   const shared = {
     "data-card-index": index,
@@ -525,6 +546,11 @@ export const BoardCard = memo(function BoardCard({
     return (
       <Popover.Root>
         <Popover.Trigger
+          // One toggle per multi-click gesture: its later clicks carry `detail` > 1,
+          // while a keyboard-synthesized click carries 0.
+          onClick={(e) => {
+            if (e.detail > 1) e.preventBaseUIHandler();
+          }}
           render={
             <button
               type="button"
@@ -536,6 +562,8 @@ export const BoardCard = memo(function BoardCard({
                 toneClass,
                 busyClass,
               )}
+              onKeyDown={noteChordSpace}
+              onKeyUp={cancelChordSpace}
             />
           }
         >
@@ -592,8 +620,7 @@ export const BoardCard = memo(function BoardCard({
   // means "not known yet", never "different", so the label stays off rather than
   // flickering onto every card.
   const repoLabel =
-    repoSlug !== null &&
-    content.repoNameWithOwner.toLowerCase() !== repoSlug.toLowerCase()
+    repoSlug !== null && !sameRepoSlug(content.repoNameWithOwner, repoSlug)
       ? content.repoNameWithOwner
       : null;
   // The same pair the head line draws, needed again as the peek's own sentence.
@@ -625,7 +652,12 @@ export const BoardCard = memo(function BoardCard({
           toneClass,
           busyClass,
         )}
-        onClick={() => onOpen(item)}
+        // One open per multi-click gesture: its later clicks carry `detail` > 1,
+        // while a keyboard-synthesized click carries 0.
+        onClick={(e) => {
+          if (e.detail > 1) return;
+          onOpen(item);
+        }}
         // Space peeks where Enter opens. These cards are `role="option"` in a roving
         // listbox, where Space previews and Enter activates, and `preventDefault` on
         // the KEYDOWN is what stops the click the browser would otherwise fire on
@@ -633,10 +665,23 @@ export const BoardCard = memo(function BoardCard({
         // returns before the preventDefault, so a bound Ctrl/⌘/Alt+Space still
         // reaches the global listener, which skips defaultPrevented events.
         onKeyDown={(e) => {
-          if (e.key !== " " || hasChordModifier(e)) return;
+          noteChordSpace(e);
+          if (hasChordModifier(e)) return;
+          // A held Enter opens once: a repeat would supersede the open it started
+          // and retire its landing, or open the browser again.
+          if (e.key === "Enter") {
+            if (e.repeat) e.preventDefault();
+            return;
+          }
+          if (e.key !== " ") return;
           e.preventDefault();
+          // A bare repeat after the chord's modifier came up is still the chord.
+          if (e.repeat && chordSpace.current) return;
           onPeekChange(item.itemId);
         }}
+        // A chord's keydown stays un-prevented so a bound chord still reaches
+        // the global listener; an unbound one's activation is cancelled here.
+        onKeyUp={cancelChordSpace}
       >
         {item.isArchived && <ArchivedBadge />}
         {content.kind === "pullRequest" ? (

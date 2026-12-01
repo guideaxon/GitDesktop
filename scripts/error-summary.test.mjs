@@ -21,9 +21,12 @@ const hooks = installSrcHooks();
 after(() => hooks.deregister());
 
 const {
+  BRANCH_PUSHED_DISCLOSURE,
   composedErrorPresentation,
   isTransportError,
+  otherChangesSaved,
   presentError,
+  reviewMayHavePosted,
   RUST_TRANSPORT_PHRASES,
 } = await import("@/lib/error-summary");
 
@@ -1567,16 +1570,115 @@ test("inline surfaces' measured invalid-argument refusals read as sentences", ()
   }
 });
 
-test("a partial-post review failure with a transport tail summarizes as the network line", () => {
-  // The reason SubmitReviewDialog renders its error verbatim: the summary would
-  // drop the "do NOT resubmit" warning (forge/bitbucket.rs submit_review; the
-  // GitLab twin carries the same disclosure).
+test("a partial-post review failure with a transport tail keeps its disclosure", () => {
+  // forge/bitbucket.rs review_submit: the "do NOT resubmit" warning decides the
+  // retry, so only the error in parentheses gives way to the network line.
   const message =
     "The review was posted, but the approve step failed: the 3 review comment(s) were already posted successfully — do NOT resubmit them; only re-run the approve action on Bitbucket. (Bitbucket request failed: error sending request: connection failed)";
   const p = presentError(appError("bitbucket", message));
-  assert.equal(p.summary, reach("Bitbucket"));
-  assert.doesNotMatch(p.summary, /resubmit/);
+  assert.equal(
+    p.summary,
+    `The review was posted, but the approve step failed: the 3 review comment(s) were already posted successfully — do NOT resubmit them; only re-run the approve action on Bitbucket. ${reach("Bitbucket")}`,
+  );
+  assert.equal(p.long, true);
   assert.equal(p.fullText, message);
+});
+
+// Each compound review wrap's Rust text (forge/bitbucket.rs, forge/gitlab.rs)
+// over a timed-out or plain cause: every wrap past the first post may have posted.
+const BB_CAUSE =
+  "Bitbucket request failed: error sending request for url (https://api.bitbucket.org/2.0/x): request timed out";
+const GL_CAUSE = "GitLab CLI timed out after 150s.";
+const LANDED_BB =
+  "the 3 review comment(s) were already posted successfully — do NOT resubmit them; ";
+const LANDED_GL =
+  "the 3 review note(s) were already posted successfully — do NOT resubmit them; ";
+// publish_step_error's sentence for a timed-out publish (forge/gitlab.rs).
+const GL_PUBLISH_TIMED_OUT = `GitLab didn't answer in time while publishing the review's draft notes, so the review may or may not have been submitted. Check the merge request on GitLab before retrying. (${GL_CAUSE})`;
+const POSTED_ROWS = [
+  ["bitbucket", "Changes were requested, but posting the comment failed: Bitbucket API error (500): boom"],
+  ["bitbucket", "Posted 2 of 5 review comments before the failure; the review was not submitted. Check the pull request on Bitbucket before retrying. (Bitbucket API error (500): boom)"],
+  ["bitbucket", `The review was posted, but the approve step failed: ${LANDED_BB}only re-run the approve action on Bitbucket. (Bitbucket API error (500): boom)`],
+  ["bitbucket", `Changes were requested, but Bitbucket didn't answer in time on the comment, so it may or may not have been posted. Check the pull request on Bitbucket before posting it again. (${BB_CAUSE})`],
+  ["bitbucket", `Bitbucket didn't answer in time on the review summary, so it may or may not have been posted. No review comment and no verdict was sent. Check the pull request on Bitbucket before retrying. (${BB_CAUSE})`],
+  ["bitbucket", `Posted 2 of 5 review comments, then Bitbucket didn't answer in time on the next one, so it may or may not have been posted. Nothing after it was sent. Check the pull request on Bitbucket before retrying. (${BB_CAUSE})`],
+  ["bitbucket", "Bitbucket didn't answer in time on the request changes step, so it may or may not have gone through: check the pull request on Bitbucket before running the request changes action again."],
+  ["glab", "Changes were requested, but posting the comment failed: GitLab API error (500): boom"],
+  ["glab", "Saved 2 of 5 review comments as drafts before the failure; the review was not submitted. Check the merge request on GitLab before retrying. (GitLab API error (500): boom)"],
+  ["glab", "The review's draft notes couldn't be published, so the review was not submitted. Check the merge request on GitLab before retrying. (GitLab API error (500): boom)"],
+  ["glab", GL_PUBLISH_TIMED_OUT],
+  ["glab", `The review was posted, but the approve step failed: ${LANDED_GL}only re-run the approve action on GitLab. (GitLab API error (500): boom)`],
+  ["glab", `The review was posted, but GitLab didn't answer in time on the approve step, so it may or may not have gone through: ${LANDED_GL}check the merge request on GitLab before running the approve action again. (${GL_CAUSE})`],
+  ["glab", "Changes were requested, but GitLab didn't answer in time on the comment, so it may or may not have been posted. Check the merge request on GitLab before posting it again."],
+];
+const NOTHING_POSTED_ROWS = [
+  ["bitbucket", "The review summary couldn't be posted, so the review was not submitted: Bitbucket API error (500): boom"],
+  ["glab", "The review summary couldn't be saved as a draft, so the review was not submitted: GitLab API error (500): boom"],
+];
+
+test("a review failure may have posted unless it failed before the first post", () => {
+  for (const [kind, message] of POSTED_ROWS)
+    assert.equal(reviewMayHavePosted(appError(kind, message)), true, message);
+  for (const [kind, message] of NOTHING_POSTED_ROWS)
+    assert.equal(reviewMayHavePosted(appError(kind, message)), false, message);
+  // A landed hedge (kind timeout) may have posted; a bare timeout, a plain
+  // refusal, a row's text under another kind and a non-AppError never did.
+  const hedge =
+    "Bitbucket didn't answer in time, so your change may still have gone through. Check before trying again.";
+  assert.equal(reviewMayHavePosted(appError("timeout", `${hedge}\n${BB_CAUSE}`)), true);
+  assert.equal(reviewMayHavePosted(appError("timeout", "git operation timed out after 30s")), false);
+  assert.equal(reviewMayHavePosted(appError("gh", "HTTP 422: Validation Failed")), false);
+  assert.equal(reviewMayHavePosted(appError("gh", POSTED_ROWS[0][1])), false);
+  assert.equal(reviewMayHavePosted(new Error(POSTED_ROWS[0][1])), false);
+  assert.equal(reviewMayHavePosted(undefined), false);
+});
+
+test("GitLab's timed-out publish keeps its own sentence, the CLI line in parentheses", () => {
+  const p = presentError(appError("glab", GL_PUBLISH_TIMED_OUT));
+  assert.equal(p.summary, GL_PUBLISH_TIMED_OUT);
+  assert.ok(!p.summary.includes("Couldn't reach"), p.summary);
+  assert.equal(reviewMayHavePosted(appError("glab", GL_PUBLISH_TIMED_OUT)), true);
+  // With no CLI line to read back the sentence ends at "retrying.", which only a
+  // lead ending `(?: \(|$)` still matches.
+  const bare = GL_PUBLISH_TIMED_OUT.slice(0, -` (${GL_CAUSE})`.length);
+  assert.ok(bare.endsWith("before retrying."), bare);
+  assert.equal(presentError(appError("glab", bare)).summary, bare);
+  assert.equal(reviewMayHavePosted(appError("glab", bare)), true);
+});
+
+test("a failed summary step may have posted when its own error is an unread reply", () => {
+  const lead = "The review summary couldn't be posted, so the review was not submitted: ";
+  // created_reply_unreadable's sentence for bb_post_json's "review summary" noun.
+  const unread =
+    "Bitbucket accepted the request but its reply couldn't be read, so the review summary may already exist. Check before creating it again.";
+  assert.equal(reviewMayHavePosted(appError("bitbucket", `${lead}${unread}`)), true);
+  assert.equal(
+    reviewMayHavePosted(appError("bitbucket", `${lead}Bitbucket API error (403): forbidden`)),
+    false,
+  );
+  // Another host's sentence under this kind is not this forge's unread reply.
+  const gitlab = unread.replace("Bitbucket", "GitLab");
+  assert.equal(reviewMayHavePosted(appError("bitbucket", `${lead}${gitlab}`)), false);
+});
+
+test("GitLab's failed summary draft may have saved when its POST timed out", () => {
+  const lead =
+    "The review summary couldn't be saved as a draft, so the review was not submitted: ";
+  // run_glab_ex's bare timeout, unhedged: the draft may have been saved.
+  assert.equal(
+    reviewMayHavePosted(appError("glab", `${lead}git operation timed out after 150s`)),
+    true,
+  );
+  assert.equal(
+    reviewMayHavePosted(appError("glab", `${lead}GitLab API error (403): forbidden`)),
+    false,
+  );
+  // Only GitLab's row: a Bitbucket summary that timed out before it was sent (a
+  // connect timeout) embeds its transport line, never a bare timeout, and posted
+  // nothing; a sent one takes its own timed-out row.
+  const bbLead = "The review summary couldn't be posted, so the review was not submitted: ";
+  for (const e of [BB_CAUSE, "git operation timed out after 30s"])
+    assert.equal(reviewMayHavePosted(appError("bitbucket", `${bbLead}${e}`)), false, e);
 });
 
 test("a lead with nothing after it falls back to the kind label", () => {
@@ -1664,3 +1766,404 @@ test("a bare Bitbucket transport failure still reads as unreachable", () => {
     reach("Bitbucket"),
   );
 });
+
+/** `attached_run_failure`'s New pull request line (github/pr.rs), over gh's
+ *  stderr with a transport phrase. */
+const PR_PUSHED_HEADLINE =
+  "The branch was pushed, but the pull request wasn't created because image-1.png didn't upload. Try again.";
+const GH_UPLOAD_TRANSPORT =
+  'failed to upload image-1.png: Post "https://uploads.github.com/": dial tcp 140.82.112.6:443: i/o timeout';
+
+test("New pull request's branch-pushed headline outranks gh's transport tail", () => {
+  assert.ok(PR_PUSHED_HEADLINE.startsWith(BRANCH_PUSHED_DISCLOSURE));
+  const message = `${PR_PUSHED_HEADLINE}\n${GH_UPLOAD_TRANSPORT}`;
+  const p = presentError(appError("gh", message));
+  assert.equal(p.summary, PR_PUSHED_HEADLINE);
+  assert.equal(p.fullText, message);
+  // The rule is gh's alone: the same headline under another forge kind is not claimed.
+  assert.equal(
+    presentError(appError("glab", message)).summary,
+    reach("GitLab"),
+  );
+  // Bitbucket's create wrapper says the branch was pushed in its own words, which
+  // the constant does not claim.
+  assert.ok(
+    !"The branch was pushed, but creating the pull request failed: x".startsWith(
+      BRANCH_PUSHED_DISCLOSURE,
+    ),
+  );
+});
+
+/** `gh_publish_push_error` (github/pr.rs) line one, with `{name}` filled in;
+ *  the original error's Display follows it on the next line. */
+const GH_CREATED_HEADLINE =
+  "The GitHub repository alice/demo WAS created and origin points at it — retry the push.";
+const NO_HOST =
+  "fatal: unable to access 'https://github.com/alice/demo.git/': Could not resolve host: github.com";
+const NO_USERNAME =
+  "fatal: could not read Username for 'https://github.com': terminal prompts disabled";
+const CREDENTIAL_SUMMARY =
+  "No credentials are stored for this remote, and GitDesktop never lets Git prompt for them. Add them to your Git credential helper, then try again.";
+/** A rejection reason the push-rejection family maps, so it would otherwise
+ *  win the summary. */
+const STALE_REJECTION = [
+  "To https://github.com/alice/demo.git",
+  " ! [rejected]        main -> main (stale info)",
+  "error: failed to push some refs to 'https://github.com/alice/demo.git'",
+].join("\n");
+const PUBLISH_PUSH_TAILS = {
+  "an unresolvable host": NO_HOST,
+  "no stored credentials": NO_USERNAME,
+  "a rejected push": STALE_REJECTION,
+  // error.rs busy_message and the Timeout Display.
+  "a busy repository": "Fetch is still running — try again when it finishes.",
+  "a timeout": "git operation timed out after 600s",
+};
+
+test("a publish whose push failed after the create headlines the created repository", () => {
+  for (const [name, tail] of Object.entries(PUBLISH_PUSH_TAILS)) {
+    const message = `${GH_CREATED_HEADLINE}\n${tail}`;
+    const p = presentError(appError("gh", message));
+    assert.equal(p.summary, GH_CREATED_HEADLINE, name);
+    // The original error stays reachable through Details.
+    assert.equal(p.fullText, message, name);
+    assert.ok(p.fullText.includes(tail), name);
+    assert.equal(p.long, true, name);
+  }
+});
+
+// A plain retry fails again on a secret, so the advice to remove it leads; the
+// created sentence stays in Details. Only GitHub prints this block, so the
+// GitLab and Bitbucket publishes can't carry it.
+test("push protection outranks the created headline", () => {
+  const block = [
+    "remote: error: GH013: Repository rule violations found for refs/heads/main.        ",
+    "remote: ",
+    "remote: - GITHUB PUSH PROTECTION        ",
+    "remote:     Resolve the following violations before pushing again        ",
+    "remote: ",
+    "remote:     - Push cannot contain secrets        ",
+    "remote: ",
+    "To https://github.com/alice/demo.git",
+    " ! [remote rejected] main -> main (push declined due to repository rule violations)",
+    "error: failed to push some refs to 'https://github.com/alice/demo.git'",
+  ].join("\n");
+  const message = `${GH_CREATED_HEADLINE}\n${block}`;
+  const p = presentError(appError("gh", message));
+  assert.match(
+    p.summary,
+    /^GitHub blocked this push because it detected a likely secret/,
+  );
+  assert.ok(p.fullText.includes(GH_CREATED_HEADLINE));
+  assert.equal(p.long, true);
+});
+
+test("the GitLab and Bitbucket created-repository headlines, and every provider's refusal headline, lead the same way", () => {
+  for (const [kind, headline] of [
+    [
+      "glab",
+      "Publishing didn't finish, but the project WAS created at alice/demo on GitLab — add it as a remote and push manually, or delete it there and retry.",
+    ],
+    [
+      "bitbucket",
+      "The repository WAS created at https://bitbucket.org/ws/repo and origin points at it — retry the push.",
+    ],
+  ]) {
+    const p = presentError(appError(kind, `${headline}\n${NO_USERNAME}`));
+    assert.equal(p.summary, headline, kind);
+  }
+  const refusal = `"feat/x" is marked Keep local, so GitDesktop won't push or publish it. Turn off Keep local in the branch menu to push it.`;
+  for (const [kind, lead] of [
+    [
+      "glab",
+      "Publishing didn't finish, but the project WAS created at me/demo on GitLab and added as the origin remote.",
+    ],
+    [
+      "gh",
+      "Publishing didn't finish, but the GitHub repository alice/demo WAS created and origin points at it.",
+    ],
+    [
+      "bitbucket",
+      "Publishing didn't finish, but the repository WAS created at https://bitbucket.org/acme/demo and origin points at it.",
+    ],
+  ]) {
+    const p = presentError(appError(kind, `${lead}\n${refusal}`));
+    assert.equal(p.summary, lead, kind);
+  }
+});
+
+test("a gh network or credential failure without the created headline keeps its summary", () => {
+  assert.equal(presentError(appError("gh", NO_HOST)).summary, reach("GitHub"));
+  assert.equal(
+    presentError(appError("gh", NO_USERNAME)).summary,
+    CREDENTIAL_SUMMARY,
+  );
+  // The marker counts on line one only, and only for the publishing kinds.
+  assert.equal(
+    presentError(appError("gh", `${NO_USERNAME}\n${GH_CREATED_HEADLINE}`))
+      .summary,
+    CREDENTIAL_SUMMARY,
+  );
+  assert.equal(
+    presentError(gitError(`${GH_CREATED_HEADLINE}\n${NO_USERNAME}`)).summary,
+    CREDENTIAL_SUMMARY,
+  );
+});
+
+// Measured: `gh pr checkout --worktree` onto a branch another worktree holds.
+const WORKTREE_IN_USE = [
+  "Preparing worktree (checking out 'tw-resolve-head')",
+  "fatal: 'tw-resolve-head' is already used by worktree at 'C:/wt/other'",
+].join("\n");
+
+test("git's Preparing worktree progress line never headlines the failure", () => {
+  for (const err of [
+    appError("gh", WORKTREE_IN_USE),
+    gitError(WORKTREE_IN_USE),
+    gitError(WORKTREE_IN_USE.replaceAll("\n", "\r\n")),
+  ]) {
+    const p = presentError(err);
+    assert.equal(
+      p.summary,
+      "'tw-resolve-head' is already used by worktree at 'C:/wt/other'",
+    );
+    // Details keep the whole report, progress line included.
+    assert.match(p.fullText, /^Preparing worktree \(checking out/);
+    assert.match(p.fullText, /already used by worktree/);
+    assert.equal(p.long, true);
+  }
+});
+
+test("a one-line failure and a lone progress line keep their headline", () => {
+  assert.equal(
+    presentError(gitError("fatal: not a git repository")).summary,
+    "not a git repository",
+  );
+  assert.equal(
+    presentError(appError("gh", "pull request not found")).summary,
+    "pull request not found",
+  );
+  // gh_pr_checkout_worktree's rewrite of gh's non-empty-folder refusal.
+  const notEmpty = presentError(
+    appError(
+      "gh",
+      "C:/wt/pr-7 isn't empty — pick a new or empty folder.\n\n--worktree path must be empty: C:\\wt\\pr-7",
+    ),
+  );
+  assert.equal(
+    notEmpty.summary,
+    "C:/wt/pr-7 isn't empty — pick a new or empty folder.",
+  );
+  assert.match(notEmpty.fullText, /--worktree path must be empty/);
+  // With nothing else to say, the progress line is still better than a blank.
+  assert.equal(
+    presentError(gitError("Preparing worktree (new branch 'x')")).summary,
+    "Preparing worktree (new branch 'x')",
+  );
+});
+
+// The push refusals Rust types: each wire payload, exactly as serialized, takes
+// the kind label "Push blocked" (shown in Details) with its message as the summary.
+test("the Keep local, mirror, local-upstream and agent-session push refusals label as Push blocked", () => {
+  const payloads = [
+    `{"kind":"branchKeptLocal","message":"\\"feat/x\\" is marked Keep local, so GitDesktop won't push or publish it. Turn off Keep local in the branch menu to push it.","branch":"feat/x"}`,
+    `{"kind":"pushRemoteIsMirror","message":"\\"origin\\" is a mirror remote, so GitDesktop won't push to it. Push from a terminal instead.","remote":"origin"}`,
+    '{"kind":"pushUpstreamIsLocal","message":"Push blocked — feat tracks a local branch (main), not a remote.","branch":"feat","upstream":"main"}',
+    `{"kind":"branchIsAgentSession","message":"\\"gd/session/x\\" is in gd/session/, which is reserved for agent sessions, so GitDesktop won't push or publish it.","branch":"gd/session/x"}`,
+    `{"kind":"pushDestinationIsAgentSession","message":"\\"topic\\" would push to origin/gd/session/x, which is in gd/session/ — reserved for agent sessions, so GitDesktop won't push to it.","branch":"topic","remote":"origin","dest":"gd/session/x"}`,
+    `{"kind":"pushRemoteUnusable","message":"\\"feat\\" is set to push to \\"nope\\" (branch.feat.pushRemote), which GitDesktop can't use as a push remote, so nothing was pushed. Set branch.feat.pushRemote to the name of one of this repository's remotes, or unset it.","branch":"feat","key":"branch.feat.pushRemote","value":"nope"}`,
+    `{"kind":"pushRemoteUnusable","message":"remote.pushDefault is set but empty, so \\"feat\\" has no push destination and nothing was pushed. Unset remote.pushDefault, or set it to the name of one of this repository's remotes.","branch":"feat","key":"remote.pushDefault","value":""}`,
+    `{"kind":"pushDestinationExists","message":"fork already has a branch named feat, and it points at a different commit, so feat wasn't pushed.","branch":"feat","remote":"fork","dest":"feat"}`,
+    '{"kind":"pushHeadMoved","message":"HEAD is no longer on feat, so nothing was pushed.","expected":"feat"}',
+    '{"kind":"pushHeadMoved","message":"HEAD is no longer detached, so nothing was pushed.","expected":"HEAD"}',
+    '{"kind":"pushTipMoved","message":"feat changed after you confirmed, so nothing was pushed. Review it and push again.","branch":"feat"}',
+    `{"kind":"pushForceMultiRef","message":"push.default is \\"matching\\" in this repository, so a force push could also rewrite other matching branches. Nothing was pushed. Force-push feat from a terminal, naming the branch.","branch":"feat","remote":"origin","cause":"matching"}`,
+    '{"kind":"pushForceMultiRef","message":"origin has push refspecs of its own, so a force push could rewrite other branches too. Nothing was pushed. Force-push feat from a terminal, naming the branch.","branch":"feat","remote":"origin","cause":"refspecs"}',
+  ];
+  for (const wire of payloads) {
+    const e = JSON.parse(wire);
+    const p = presentError(e);
+    assert.equal(p.label, "Push blocked", e.kind);
+    assert.equal(p.summary, e.message, e.kind);
+  }
+});
+
+/** github/pr.rs (`edit_body_dropped_text`): an edit whose description upload
+ *  failed after the title and base were saved; gh's transport stderr follows it. */
+const BODY_DROPPED =
+  "The description wasn't saved because image-1.png didn't upload. Your other changes were saved. Save again to retry.";
+const DIAL_TAIL =
+  'Post "https://uploads.github.com/": dial tcp 140.82.112.6:443: i/o timeout';
+
+test("an edit that saved its other changes headlines that, over a network tail", () => {
+  for (const kind of ["gh"]) {
+    const message = `${BODY_DROPPED}\n${DIAL_TAIL}`;
+    const p = presentError(appError(kind, message));
+    assert.equal(p.summary, BODY_DROPPED, kind);
+    assert.equal(p.fullText, message, kind);
+    assert.equal(p.long, true, kind);
+    assert.equal(otherChangesSaved(appError(kind, message)), true, kind);
+  }
+});
+
+test("only line one of a gh error carries the saved-changes marker", () => {
+  const later = `${DIAL_TAIL}\n${BODY_DROPPED}`;
+  assert.equal(presentError(appError("gh", later)).summary, reach("GitHub"));
+  assert.equal(otherChangesSaved(appError("gh", later)), false);
+  assert.equal(otherChangesSaved(appError("git", BODY_DROPPED)), false);
+  assert.equal(otherChangesSaved(new Error(BODY_DROPPED)), false);
+  assert.equal(otherChangesSaved(BODY_DROPPED), false);
+});
+
+test("a gh line one carrying the marker without the producer's lead is no saved disclosure", () => {
+  const midLine =
+    "HTTP 422: Validation failed. Your other changes were saved. Save again to retry.";
+  assert.equal(otherChangesSaved(appError("gh", midLine)), false);
+  assert.equal(
+    otherChangesSaved(appError("gh", `${midLine}\n${DIAL_TAIL}`)),
+    false,
+  );
+  const leadOnly =
+    "The description wasn't saved because image-1.png didn't upload.";
+  assert.equal(otherChangesSaved(appError("gh", leadOnly)), false);
+});
+
+test("a GitLab edit that saved nothing keeps the network rewrite", () => {
+  const message = `Nothing was saved. GitLab didn't accept image-1.png.\n${DIAL_TAIL}`;
+  assert.equal(
+    presentError(appError("glab", message)).summary,
+    reach("GitLab"),
+  );
+  assert.equal(otherChangesSaved(appError("glab", message)), false);
+  // No GitLab route emits the saved-changes marker, so line one carrying it
+  // is not headlined either.
+  const marked = `${BODY_DROPPED}\n${DIAL_TAIL}`;
+  assert.equal(presentError(appError("glab", marked)).summary, reach("GitLab"));
+  assert.equal(otherChangesSaved(appError("glab", marked)), false);
+});
+
+for (const verb of ["created", "posted"]) {
+  const headline = `Nothing was ${verb} because image-1.png didn't upload. Try again.`;
+  const message = `${headline}\n${DIAL_TAIL}`;
+
+  test(`a gh "Nothing was ${verb} because" line one outranks the network rewrite`, () => {
+    // The tail alone is a transport failure the summary rewrites.
+    assert.equal(
+      presentError(appError("gh", `gh: upload failed\n${DIAL_TAIL}`)).summary,
+      reach("GitHub"),
+    );
+    const p = presentError(appError("gh", message));
+    assert.equal(p.summary, headline);
+    assert.equal(p.long, true);
+    assert.equal(p.fullText, message);
+    assert.ok(p.fullText.includes(DIAL_TAIL));
+  });
+
+  test(`the "Nothing was ${verb} because" rule reads line one alone`, () => {
+    const message = `gh: upload failed\n${headline}\n${DIAL_TAIL}`;
+    assert.equal(
+      presentError(appError("gh", message)).summary,
+      reach("GitHub"),
+    );
+  });
+
+  test(`the "Nothing was ${verb} because" rule reads the gh kind alone`, () => {
+    // git is no network kind: its summary is line one by the plain fall-through.
+    assert.equal(presentError(appError("git", message)).summary, headline);
+    assert.equal(
+      presentError(appError("glab", message)).summary,
+      reach("GitLab"),
+    );
+  });
+}
+
+// The merge state guard's read-failure refusals (github/pr.rs, forge/gitlab.rs,
+// forge/bitbucket.rs) lead with a sentence the summary must keep, a transport cause
+// included: read from the Rust consts, so a one-sided copy change fails here.
+const { readFileSync: readMergeGuardSource } = await import("node:fs");
+const MERGE_GUARD_SOURCES = {
+  gh: new URL("../src-tauri/src/github/pr.rs", import.meta.url),
+  glab: new URL("../src-tauri/src/forge/gitlab.rs", import.meta.url),
+  bitbucket: new URL("../src-tauri/src/forge/bitbucket.rs", import.meta.url),
+};
+
+/** One single-line Rust string const; fails closed, naming why it can't be read. */
+function mergeGuardConst(kind, name) {
+  const source = readMergeGuardSource(MERGE_GUARD_SOURCES[kind], "utf8");
+  const head = `const ${name}: &str =`;
+  const at = source.indexOf(head);
+  assert.ok(at >= 0, `${name}: missing const in the ${kind} source`);
+  const literal = new RegExp(`const ${name}: &str =\\s*"([^"\\\\]*)";`).exec(
+    source,
+  );
+  if (!literal) {
+    const rest = source.slice(at + head.length, source.indexOf(";", at));
+    assert.fail(
+      rest.includes("\\")
+        ? `${name}: the literal holds a \\ (a continuation or escape)`
+        : `${name}: not one plain string literal`,
+    );
+  }
+  return literal[1];
+}
+
+const MERGE_GUARD_CASES = [
+  {
+    kind: "gh",
+    name: "GH_UNREACHABLE_LEAD",
+    causes: [
+      "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com",
+      'Get "https://api.github.com/": dial tcp 140.82.112.6:443: connect: connection refused',
+      'Get "https://api.github.com/repos/o/r/pulls/401": dial tcp 140.82.112.6:443: connect: connection refused',
+    ],
+  },
+  {
+    kind: "gh",
+    name: "GH_UNCONFIRMED_LEAD",
+    causes: [
+      "gh: Not Found (HTTP 404)",
+      "HTTP 401: Bad credentials (https://api.github.com/repos/o/r/pulls/7)",
+    ],
+  },
+  {
+    kind: "glab",
+    name: "GL_UNREACHABLE_LEAD",
+    causes: [
+      'Get "https://gitlab.com/api/v4/projects/1/merge_requests/1": dial tcp 140.82.112.6:443: i/o timeout',
+    ],
+  },
+  {
+    kind: "glab",
+    name: "GL_UNCONFIRMED_LEAD",
+    causes: ["glab: 404 Not Found (HTTP 404)"],
+  },
+  {
+    kind: "bitbucket",
+    name: "BB_UNREACHABLE_LEAD",
+    causes: [
+      "Bitbucket request failed: error sending request for url (https://api.bitbucket.org/2.0/repositories/w/r/pullrequests/1?fields=state): connection failed",
+      "Bitbucket request failed: error sending request for url (https://api.bitbucket.org/2.0/repositories/w/r/pullrequests/1?fields=state): request timed out",
+    ],
+  },
+  {
+    kind: "bitbucket",
+    name: "BB_UNCONFIRMED_LEAD",
+    causes: [
+      "HTTP 404",
+      "Bitbucket rejected the request (401) — your API token may be expired or revoked. Reconnect it in Settings → Accounts.",
+    ],
+  },
+];
+
+for (const { kind, name, causes } of MERGE_GUARD_CASES) {
+  for (const cause of causes) {
+    test(`a merge state guard ${name} refusal keeps its sentence as the summary: ${cause.split("\n")[0]}`, () => {
+      const lead = mergeGuardConst(kind, name);
+      assert.ok(lead.startsWith("Couldn't "), lead);
+      const message = `${lead}\n${cause}`;
+      const p = presentError(appError(kind, message));
+      assert.equal(p.summary, lead);
+      assert.equal(p.fullText, message);
+    });
+  }
+}

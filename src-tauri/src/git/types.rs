@@ -34,6 +34,23 @@ pub struct FileEntry {
     pub orig_path: Option<String>,
     pub staged: Option<ChangeKind>,
     pub unstaged: Option<ChangeKind>,
+    /// Present exactly on a submodule row: porcelain v2's `S<c><m><u>` token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submodule: Option<SubmoduleChange>,
+}
+
+/// What porcelain v2's submodule token says changed: the checked-out commit, tracked
+/// files inside, untracked files inside. It carries no direction for the commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmoduleChange {
+    pub commit_changed: bool,
+    pub tracked_modified: bool,
+    pub untracked: bool,
+    /// The record's worktree mode is a gitlink (`mW == 160000`): true on an ordinary
+    /// submodule row and on a file that became a submodule; false when a file now sits
+    /// where the gitlink was, and on a deletion, staged or not (`000000`: no file either).
+    pub worktree_is_gitlink: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,9 +77,10 @@ pub struct BranchHead {
     /// A branch-name mismatch on a BRANCH upstream that a bare `git push` would be
     /// refused for: live branch upstream whose name differs from the local one,
     /// push.default unset or `simple`, effective push remote == the upstream's
-    /// remote, and no `remote.<R>.push` refspec. Never set for a non-branch
-    /// upstream (`refs/pull/N/head`), which keeps a plain Push whose refusal shows
-    /// git's own message. When true, `upstream_remote` and `upstream_branch` are
+    /// remote, no `remote.<R>.push` refspec, and that remote no mirror (git
+    /// mirror-pushes there instead, and the app refuses the push). Never set for a
+    /// non-branch upstream (`refs/pull/N/head`), which keeps a plain Push whose
+    /// refusal shows git's own message. When true, `upstream_remote` and `upstream_branch` are
     /// always Some (the UI builds its labels from them).
     pub push_name_mismatch: bool,
     /// Whether `upstream_branch` is the upstream remote's default branch (its
@@ -71,10 +89,10 @@ pub struct BranchHead {
     /// The remote a BARE push of this branch lands on: `%(push…)` read with the push
     /// config where that changes the answer (matching, triangular `simple`), so a
     /// git without the atoms may still carry a config-derived destination. None when
-    /// unresolvable (a push remote with its own push refspecs or `remote.<r>.mirror`
-    /// set among them: git's bare push runs as configured) or there is no upstream (the
-    /// read only runs beside one). A destination that is the branch's own same-named
-    /// live upstream reads no config, so it stays Some even on a mirror remote.
+    /// unresolvable (a push remote with its own push refspecs, where git's bare push runs
+    /// as configured, or a mirror, where every app push is refused) or there is no
+    /// upstream (the read only runs beside one). A destination that is the branch's own
+    /// same-named live upstream reads no config, so it stays Some even on a mirror remote.
     pub push_remote: Option<String>,
     /// The branch a bare push creates or updates on `push_remote`. Both Some or both
     /// None.
@@ -108,13 +126,33 @@ pub struct Branch {
     /// "no upstream" for pushed-ness decisions.
     pub upstream_gone: bool,
     /// The remote of the branch's upstream (`%(upstream:remotename)`), e.g.
-    /// `origin` — null when untracked. Authoritative source for which remote a
-    /// push targets; the UI must never re-derive it from the upstream string.
+    /// `origin` — null when untracked. The tracking remote, which a push follows only as
+    /// its third choice: a named remote, else a configured push remote, else this one
+    /// while the upstream is live, else `origin`. The destination comes from
+    /// `named_push_remote` / `named_push_branch`.
     pub upstream_remote: Option<String>,
     /// The upstream's ref on its remote (`%(upstream:remoteref)`, e.g.
     /// `refs/heads/main`); None when untracked. Cross-name decisions read this,
     /// never the short `upstream` string (remote names may contain `/`).
     pub upstream_remote_ref: Option<String>,
+    /// Marked Keep local (the `keep_local_key` config key): true for any value git
+    /// does not read as false, a junk one included; the last entry wins. One exception:
+    /// a junk entry before a final false lists unmarked while the push guard refuses.
+    pub keep_local: bool,
+    /// The live upstream on a named remote is that remote's default branch: its
+    /// `refs/remotes/<remote>/HEAD` symref targets `%(upstream)`. False whenever that is
+    /// unknown (no or a dangling HEAD symref), gone, local `.`, or not a branch.
+    pub upstream_is_remote_default: bool,
+    /// The live upstream has another name, which the branch's reflog shows it was renamed
+    /// from, and that upstream is not measured as the remote's default. Read by the
+    /// switcher's PR chip only; nothing decides a create from it.
+    pub renamed_from_upstream: bool,
+    /// Where a push of this branch naming no remote lands (remote and branch there, both
+    /// set or both None): None when refused or when the routing could not be read.
+    pub named_push_remote: Option<String>,
+    pub named_push_branch: Option<String>,
+    /// That push is refused for a routing reason.
+    pub named_push_refused: bool,
 }
 
 /// A branch that exists on a remote but not (yet) as a local branch — offered in
@@ -128,6 +166,8 @@ pub struct RemoteBranch {
     pub remote: String,
     /// ISO-8601 committer date of the branch tip (for recency sorting).
     pub last_commit_date: String,
+    /// The tracking ref's commit id as of the last fetch.
+    pub tip: String,
 }
 
 /// How far a local branch sits from a base branch (the default branch), for
@@ -160,6 +200,14 @@ pub struct FileDiff {
     pub old_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BinaryKind {
+    Mode,
+    Renamed,
+    RenamedMode,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffStatEntry {
@@ -167,6 +215,8 @@ pub struct DiffStatEntry {
     pub added: u32,
     pub deleted: u32,
     pub is_binary: bool,
+    /// Only proven unchanged binary content receives a kind; unknown stays null.
+    pub binary_kind: Option<BinaryKind>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -193,6 +243,9 @@ pub struct CommitSummary {
     /// no-reply login or Gravatar); empty when git records no author email.
     pub author_email: String,
     pub date: String,
+    /// Committer date (%cI): when this commit object was made, which a rewrite
+    /// restamps. `date` is the author date.
+    pub committer_date: String,
     /// Tags pointing at this commit (from %D decorations).
     pub tags: Vec<String>,
     /// More than one parent — history rewriting must not cross it.
@@ -246,7 +299,11 @@ pub struct CommitDetails {
     pub body: String,
     pub author: String,
     pub author_email: String,
+    /// Author date, strict ISO 8601 (%aI).
     pub date: String,
+    /// Committer date, strict ISO 8601 (%cI); may differ from `date` after a
+    /// rewrite, a cherry-pick or an applied patch.
+    pub committer_date: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -279,11 +336,21 @@ pub struct CommitAuthor {
     pub email: String,
 }
 
+/// A commit timestamp as git records it: seconds since the Unix epoch plus the UTC offset in minutes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDate {
+    pub epoch_seconds: i64,
+    pub offset_minutes: i32,
+}
+
 /// One resulting commit in a history rewrite: a single hash is a plain
 /// pick; several hashes squash into one commit carrying `message`. `edit`
 /// flags the commit to pause at (only the interactive-rebase path honors it;
-/// the atomic replay engine ignores it).
-#[derive(Debug, Clone, serde::Deserialize)]
+/// the atomic replay engine ignores it). A date left `None` keeps git's own
+/// behaviour (author date kept, committer date = now); a fold group's dates apply
+/// to the one commit it makes.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RewriteStep {
     pub hashes: Vec<String>,
@@ -291,6 +358,10 @@ pub struct RewriteStep {
     pub message: Option<String>,
     #[serde(default)]
     pub edit: bool,
+    #[serde(default)]
+    pub author_date: Option<CommitDate>,
+    #[serde(default)]
+    pub committer_date: Option<CommitDate>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -320,21 +391,84 @@ pub struct Submodule {
     pub sha: String,
     /// `git describe` of the checked-out commit, when available.
     pub describe: String,
-    /// "ok" | "uninitialized" | "modified" | "conflict".
+    /// "ok" | "uninitialized" | "modified" | "conflict" | "unreadable".
     pub status: String,
+    /// Why git couldn't read this submodule; Some exactly when `status` is
+    /// "unreadable", whose `sha` is the index's gitlink and `describe` "".
+    pub unreadable_reason: Option<String>,
 }
 
-/// What `git_submodule_remove` actually did. A dirty-worktree refusal is DATA,
-/// not an error, so the caller can offer the force retry without parsing stderr.
+/// What `git_submodule_remove` actually did. A dirty-worktree or unreadable
+/// refusal is DATA, not an error, so the caller can offer the force retry without
+/// parsing stderr.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmoduleRemoveOutcome {
     /// The submodule worktree had local changes and `force` was off: NOTHING was
     /// mutated.
     pub refused_dirty: bool,
+    /// Git couldn't read the submodule or its status and `force` was off: NOTHING
+    /// was mutated. The clause completes "Git couldn't read <path>: <clause>", with
+    /// no trailing period.
+    pub refused_unreadable: Option<String>,
     pub module_data_deleted: bool,
     /// Deletion was requested and failed; the removal itself is still staged.
     pub module_data_error: Option<String>,
+}
+
+/// What sits at a submodule's path in the parent's working tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SubmoduleCheckout {
+    /// A repository of its own, whose status read answered.
+    Ok,
+    /// A folder with no `.git` entry: git inside it would answer for the PARENT.
+    NotInitialized,
+    /// Nothing at the path.
+    Missing,
+    /// Something other than a folder (a file) at the path.
+    Replaced,
+    /// The submodule's own status read failed; `reason` says how.
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmoduleCommit {
+    pub sha: String,
+    pub subject: String,
+}
+
+/// One side of a submodule row, for the Changes pane. Every no-checkout outcome and
+/// an unreadable submodule are states here, never an error.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmoduleChanges {
+    pub path: String,
+    pub staged: bool,
+    pub checkout: SubmoduleCheckout,
+    /// Some, and never empty, exactly when `checkout` is `Unreadable`.
+    pub reason: Option<String>,
+    /// The submodule's branch; None when detached or the checkout isn't `Ok`.
+    pub branch: Option<String>,
+    pub detached: bool,
+    /// The checked-out commit; None when unborn or the checkout isn't `Ok`.
+    pub head: Option<String>,
+    /// "Before": HEAD's gitlink on the staged side, else the index's.
+    pub from_sha: Option<String>,
+    /// "After": the index's gitlink on the staged side, else `head`.
+    pub to_sha: Option<String>,
+    /// False when the four range fields below were NOT measured.
+    pub range_known: bool,
+    /// In `to` and not in `from`, newest first, at most 50.
+    pub ahead: Vec<SubmoduleCommit>,
+    pub ahead_count: u32,
+    /// In `from` and not in `to`, newest first, at most 50.
+    pub behind: Vec<SubmoduleCommit>,
+    pub behind_count: u32,
+    /// The submodule's own status rows in git's order, at most 100; empty when staged.
+    pub files: Vec<FileEntry>,
+    pub files_total: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

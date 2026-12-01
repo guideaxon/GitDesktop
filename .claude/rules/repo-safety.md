@@ -1,14 +1,21 @@
 # Repo safety rules (always loaded)
 
 > Excerpted from `.claude/skills/gd-conventions/SKILL.md` (the canonical playbook; a
-> change to one of these rules also updates every file that restates it, such as this
-> excerpt and the repo `AGENTS.md`). Consult that skill before writing any code here.
+> change to one of these rules also updates every file that restates it: this excerpt,
+> `.claude/rules/rust-tauri.md` (rule 2), the root `CLAUDE.md` (rules 1, 2 and 4),
+> `CONTRIBUTING.md` (rules 1, 2 and 4), `.github/skills/code-review/SKILL.md` (rules 1
+> and 3), the repo `AGENTS.md`, the gitignored local mounts `.claude/agents/` and
+> `.claude/skills/delegate/` where present (rule 4), and any carrier added later).
+> Consult that skill before writing any code here.
 
 1. **Don't edit `src/components/ui/`** — vendored primitives; fix at the call site. That
    folder's `README.md` inventories sanctioned local modifications.
-2. **Never repo-wide `cargo fmt`** in `src-tauri`. New files only:
-   `rustfmt --edition 2021 <that file>` — and never on a `mod.rs` (rustfmt follows
-   `mod` declarations into every child file).
+2. **Rust stays `cargo fmt`-clean.** Run `cargo fmt --manifest-path src-tauri/Cargo.toml`
+   in your own task worktree, never in the shared main checkout, where other sessions'
+   uncommitted work sits; there, run it with `--check` and format only the files you
+   edited with `rustfmt --edition 2021 --config skip_children=true <file>`. CI checks
+   the whole crate; `cargo fmt` leaves the vendored `src-tauri/vendor/portable-pty`
+   package alone.
 3. **`gd/session/*` branches are filtered from every branch surface** and never deleted —
    the user dogfoods agent sessions on them; deleting one breaks Resume.
 4. **`pnpm lint` is a rewrite, not a check** (`biome check --write` over `src/` AND

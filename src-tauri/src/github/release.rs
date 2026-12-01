@@ -6,15 +6,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
 use crate::github::gh_unreadable;
-use crate::github::runner::{run_gh, GH_NETWORK_TIMEOUT, GH_TIMEOUT};
+use crate::github::pr::run_gh_text_write;
+use crate::github::runner::{run_gh, run_gh_input, GH_NETWORK_TIMEOUT, GH_TIMEOUT};
 
-/// gh emits `null` for absent strings (a draft's `publishedAt`, an empty body);
-/// fold those into "" so the frontend sees a plain string.
+/// gh emits `null` for absent strings (an empty body, a missing target); fold
+/// those into "" so the frontend sees a plain string.
 fn de_null_string<'de, D>(d: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
+/// A gh timestamp: null and Go's zero time both mean "none" and fold to "".
+/// `release list` decodes `publishedAt` into a non-pointer `time.Time`, so an
+/// unpublished draft arrives as `0001-01-01T00:00:00Z`, which parses as a date.
+fn de_gh_time<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let time = Option::<String>::deserialize(d)?.unwrap_or_default();
+    Ok(if time.starts_with("0001-01-01") {
+        String::new()
+    } else {
+        time
+    })
 }
 
 /// Every tag-taking `gh_release_*` entry point runs this before assembling argv,
@@ -38,7 +54,7 @@ pub struct ReleaseInfo {
     pub is_prerelease: bool,
     #[serde(default)]
     pub is_latest: bool,
-    #[serde(default, deserialize_with = "de_null_string")]
+    #[serde(default, deserialize_with = "de_gh_time")]
     pub published_at: String,
 }
 
@@ -66,8 +82,7 @@ pub struct ReleaseDetails {
     pub assets: Vec<ReleaseAsset>,
 }
 
-const LIST_FIELDS: &str =
-    "tagName,name,isDraft,isPrerelease,isLatest,publishedAt";
+const LIST_FIELDS: &str = "tagName,name,isDraft,isPrerelease,isLatest,publishedAt";
 
 /// Repository releases, newest first (gh's default order).
 pub async fn gh_release_list(repo_path: String) -> AppResult<Vec<ReleaseInfo>> {
@@ -124,7 +139,7 @@ struct RawRelease {
     #[serde(default, deserialize_with = "de_null_string")]
     body: String,
     author: Option<RawAuthor>,
-    #[serde(default, deserialize_with = "de_null_string")]
+    #[serde(default, deserialize_with = "de_gh_time")]
     published_at: String,
     #[serde(default)]
     is_draft: bool,
@@ -138,13 +153,11 @@ struct RawRelease {
     assets: Vec<RawAsset>,
 }
 
-const VIEW_FIELDS: &str = "tagName,name,body,author,publishedAt,isDraft,isPrerelease,targetCommitish,url,assets";
+const VIEW_FIELDS: &str =
+    "tagName,name,body,author,publishedAt,isDraft,isPrerelease,targetCommitish,url,assets";
 
 /// Full details for one release, by its tag.
-pub async fn gh_release_view(
-    repo_path: String,
-    tag: String,
-) -> AppResult<ReleaseDetails> {
+pub async fn gh_release_view(repo_path: String, tag: String) -> AppResult<ReleaseDetails> {
     validate_tag(&tag)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let out = run_gh(
@@ -190,19 +203,18 @@ pub async fn gh_release_view(
     })
 }
 
-/// The `gh release create` argv: `--title`/`--notes`/`--target` append only when
+/// The `gh release create` argv: `--title`/`--target` append only when
 /// non-empty (empty and unset both mean "let gh decide", so there is nothing to
 /// send). Owned `Vec<String>` for the same reason its sibling `release_edit_args`
 /// needs one — `--prerelease=`/`--draft=` there are locally-computed `format!`
 /// strings that can't outlive a borrowed return — even though every value here
 /// happens to come from a caller-owned `&str` that could borrow. Pure, so the
-/// shape is pinned without a spawn.
-#[allow(clippy::too_many_arguments)]
+/// shape is pinned without a spawn. The notes never ride argv: [`run_gh_text_write`]
+/// sends them on stdin.
 fn release_create_args(
     slug: &str,
     tag: &str,
     title: &str,
-    notes: &str,
     target: &str,
     prerelease: bool,
     draft: bool,
@@ -218,10 +230,6 @@ fn release_create_args(
     if !title.is_empty() {
         args.push("--title".to_string());
         args.push(title.to_string());
-    }
-    if !notes.is_empty() {
-        args.push("--notes".to_string());
-        args.push(notes.to_string());
     }
     if !target.is_empty() {
         args.push("--target".to_string());
@@ -258,14 +266,21 @@ pub async fn gh_release_create(
         &slug,
         &tag,
         title.trim(),
-        notes.trim(),
         target.trim(),
         prerelease,
         draft,
         latest,
     );
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT).await?;
+    let out = run_gh_text_write(&repo_path, &arg_refs, "--notes-file", notes.trim())
+        .await
+        .map_err(|e| {
+            crate::forge::timed_out_write(
+                e,
+                "GitHub",
+                crate::forge::LandedWrite::Created("release"),
+            )
+        })?;
     Ok(out.stdout_lossy().trim().to_string())
 }
 
@@ -277,12 +292,12 @@ pub async fn gh_release_create(
 /// draft-publish (`None` folded to `false`) was the v0.4.0 bug: it overrode
 /// GitHub's own default of marking a newly published stable release Latest, so
 /// publishing a draft silently stripped Latest. Pure, so the shape — and that
-/// history — is pinned without a spawn.
+/// history — is pinned without a spawn. The notes ride stdin, planned by
+/// [`release_notes_write`].
 fn release_edit_args(
     slug: &str,
     tag: &str,
     title: &str,
-    notes: &str,
     prerelease: bool,
     draft: bool,
     latest: Option<bool>,
@@ -303,14 +318,34 @@ fn release_edit_args(
         args.push("--title".to_string());
         args.push(title.to_string());
     }
-    if !notes.is_empty() {
-        args.push("--notes".to_string());
-        args.push(notes.to_string());
-    }
     args
 }
 
+/// What a release edit does with the notes.
+#[derive(Debug, PartialEq, Eq)]
+enum NotesWrite<'a> {
+    /// Empty notes and no clear: no notes flag, so the release keeps its notes.
+    Keep,
+    /// Non-empty notes replace the release's notes.
+    Send(&'a str),
+    /// Empty notes with the clear signal: an empty notes file empties them.
+    Clear,
+}
+
+/// Plans the notes half of a release edit from the TRIMMED notes. `clear` acts only
+/// on empty notes, since empty notes alone mean "leave them" to the MCP caller.
+fn release_notes_write(notes: &str, clear: bool) -> NotesWrite<'_> {
+    match (notes.is_empty(), clear) {
+        (false, _) => NotesWrite::Send(notes),
+        (true, false) => NotesWrite::Keep,
+        (true, true) => NotesWrite::Clear,
+    }
+}
+
 /// Edits a release's title/notes/flags. `draft=false` on a draft publishes it.
+/// `clear_notes` with empty notes empties the release's notes (gh sends an empty
+/// `body` for an empty `--notes-file`).
+#[allow(clippy::too_many_arguments)]
 pub async fn gh_release_edit(
     repo_path: String,
     tag: String,
@@ -319,20 +354,33 @@ pub async fn gh_release_edit(
     prerelease: bool,
     draft: bool,
     latest: Option<bool>,
+    clear_notes: bool,
 ) -> AppResult<()> {
     validate_tag(&tag)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    let args = release_edit_args(
-        &slug,
-        &tag,
-        title.trim(),
-        notes.trim(),
-        prerelease,
-        draft,
-        latest,
-    );
+    let args = release_edit_args(&slug, &tag, title.trim(), prerelease, draft, latest);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT).await?;
+    let saved = |e: AppError| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Saved("release"))
+    };
+    match release_notes_write(notes.trim(), clear_notes) {
+        NotesWrite::Clear => {
+            let clear = [arg_refs.as_slice(), &["--notes-file", "-"]].concat();
+            run_gh_input(Some(&repo_path), &clear, "", GH_NETWORK_TIMEOUT)
+                .await
+                .map_err(saved)?;
+        }
+        NotesWrite::Keep => {
+            run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)
+                .await
+                .map_err(saved)?;
+        }
+        NotesWrite::Send(text) => {
+            run_gh_text_write(&repo_path, &arg_refs, "--notes-file", text)
+                .await
+                .map_err(saved)?;
+        }
+    }
     Ok(())
 }
 
@@ -360,9 +408,8 @@ pub async fn gh_release_generate_notes(
     // Empty previous_tag = GitHub auto-detects; validate only when supplied,
     // with distinct wording — the dialog has BOTH tag fields.
     if !prev.is_empty() {
-        crate::git::ops::validate_tag_name(prev).map_err(|_| {
-            AppError::InvalidArgument(format!("invalid previous tag: {prev}"))
-        })?;
+        crate::git::ops::validate_tag_name(prev)
+            .map_err(|_| AppError::InvalidArgument(format!("invalid previous tag: {prev}")))?;
     }
     // `gh api` has no `-R`; build the literal `repos/<slug>` path so a fork
     // generates notes for its OWN releases, not the parent's.
@@ -371,14 +418,7 @@ pub async fn gh_release_generate_notes(
     let tag_arg = format!("tag_name={tag}");
     let target_arg = format!("target_commitish={}", target.trim());
     let prev_arg = format!("previous_tag_name={prev}");
-    let mut args: Vec<&str> = vec![
-        "api",
-        "--method",
-        "POST",
-        &notes_path,
-        "-f",
-        &tag_arg,
-    ];
+    let mut args: Vec<&str> = vec!["api", "--method", "POST", &notes_path, "-f", &tag_arg];
     // Only needed when the tag doesn't exist yet (a new release).
     if !target.trim().is_empty() {
         args.push("-f");
@@ -409,15 +449,15 @@ fn release_delete_args<'a>(slug: &'a str, tag: &'a str, cleanup_tag: bool) -> Ve
 }
 
 /// Deletes a release. `cleanup_tag` also deletes the underlying git tag.
-pub async fn gh_release_delete(
-    repo_path: String,
-    tag: String,
-    cleanup_tag: bool,
-) -> AppResult<()> {
+pub async fn gh_release_delete(repo_path: String, tag: String, cleanup_tag: bool) -> AppResult<()> {
     validate_tag(&tag)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let args = release_delete_args(&slug, &tag, cleanup_tag);
-    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT).await?;
+    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT)
+        .await
+        .map_err(|e| {
+            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+        })?;
     Ok(())
 }
 
@@ -445,7 +485,8 @@ pub async fn gh_release_upload_asset(
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -456,7 +497,9 @@ pub async fn gh_release_delete_asset(
 ) -> AppResult<()> {
     validate_tag(&tag)?;
     if asset_name.trim().is_empty() {
-        return Err(AppError::InvalidArgument("an asset name is required".into()));
+        return Err(AppError::InvalidArgument(
+            "an asset name is required".into(),
+        ));
     }
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     run_gh(
@@ -472,7 +515,8 @@ pub async fn gh_release_delete_asset(
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -501,14 +545,19 @@ fn patch_updater_notes(manifest: &str, notes: &str) -> AppResult<String> {
     // rewriting a same-named asset that isn't an updater manifest (a repo's own
     // version pointer, say) would destroy it. Failing on this path deletes nothing.
     if !obj.get("version").is_some_and(serde_json::Value::is_string)
-        || !obj.get("platforms").is_some_and(serde_json::Value::is_object)
+        || !obj
+            .get("platforms")
+            .is_some_and(serde_json::Value::is_object)
     {
         return Err(AppError::Gh(format!(
             "{UPDATER_MANIFEST} isn't a Tauri updater manifest (needs a string \
              `version` and an object `platforms`) — it was left unchanged."
         )));
     }
-    obj.insert("notes".to_string(), serde_json::Value::String(notes.to_string()));
+    obj.insert(
+        "notes".to_string(),
+        serde_json::Value::String(notes.to_string()),
+    );
     serde_json::to_string_pretty(&value)
         .map_err(|e| AppError::Gh(format!("could not write {UPDATER_MANIFEST}: {e}")))
 }
@@ -596,20 +645,34 @@ pub async fn gh_release_sync_updater_notes(
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed));
     if let Err(e) = upload {
-        return Err(match save_updater_recovery_copy(path).await {
-            Some(saved) => AppError::Gh(format!(
-                "{e}\n\nThe patched {UPDATER_MANIFEST} was saved to {saved} — upload \
+        let recovery = match save_updater_recovery_copy(path).await {
+            Some(saved) => format!(
+                "The patched {UPDATER_MANIFEST} was saved to {saved} — upload \
                  that file to the release to restore the manifest."
-            )),
-            None => AppError::Gh(format!(
-                "{e}\n\nThe patched {UPDATER_MANIFEST} could not be saved locally, so \
+            ),
+            None => format!(
+                "The patched {UPDATER_MANIFEST} could not be saved locally, so \
                  the release may now have no updater manifest."
-            )),
-        });
+            ),
+        };
+        return Err(upload_failure(e, &recovery));
     }
     Ok(())
+}
+
+/// A failed manifest upload with its recovery paragraph appended. A timed-out upload
+/// stays `WriteTimedOut`, so the frontend still reads it as a write that may have landed;
+/// any other failure is `Gh`.
+fn upload_failure(e: AppError, recovery: &str) -> AppError {
+    match e {
+        AppError::WriteTimedOut(message) => {
+            AppError::WriteTimedOut(format!("{message}\n\n{recovery}"))
+        }
+        other => AppError::Gh(format!("{other}\n\n{recovery}")),
+    }
 }
 
 /// Downloads one asset (by exact name, used as the glob pattern) into `dir`.
@@ -655,26 +718,205 @@ mod tests {
     /// bare call carries none of them.
     #[test]
     fn release_create_args_appends_optional_flags_only_when_given() {
-        let bare = release_create_args("o/r", "v1.0.0", "", "", "", false, false, false);
+        let bare = release_create_args("o/r", "v1.0.0", "", "", false, false, false);
         assert_eq!(bare, ["release", "create", "v1.0.0", "--repo", "o/r"]);
 
-        let full = release_create_args(
-            "o/r", "v1.0.0", "Title", "Notes", "main", true, true, true,
-        );
+        let full = release_create_args("o/r", "v1.0.0", "Title", "main", true, true, true);
         assert_eq!(
             full,
             [
-                "release", "create", "v1.0.0", "--repo", "o/r",
-                "--title", "Title", "--notes", "Notes", "--target", "main",
-                "--prerelease", "--draft", "--latest",
+                "release",
+                "create",
+                "v1.0.0",
+                "--repo",
+                "o/r",
+                "--title",
+                "Title",
+                "--target",
+                "main",
+                "--prerelease",
+                "--draft",
+                "--latest",
             ]
         );
+    }
+
+    /// The create hands its trimmed notes to the one stdin choke point, and each release
+    /// write maps its timeout to the hedge with its noun: the create once after its run,
+    /// the edit through one closure each notes arm applies to its own run (its plan is
+    /// pinned below).
+    #[test]
+    fn release_writes_send_their_notes_on_stdin() {
+        let src = include_str!("release.rs");
+        let src = src.split("\nmod tests {").next().unwrap();
+        let on_stdin = |body: &str| {
+            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            flat.contains("run_gh_text_write(")
+                && flat.contains("\"--notes-file\", notes.trim())")
+                && !flat.contains("run_gh(")
+        };
+        let body = crate::github::repo_meta::tests::wiring_body(src, "gh_release_create");
+        assert!(on_stdin(&body), "{body}");
+        let argv = format!("{body}\nrun_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)");
+        assert!(!on_stdin(&argv), "an argv run must flip");
+
+        let create_mapped = |body: &str| {
+            body.matches("timed_out_write(").count() == 1
+                && body.contains("LandedWrite::Created(\"release\")")
+                && body
+                    .find("run_gh_text_write(")
+                    .zip(body.find("timed_out_write("))
+                    .is_some_and(|(run, map)| run < map)
+        };
+        assert!(create_mapped(&body), "{body}");
+        let deleted = body.replacen("timed_out_write(", "mapped(", 1);
+        assert!(!create_mapped(&deleted), "create: a deleted map must flip");
+
+        let edit = crate::github::repo_meta::tests::wiring_body(src, "gh_release_edit");
+        // Each notes arm, read up to the next arm, maps its own run once.
+        let arms = [
+            ("NotesWrite::Clear =>", "run_gh_input("),
+            ("NotesWrite::Keep =>", "run_gh("),
+            ("NotesWrite::Send(text) =>", "run_gh_text_write("),
+        ];
+        let edit_mapped = |body: &str| {
+            body.matches("timed_out_write(").count() == 1
+                && body.contains("LandedWrite::Saved(\"release\")")
+                && arms.iter().all(|(arm, run)| {
+                    body.split_once(arm).is_some_and(|(_, rest)| {
+                        let own = rest.split("NotesWrite::").next().unwrap();
+                        own.matches(".map_err(saved)").count() == 1
+                            && own
+                                .find(run)
+                                .zip(own.find(".map_err(saved)"))
+                                .is_some_and(|(run, map)| run < map)
+                    })
+                })
+        };
+        assert!(edit_mapped(&edit), "{edit}");
+        let deleted = edit.replacen("timed_out_write(", "mapped(", 1);
+        assert!(!edit_mapped(&deleted), "edit: a deleted map must flip");
+        let bare_arm = edit.replacen(".map_err(saved)?;", "?;", 1);
+        assert!(!edit_mapped(&bare_arm), "edit: an unmapped arm must flip");
+        let (head, keep) = edit.split_once("NotesWrite::Keep =>").unwrap();
+        let swapped = format!(
+            "{}NotesWrite::Keep =>{}",
+            head.replacen(
+                "release_edit_args(",
+                ".map_err(saved)?; release_edit_args(",
+                1
+            ),
+            keep.replacen(".map_err(saved)?;", "?;", 1)
+        );
+        assert_eq!(swapped.matches(".map_err(saved)?;").count(), 3);
+        assert!(
+            !edit_mapped(&swapped),
+            "edit: a map moved off its arm must flip"
+        );
+    }
+
+    /// The clear signal acts only on empty notes; everything else behaves as before.
+    #[test]
+    fn release_notes_write_clears_only_empty_notes_on_request() {
+        assert_eq!(release_notes_write("", true), NotesWrite::Clear);
+        assert_eq!(release_notes_write("", false), NotesWrite::Keep);
+        assert_eq!(release_notes_write("x", true), NotesWrite::Send("x"));
+        assert_eq!(release_notes_write("x", false), NotesWrite::Send("x"));
+    }
+
+    /// The edit plans its notes in one place: a clear runs gh on an empty stdin
+    /// with `--notes-file -`, a keep runs gh with no notes flag, and a send writes
+    /// the planner's own text through the shared text write.
+    #[test]
+    fn release_edit_clears_notes_through_an_empty_notes_file() {
+        let src = include_str!("release.rs");
+        let src = src.split("\nmod tests {").next().unwrap();
+        let body = crate::github::repo_meta::tests::wiring_body(src, "gh_release_edit");
+        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let wired = |flat: &str| {
+            flat.contains("match release_notes_write(notes.trim(), clear_notes) {")
+                && flat.contains(
+                    "NotesWrite::Keep => { run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)",
+                )
+                && flat.contains("&[\"--notes-file\", \"-\"]")
+                && flat.contains("run_gh_input(Some(&repo_path), &clear, \"\", GH_NETWORK_TIMEOUT)")
+                && flat.contains(
+                    "NotesWrite::Send(text) => { run_gh_text_write(&repo_path, &arg_refs, \"--notes-file\", text)",
+                )
+                && flat.matches("run_gh(").count() == 1
+                && !flat.contains("\"--notes\"")
+                && !flat.contains("\"-n\"")
+                && !flat.contains("\"--notes=")
+        };
+        assert!(wired(&flat), "{flat}");
+        let start = flat.find("NotesWrite::Clear =>").unwrap();
+        let end = flat.find("NotesWrite::Keep =>").unwrap();
+        let no_clear = format!("{}{}", &flat[..start], &flat[end..]);
+        assert!(!wired(&no_clear), "dropping the clear arm must flip");
+        let argv = format!("{flat} args.push(\"--notes\".into());");
+        assert!(!wired(&argv), "a notes argv flag must flip");
+        let second = format!("{flat} run_gh(Some(&repo_path), &x, GH_NETWORK_TIMEOUT)");
+        assert!(!wired(&second), "a second argv run must flip");
+        let short = format!("{flat} args.push(\"-n\".into());");
+        assert!(!wired(&short), "a short notes flag must flip");
+        let inline = format!("{flat} args.push(format!(\"--notes={{}}\", notes.trim()));");
+        assert!(!wired(&inline), "an inline notes flag must flip");
+        let resend = flat.replacen(
+            "\"--notes-file\", text)",
+            "\"--notes-file\", notes.trim())",
+            1,
+        );
+        assert_ne!(resend, flat);
+        assert!(!wired(&resend), "a send that re-reads the notes must flip");
+        let keep_notes = flat.replacen(
+            "run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)",
+            "run_gh_text_write(&repo_path, &arg_refs, \"--notes-file\", notes.trim())",
+            1,
+        );
+        assert_ne!(keep_notes, flat);
+        assert!(
+            !wired(&keep_notes),
+            "a keep that changes its call must flip"
+        );
+    }
+
+    /// `gh release list` decodes `publishedAt` into a non-pointer Go time, so a
+    /// draft's null arrives as the zero time; both reads fold it, and null, to "".
+    #[test]
+    fn release_reads_drop_the_go_zero_publish_time() {
+        const ZERO: &str = "0001-01-01T00:00:00Z";
+        const REAL: &str = "2026-06-30T07:06:16Z";
+        let row = |published: &str| format!(r#"{{"tagName":"v1","publishedAt":{published}}}"#);
+        let cases = [
+            (format!("\"{ZERO}\""), ""),
+            ("null".to_string(), ""),
+            (format!("\"{REAL}\""), REAL),
+        ];
+        for (published, want) in &cases {
+            let info: ReleaseInfo = serde_json::from_str(&row(published)).unwrap();
+            assert_eq!(info.published_at, *want, "ReleaseInfo {published}");
+            let raw: RawRelease = serde_json::from_str(&row(published)).unwrap();
+            assert_eq!(raw.published_at, *want, "RawRelease {published}");
+        }
+        let absent: ReleaseInfo = serde_json::from_str(r#"{"tagName":"v1"}"#).unwrap();
+        assert_eq!(absent.published_at, "");
+        let absent: RawRelease = serde_json::from_str(r#"{"tagName":"v1"}"#).unwrap();
+        assert_eq!(absent.published_at, "");
+
+        let text = format!(r#"{{"tagName":"v1","name":"{ZERO}","body":"{ZERO}"}}"#);
+        let info: ReleaseInfo = serde_json::from_str(&text).unwrap();
+        assert_eq!(info.name, ZERO, "a name is not a timestamp");
+        let raw: RawRelease = serde_json::from_str(&text).unwrap();
+        assert_eq!((raw.name.as_str(), raw.body.as_str()), (ZERO, ZERO));
     }
 
     #[test]
     fn release_delete_args_appends_cleanup_tag_only_when_asked() {
         let plain = release_delete_args("o/r", "v1.0.0", false);
-        assert_eq!(plain, ["release", "delete", "v1.0.0", "--repo", "o/r", "--yes"]);
+        assert_eq!(
+            plain,
+            ["release", "delete", "v1.0.0", "--repo", "o/r", "--yes"]
+        );
 
         let cleanup = release_delete_args("o/r", "v1.0.0", true);
         assert_eq!(cleanup[..plain.len()], plain[..]);
@@ -686,33 +928,40 @@ mod tests {
     /// (`None`) or an explicit `=true`/`=false` — never synthesized from `None`.
     #[test]
     fn release_edit_args_keeps_latest_tri_state_and_flags_explicit() {
-        let no_intent = release_edit_args("o/r", "v1.0.0", "", "", false, true, None);
+        let no_intent = release_edit_args("o/r", "v1.0.0", "", false, true, None);
         assert_eq!(
             no_intent,
-            ["release", "edit", "v1.0.0", "--repo", "o/r", "--prerelease=false", "--draft=true"]
+            [
+                "release",
+                "edit",
+                "v1.0.0",
+                "--repo",
+                "o/r",
+                "--prerelease=false",
+                "--draft=true"
+            ]
         );
         assert!(
             !no_intent.iter().any(|a| a.starts_with("--latest")),
             "None must add no --latest flag at all: {no_intent:?}"
         );
 
-        let publish_as_latest = release_edit_args("o/r", "v1.0.0", "", "", false, false, Some(true));
+        let publish_as_latest = release_edit_args("o/r", "v1.0.0", "", false, false, Some(true));
         assert!(publish_as_latest.contains(&"--latest=true".to_string()));
 
-        let publish_not_latest =
-            release_edit_args("o/r", "v1.0.0", "", "", false, false, Some(false));
+        let publish_not_latest = release_edit_args("o/r", "v1.0.0", "", false, false, Some(false));
         assert!(publish_not_latest.contains(&"--latest=false".to_string()));
 
         // Neither `--prerelease` nor `--draft` ever appears as a bare flag.
         for args in [&no_intent, &publish_as_latest, &publish_not_latest] {
-            assert!(!args.iter().any(|a| a == "--prerelease" || a == "--draft"), "{args:?}");
+            assert!(
+                !args.iter().any(|a| a == "--prerelease" || a == "--draft"),
+                "{args:?}"
+            );
         }
 
-        let titled = release_edit_args("o/r", "v1.0.0", "New Title", "New Notes", false, false, None);
-        assert_eq!(
-            titled[titled.len() - 4..],
-            ["--title", "New Title", "--notes", "New Notes"]
-        );
+        let titled = release_edit_args("o/r", "v1.0.0", "New Title", false, false, None);
+        assert_eq!(titled[titled.len() - 2..], ["--title", "New Title"]);
     }
 
     const MANIFEST: &str = r#"{
@@ -764,8 +1013,35 @@ mod tests {
         assert!(patch_updater_notes(r#"{"foo":1}"#, "x").is_err());
         // Right keys, wrong types.
         assert!(patch_updater_notes(r#"{"version":1,"platforms":{}}"#, "x").is_err());
-        assert!(
-            patch_updater_notes(r#"{"version":"1.0.0","platforms":[]}"#, "x").is_err()
+        assert!(patch_updater_notes(r#"{"version":"1.0.0","platforms":[]}"#, "x").is_err());
+    }
+
+    /// A timed-out upload keeps kind `timeout` (its hedge, then its CLI line) under the
+    /// recovery paragraph; any other failure is `Gh` with the same paragraph.
+    #[test]
+    fn a_failed_manifest_upload_keeps_a_timeout_kind() {
+        let recovery = "The patched latest.json was saved to C:/x/latest.json.";
+        let timed_out = crate::forge::timed_out_write(
+            AppError::Timeout(150),
+            "GitHub",
+            crate::forge::LandedWrite::Changed,
         );
+        let hedge = timed_out.to_string();
+        let out = upload_failure(timed_out, recovery);
+        assert!(
+            matches!(&out, AppError::WriteTimedOut(m) if *m == format!("{hedge}\n\n{recovery}")),
+            "{out:?}"
+        );
+        assert!(
+            hedge.contains("\nGitHub CLI timed out after 150s."),
+            "{hedge}"
+        );
+        let failed = upload_failure(AppError::Gh("HTTP 422".into()), recovery);
+        assert!(
+            matches!(&failed, AppError::Gh(m) if *m == format!("HTTP 422\n\n{recovery}")),
+            "{failed:?}"
+        );
+        let bare = upload_failure(AppError::Timeout(150), recovery);
+        assert!(matches!(bare, AppError::Gh(_)), "{bare:?}");
     }
 }

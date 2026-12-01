@@ -236,8 +236,10 @@ fn swap_test_store_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
     std::mem::replace(&mut *slot, dir)
 }
 
-/// Pure resolution of the store's directory, in precedence order (mirroring
-/// `review_notes::resolve_store_base`):
+/// Resolution of the store's directory, side-effect free except that the test arm's
+/// first call per process resets its own temp folder and, outside nextest's
+/// process-per-test mode, sweeps stale ones ([`crate::oplog::test_fallback_dir`]).
+/// Precedence (mirroring `review_notes::resolve_store_base`):
 /// 1. an installed test override ([`TEST_STORE_DIR`]);
 /// 2. under `cfg!(test)`, a temp subdir, so no in-crate test can reach the user's real
 ///    store (the branch-rename migration runs for real under `cargo test`);
@@ -249,7 +251,7 @@ pub(crate) fn resolve_store_dir(
 ) -> AppResult<PathBuf> {
     match test_override {
         Some(dir) => Ok(dir),
-        None if is_test => Ok(std::env::temp_dir().join("gd-local-prs-test")),
+        None if is_test => Ok(crate::oplog::test_fallback_dir("gd-local-prs-test")),
         None => {
             let data = dirs::data_dir().ok_or_else(|| {
                 AppError::Command("could not resolve the app-data directory".to_string())
@@ -495,7 +497,9 @@ pub async fn add_comment(repo: &str, id: &str, body: &str) -> AppResult<Value> {
 
 /// Set the status of the PR with `id` under `repo` to `"open"` or `"closed"`.
 /// `"merged"` is rejected here — merging is a git operation the MCP server must never
-/// perform (it happens in GitDesktop). Returns the updated record.
+/// perform (it happens in GitDesktop). A close stamps `closedAt` only on the transition
+/// (an already-closed PR keeps its date, or its absence); a reopen clears it. Returns the
+/// updated record.
 pub async fn set_status(repo: &str, id: &str, status: &str) -> AppResult<Value> {
     if status != "open" && status != "closed" {
         return Err(AppError::Command(format!(
@@ -504,6 +508,13 @@ pub async fn set_status(repo: &str, id: &str, status: &str) -> AppResult<Value> 
     }
     let status = status.to_string();
     mutate_pr(repo, id, move |pr| {
+        if status == "closed" {
+            if pr.get("status").and_then(Value::as_str) != Some("closed") {
+                pr.insert("closedAt".to_string(), Value::String(now_iso()));
+            }
+        } else {
+            pr.remove("closedAt");
+        }
         pr.insert("status".to_string(), Value::String(status));
         Ok(())
     })
@@ -658,8 +669,8 @@ pub(crate) mod tests {
     use serde_json::json;
 
     // These tests exercise the pure store logic (read/mutate/write over a Value map)
-    // against a temp file, bypassing `store_path()` so they never touch the real
-    // app-data store. The public fns wrap this same logic + the fixed path.
+    // against an explicit temp file of their own, bypassing `store_path()`. The public
+    // fns wrap this same logic + the resolved path.
 
     fn tmp_store() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::Builder::new()
@@ -712,7 +723,9 @@ pub(crate) mod tests {
         let _override = StoreDirOverride::set(tmp.path());
         let repo = "C:/local-prs/locked-round-trip/.git";
 
-        let created = create(repo, "Title", "Body", "main", "feature").await.unwrap();
+        let created = create(repo, "Title", "Body", "main", "feature")
+            .await
+            .unwrap();
         let id = created["id"].as_str().unwrap().to_string();
 
         add_comment(repo, &id, "looks good").await.unwrap();
@@ -723,6 +736,65 @@ pub(crate) mod tests {
         assert_eq!(back["title"], "Title");
         assert_eq!(back["comments"][0]["body"], "looks good");
         assert_eq!(list(repo).unwrap().len(), 1);
+    }
+
+    // The serializing guard spans the awaits, as in the round-trip test above.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn set_status_stamps_and_clears_closed_at() {
+        let _serialized = store_dir_lock();
+        let (tmp, _unused) = tmp_store();
+        let _override = StoreDirOverride::set(tmp.path());
+        let repo = "C:/local-prs/closed-at/.git";
+        let created = create(repo, "Title", "", "main", "feature").await.unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        assert!(created.get("closedAt").is_none());
+
+        let closed = set_status(repo, &id, "closed").await.unwrap();
+        let stamp = closed["closedAt"].as_str().expect("closedAt stamped");
+        assert_eq!(stamp.len(), "2026-06-20T20:45:33.666Z".len());
+        assert!(stamp.ends_with('Z'));
+        assert_eq!(get(repo, &id).unwrap()["closedAt"], stamp);
+
+        let reopened = set_status(repo, &id, "open").await.unwrap();
+        assert_eq!(reopened["status"], "open");
+        assert!(get(repo, &id).unwrap().get("closedAt").is_none());
+    }
+
+    // The serializing guard spans the awaits, as in the round-trip test above.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn closing_a_closed_pr_keeps_its_closed_at() {
+        let _serialized = store_dir_lock();
+        let (tmp, _unused) = tmp_store();
+        let _override = StoreDirOverride::set(tmp.path());
+        let repo = "C:/local-prs/closed-twice/.git";
+        const DATED: &str = "2026-01-01T00:00:00.000Z";
+
+        let dated = create(repo, "Dated", "", "main", "a").await.unwrap();
+        let dated = dated["id"].as_str().unwrap().to_string();
+        mutate_pr(repo, &dated, |pr| {
+            pr.insert("status".to_string(), json!("closed"));
+            pr.insert("closedAt".to_string(), json!(DATED));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        set_status(repo, &dated, "closed").await.unwrap();
+        assert_eq!(get(repo, &dated).unwrap()["closedAt"], DATED);
+
+        let undated = create(repo, "Undated", "", "main", "b").await.unwrap();
+        let undated = undated["id"].as_str().unwrap().to_string();
+        mutate_pr(repo, &undated, |pr| {
+            pr.insert("status".to_string(), json!("closed"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        set_status(repo, &undated, "closed").await.unwrap();
+        let back = get(repo, &undated).unwrap();
+        assert_eq!(back["status"], "closed");
+        assert!(back.get("closedAt").is_none());
     }
 
     #[test]
@@ -835,7 +907,10 @@ pub(crate) mod tests {
         let legacy = r"C:\ProjectRepos\demo\harbor";
         let identity = "C:/ProjectRepos/demo/harbor/.git";
         let mut store = Map::new();
-        store.insert(legacy.to_string(), json!([{ "id": "pr-1" }, { "id": "pr-2" }]));
+        store.insert(
+            legacy.to_string(),
+            json!([{ "id": "pr-1" }, { "id": "pr-2" }]),
+        );
 
         assert!(fold_legacy_key(&mut store, identity, legacy));
         // Legacy key gone, identity key now holds both records.
@@ -862,6 +937,7 @@ pub(crate) mod tests {
         assert!(fold_legacy_key(&mut store, identity, legacy));
         let arr = store[identity].as_array().unwrap();
         assert_eq!(arr.len(), 2); // shared (kept once) + wt-only
+
         // Identity's own copy of the shared id won — not the legacy one.
         assert_eq!(arr[0]["from"], "identity");
         assert_eq!(arr[1]["id"], "wt-only");
@@ -874,35 +950,35 @@ pub(crate) mod tests {
         let identity = "C:/ProjectRepos/demo/harbor/.git";
         let mut store = Map::new();
         store.insert(identity.to_string(), json!([{ "id": "pr-1" }]));
-        assert!(!fold_legacy_key(&mut store, identity, r"C:\ProjectRepos\demo\harbor"));
+        assert!(!fold_legacy_key(
+            &mut store,
+            identity,
+            r"C:\ProjectRepos\demo\harbor"
+        ));
         // Unchanged.
         assert_eq!(store[identity].as_array().unwrap().len(), 1);
         assert_eq!(store.len(), 1);
     }
 
     /// Negative control for the `cfg(test)` default: with no override installed, the
-    /// store resolves to the temp subdir, never under the real app-data dir — while the
-    /// production arm still resolves exactly where the store plugin writes.
+    /// store resolves to the temp subdir, never under the app's real store dir
+    /// (`<data_dir>/<identifier>`) — while the production arm still resolves exactly where
+    /// the store plugin writes.
     #[test]
     fn store_path_under_test_never_resolves_to_the_real_app_data_dir() {
         let _serialized = store_dir_lock();
         let path = store_path().unwrap();
         assert_eq!(
             path,
-            std::env::temp_dir()
-                .join("gd-local-prs-test")
-                .join(STORE_FILE)
+            crate::oplog::test_fallback_dir("gd-local-prs-test").join(STORE_FILE)
         );
-        let real_root = dirs::data_dir().expect("app-data dir");
+        let real_store_dir = dirs::data_dir().expect("app-data dir").join(APP_IDENTIFIER);
         assert!(
-            !path.starts_with(&real_root),
-            "{} is under the real app-data dir",
+            !path.starts_with(&real_store_dir),
+            "{} is under the app's real store dir",
             path.display()
         );
-        assert_eq!(
-            resolve_store_dir(None, false).unwrap(),
-            real_root.join(APP_IDENTIFIER)
-        );
+        assert_eq!(resolve_store_dir(None, false).unwrap(), real_store_dir);
         let over = PathBuf::from("C:/tmp/x");
         assert_eq!(resolve_store_dir(Some(over.clone()), true).unwrap(), over);
     }

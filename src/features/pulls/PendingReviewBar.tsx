@@ -1,9 +1,13 @@
 import { useState } from "react";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Markdown } from "@/components/markdown/markdown";
+import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CommentEditor } from "@/features/conversations/CommentEditor";
+import { useEditorCloseLanding } from "@/features/conversations/Thread";
+import { useKeptDraft, useKeptOpen } from "@/features/diff/editor-keep";
+import { useForgeGhHost } from "@/lib/git/host";
 import {
   pendingWriteMatching,
   useForgeStatus,
@@ -48,8 +52,18 @@ export function DraftCommentCard({
   number: number;
   draft: ReviewDraft;
 }) {
-  const [editing, setEditing] = useState(false);
-  const [body, setBody] = useState(draft.body);
+  // An edit open in a diff row comes back, with its text, when the rows
+  // remount around it.
+  const keptId = `draft:${draft.id}`;
+  const [editing, setEditing] = useKeptOpen(keptId);
+  const kept = useKeptDraft(editing ? keptId : null);
+  const body = kept.text;
+  const setBody = kept.setText;
+  const landing = useEditorCloseLanding(editing);
+  function closeEditor() {
+    landing.arm();
+    setEditing(false);
+  }
   const [confirmDelete, setConfirmDelete] = useState(false);
   const updateDraft = useUpdateReviewDraft(repoPath, lens, number);
   const removeDraft = useRemoveReviewDraft(repoPath, lens, number);
@@ -57,6 +71,9 @@ export function DraftCommentCard({
   // preview linkifies them against the PR's repo.
   const provider = useForgeStatus(repoPath).data?.provider;
   const refs = provider ? { provider, repoPath, lens } : undefined;
+  // Called here, never in the editor branch: both the rest view and Edit's
+  // Preview read it, and a hook there would run only while editing.
+  const hostedImages = hostedImagesFor(repoPath, useForgeGhHost(repoPath));
 
   const next = body.trim();
   const canSave = next.length > 0 && next !== draft.body.trim();
@@ -66,13 +83,19 @@ export function DraftCommentCard({
   // observer has no listeners. The catches do nothing because both draft hooks
   // toast failures at mutation level, which fires for `mutateAsync` rejections
   // too, so a catch of our own would double-report.
-  async function saveEdit() {
-    if (!canSave) return;
+  async function saveEdit(): Promise<boolean> {
+    if (!canSave) return false;
+    kept.setBusy(true);
     try {
       await updateDraft.mutateAsync({ id: draft.id, body: next });
-      setEditing(false);
+      kept.forget();
+      closeEditor();
+      return true;
     } catch {
       // Reported at hook level (see above).
+      return false;
+    } finally {
+      kept.setBusy(false);
     }
   }
 
@@ -86,7 +109,12 @@ export function DraftCommentCard({
   }
 
   return (
-    <div className="space-y-1.5 rounded border bg-background px-3 py-2 text-xs">
+    <div
+      ref={landing.rootRef}
+      className="space-y-1.5 rounded border bg-background px-3 py-2 text-xs"
+      data-diff-editor={editing || undefined}
+      data-keep-id={keptId}
+    >
       <div className="flex items-center gap-2">
         <Badge variant="secondary" className="shrink-0 text-warning">
           Pending
@@ -97,7 +125,10 @@ export function DraftCommentCard({
         {!editing && (
           <>
             <span className="flex-1" />
+            {/* Labelled, so a held save's restore can find them again. */}
             <Button
+              ref={landing.triggerRef}
+              aria-label="Edit pending comment"
               variant="ghost"
               size="xs"
               className="text-muted-foreground"
@@ -109,6 +140,7 @@ export function DraftCommentCard({
               Edit
             </Button>
             <Button
+              aria-label="Delete pending comment"
               variant="ghost"
               size="xs"
               className="text-destructive"
@@ -123,15 +155,22 @@ export function DraftCommentCard({
         <CommentEditor
           value={body}
           onChange={setBody}
-          onSubmit={() => void saveEdit()}
-          onCancel={() => setEditing(false)}
+          autoFocus={!kept.restored}
+          onSubmit={saveEdit}
+          onCancel={() => {
+            kept.forget();
+            closeEditor();
+          }}
           canSubmit={canSave}
           pending={updateDraft.isPending}
           ariaLabel="Edit pending comment"
           textareaClassName="max-h-48 min-h-16 resize-y"
+          hostedImages={hostedImages}
         />
       ) : (
-        <Markdown refs={refs}>{draft.body}</Markdown>
+        <Markdown refs={refs} hostedImages={hostedImages}>
+          {draft.body}
+        </Markdown>
       )}
       <ConfirmDialog
         open={confirmDelete}

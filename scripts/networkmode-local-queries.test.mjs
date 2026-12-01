@@ -81,6 +81,8 @@ const NETWORK_CALLEES = [
   "gitFetchObjects",
   "gitPull",
   "gitPush",
+  // Local checks, then one `ls-remote` of the remote it names.
+  "gitRemoteRenameCheck",
   "forgeStatus",
 ];
 
@@ -121,6 +123,18 @@ const NETWORKED_ALWAYS = [
     reason:
       "the About screen's diagnostics are most wanted offline; a failed auth check maps to a status",
   },
+  {
+    file: "src/lib/attachments/use-attachment-support.ts",
+    queryKey: '["system-health"]',
+    reason:
+      "a pending or failed probe leaves the attach gate open, and Rust refuses the post with the same sentence",
+  },
+  {
+    file: "src/lib/git/queries/accounts.ts",
+    queryKey: '["gh-accounts"]',
+    reason:
+      "gh spawns the gh CLI locally; must run regardless of navigator.onLine, like system-health",
+  },
 ];
 
 /** Justified misses: the file, the query's key literal as its source spells it (so a
@@ -132,6 +146,12 @@ const EXEMPT = [
     queryKey: '["background-pr-sync"]',
     reason:
       "a forge poller: its store reads only gate the network calls, so parking it offline is the intent",
+  },
+  {
+    file: "src/lib/git/queries/branches.ts",
+    queryKey: '"remote-rename-check"',
+    reason:
+      "the remote rename's check runs ls-remote against the remote, so it must pause offline rather than fail as if the remote were unreachable",
   },
 ];
 

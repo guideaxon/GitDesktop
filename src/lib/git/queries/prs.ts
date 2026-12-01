@@ -1,17 +1,22 @@
 import {
+  hashKey,
   type MutationCache,
+  type QueryClient,
   type QueryKey,
   queryOptions,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { watchPostedCopies } from "@/lib/attachments/store";
 import { shouldRetryQuery } from "@/lib/forge-backoff";
+import { FULL_OID_RE } from "@/lib/git/oid";
 import { filterPlaceholderRows } from "@/lib/remote-state-filter";
 import { useMutation } from "@/lib/started-mutation";
 import { isAppError } from "@/lib/tauri/invoke";
 import * as api from "../api";
 import type {
+  AttachmentRefs,
   CiStatus,
   CommitCommentOut,
   DraftCommentIn,
@@ -26,7 +31,7 @@ import type {
   ReviewThreadOut,
   ReviewThreadsOut,
 } from "../types";
-import { remoteListFilterKey } from "../types";
+import { type PrDiffTarget, prDiffTarget, remoteListFilterKey } from "../types";
 import {
   invalidateRepoAfterWrite,
   keepPreviousDataForKeyAxes,
@@ -171,8 +176,9 @@ export function usePrListPage(
  *  it keeps such a result from ever caching under another page's key, and — because
  *  Bitbucket's rollup is addressed by `headSha` — a pushed head re-keys the query, so a
  *  refetch concurrent with the list's cannot leave a map built from the outgoing SHAs
- *  sitting fresh-stamped. GitHub/GitLab leave `headSha` empty (their CI reads by number),
- *  so their digests only gain a colon per row. */
+ *  sitting fresh-stamped. GitHub/GitLab CI reads by number, but their rows carry
+ *  headSha too, so a pushed head re-keys their digests as well, at the cost of one
+ *  extra rollup read. */
 export function usePrListCi(
   repo: string,
   enabled: boolean,
@@ -362,16 +368,317 @@ export const prDetailsOptions = (
 ) =>
   queryOptions({
     queryKey: ["repo", repo, "pr", lens, number] as const,
-    queryFn: () => api.forgePrView(repo, number, lens),
+    // A pure transform of the answer under a landed-merge record, sampled after
+    // the await. Never reads `signal`: query-core would then cancel and revert the
+    // read on unmount. Only the cache listener retires a mark on a CLOSED answer.
+    queryFn: async (context) =>
+      overlayLandedMerge(
+        context.client,
+        context.queryKey,
+        await api.forgePrView(repo, number, lens),
+      ),
     staleTime: 30_000,
   });
 
-export const prDiffOptions = (repo: string, number: number, lens: RemoteLens) =>
-  queryOptions({
-    queryKey: ["repo", repo, "pr", lens, number, "diff"] as const,
-    queryFn: () => api.forgePrDiff(repo, number, lens),
-    staleTime: 30_000,
+/** How long a merge the app landed keeps its request's details reading MERGED
+ *  while the forge's own details read still lags: GitLab's lagged a landed merge
+ *  by about 13 s in a #711 live drive. */
+export const LANDED_MERGE_TTL_MS = 60_000;
+
+type LandedMark = {
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
+  unsubscribe: () => void;
+};
+
+/** Per QueryClient, keyed on the details query's hash: a client never sees
+ *  another client's record, and a sibling worktree's entry (another raw path)
+ *  gets none. */
+const landedMerges = new WeakMap<QueryClient, Map<string, LandedMark>>();
+
+/** OPEN or MERGING lags a landed merge; anything else is stored as answered. */
+const lagsLandedMerge = (details: unknown): boolean => {
+  if (typeof details !== "object" || details === null) return false;
+  const state: unknown = (details as { state?: unknown }).state;
+  return state === "OPEN" || state === "MERGING";
+};
+
+/** Records that the request's merge landed and patches a cached OPEN or MERGING
+ *  details entry to MERGED; never creates one. Until its deadline, a cache
+ *  listener patches every write that stores OPEN or MERGING, whoever wrote it (a
+ *  read in flight at the mint, a mutation rollback). That holds for the stored
+ *  value: the patch lands in the same notify batch, so a synchronous observer
+ *  can still see the OPEN first. Only a FETCHED answer of CLOSED retires it:
+ *  query-core marks `setQueryData` writes `manual` (query.js 110, 514;
+ *  queryClient.js 199) and its fetch stores without (query.js 455), so a
+ *  discarded read never reaches the listener. A re-mint replaces the record, and
+ *  only the newest record's expiry deletes it and invalidates the details once,
+ *  by exact key: an active view re-reads, an inactive entry is only marked stale. */
+export function markMergeLanded(
+  queryClient: QueryClient,
+  repo: string,
+  lens: RemoteLens,
+  number: number,
+): void {
+  const queryKey = prDetailsOptions(repo, number, lens).queryKey;
+  const key = hashKey(queryKey);
+  let marks = landedMerges.get(queryClient);
+  if (!marks) {
+    marks = new Map();
+    landedMerges.set(queryClient, marks);
+  }
+  const owner = marks;
+  const retire = (mark: LandedMark) => {
+    clearTimeout(mark.timer);
+    mark.unsubscribe();
+    if (owner.get(key) === mark) owner.delete(key);
+  };
+  const previous = owner.get(key);
+  if (previous) retire(previous);
+  const mark: LandedMark = {
+    expiresAt: Date.now() + LANDED_MERGE_TTL_MS,
+    timer: setTimeout(() => {
+      if (owner.get(key) !== mark) return;
+      retire(mark);
+      void queryClient.invalidateQueries({ queryKey, exact: true });
+    }, LANDED_MERGE_TTL_MS),
+    unsubscribe: () => undefined,
+  };
+  const patch = () =>
+    queryClient.setQueryData<PrDetails>(queryKey, (details) =>
+      details && lagsLandedMerge(details)
+        ? { ...details, state: "MERGED" }
+        : undefined,
+    );
+  owner.set(key, mark);
+  mark.unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+    // Past the deadline (a late timer: sleep, a busy loop) the overlay has stopped,
+    // so the listener stops too; the timer still retires and re-reads.
+    if (Date.now() >= mark.expiresAt) return;
+    if (event.type !== "updated" || event.query.queryHash !== key) return;
+    if (owner.get(key) !== mark) return;
+    const { action } = event;
+    if (
+      action.type === "success" &&
+      action.manual !== true &&
+      (action.data as { state?: unknown } | undefined)?.state === "CLOSED"
+    ) {
+      retire(mark);
+      return;
+    }
+    // The patch's own write reads MERGED on its event and stops here.
+    if (lagsLandedMerge(event.query.state.data)) patch();
   });
+  patch();
+}
+
+/** A details answer under a live record: OPEN or MERGING lags the landed merge
+ *  and reads MERGED; anything else returns as answered. Never touches the record. */
+function overlayLandedMerge(
+  client: QueryClient,
+  queryKey: QueryKey,
+  details: PrDetails,
+): PrDetails {
+  const mark = landedMerges.get(client)?.get(hashKey(queryKey));
+  if (!mark || Date.now() >= mark.expiresAt) return details;
+  return lagsLandedMerge(details) ? { ...details, state: "MERGED" } : details;
+}
+
+/** A diff entry, one value per read carrying its own proof. `proven`: the
+ *  forge, or a head read the run started after its diff read answered, showed
+ *  the text is the key's comparison. `moved`: one of them named another head
+ *  or base; the entry keeps its prior own text (or none) and counts its
+ *  checks. `recheckAt`, set by the first moved answer, is the settle
+ *  deadline: only a run started at or after it decides the entry. `endedAt`
+ *  names the answer that ended the check and rides every later moved read,
+ *  so the check's details re-read is asked once. `afterDetails`, on a held
+ *  entry only, is the details answer (its `dataUpdatedAt`) cached when the
+ *  run started. */
+export type PrDiffRead = (
+  | { proof: "proven" | "unproven"; text: string }
+  | {
+      proof: "moved";
+      text: string | null;
+      checks: number;
+      recheckAt: number;
+      endedAt?: number;
+    }
+) & { afterDetails?: number };
+
+/** A diff read whose forge answer kept naming another head or base. */
+export class PrDiffMovedError extends Error {
+  constructor() {
+    super("This diff changed on the forge while it was loading.");
+    this.name = "PrDiffMovedError";
+  }
+}
+
+/** A raw entry's text for a reader that needs this comparison's diff (the AI
+ *  runs): a moved entry's text is not known to be the key's, so it throws. */
+export function prDiffText(read: PrDiffRead): string {
+  if (read.proof === "moved") throw new PrDiffMovedError();
+  return read.text;
+}
+
+/** An answered entry: a proven one never re-reads for the details, so only an
+ *  unproven one keeps the answer its run started after. */
+const answeredRead = (
+  proof: "proven" | "unproven",
+  text: string,
+  afterDetails: number,
+): PrDiffRead =>
+  proof === "proven" ? { proof, text } : { proof, text, afterDetails };
+
+/** A proof as the wire carried it: any value but proven or moved fails toward
+ *  the hold. */
+const wireProof = (value: unknown): PrDiffRead["proof"] =>
+  value === "proven" || value === "moved" ? value : "unproven";
+
+/** The terminal check value: a moved answer from a run started at or after
+ *  the settle deadline files it, and the entry then holds until the view
+ *  re-keys or a Retry or refresh answers otherwise. */
+export const PR_DIFF_MOVED_CHECKS = 3;
+
+/** The first re-check's delay after a moved answer. */
+const PR_DIFF_MOVED_FIRST_RECHECK_MS = 50;
+
+/** How long the last re-check waits: right after a push, a forge's consecutive
+ *  reads can flip back to the older head for most of a second (measured on
+ *  gitlab.com, PR #742). */
+export const PR_DIFF_MOVED_RECHECK_MS = 1_000;
+
+/** Whether the pull request still names `at`, judged in Rust on the forge's own
+ *  fields by the diff run itself, after its diff read answered unproven. Never
+ *  the shared details query or its display view: their fetches are deduped and
+ *  reused, and their fields went through display fallbacks. */
+async function headReadProof(
+  repo: string,
+  number: number,
+  lens: RemoteLens,
+  at: { head: string; baseRef: string; baseSha: string | null },
+): Promise<PrDiffRead["proof"]> {
+  try {
+    return wireProof(await api.forgePrHeadProof(repo, number, lens, at));
+  } catch {
+    // A failed head read proves nothing.
+    return "unproven";
+  }
+}
+
+/** A pull request's diff at the head and base its details name, as a pure
+ *  read: a shared-query event may trigger a run, never prove one. A moved
+ *  answer is filed as data and re-checked by `refetchInterval`; `usePrDiff`
+ *  asks the details to re-read once the accepted entry ends the check, so a
+ *  real push re-keys the view. The queryFn never reads `signal` (query-core
+ *  would then cancel the read when its last observer leaves, and the IPC
+ *  can't be stopped) and writes no key. */
+export const prDiffOptions = (
+  repo: string,
+  number: number,
+  lens: RemoteLens,
+  target: PrDiffTarget,
+) => {
+  const queryKey = [
+    "repo",
+    repo,
+    "pr",
+    lens,
+    number,
+    "diff",
+    target.head,
+    target.baseRef,
+    target.baseSha,
+  ] as const;
+  const detailsKey = prDetailsOptions(repo, number, lens).queryKey;
+  return queryOptions({
+    queryKey,
+    queryFn: async (context): Promise<PrDiffRead> => {
+      // Monotonic: a wall-clock step must not spend the settle delay early.
+      const startedAt = performance.now();
+      // A details answer landing after this run started, joined or not,
+      // re-reads a held entry (`usePrDiff`): this run can't have seen it.
+      // The stamp tells successive fetched details answers apart, since each
+      // is a network round trip; a frozen or fake clock can tie them. The
+      // app's own patches to the entry (a draft toggle, merge landed, an Edit
+      // save) change no diff target.
+      const afterDetails =
+        context.client.getQueryState(detailsKey)?.dataUpdatedAt ?? 0;
+      const head = target.head;
+      // A head-less record, or one whose head is abbreviated, has no full head
+      // to prove against: the by-target command refuses a short sha, so it
+      // reads by number, proven only where the target allows it (Bitbucket).
+      if (head === null || !FULL_OID_RE.test(head))
+        return answeredRead(
+          target.byNumberProven ? "proven" : "unproven",
+          await api.forgePrDiff(repo, number, lens),
+          afterDetails,
+        );
+      const at = { head, baseRef: target.baseRef, baseSha: target.baseSha };
+      const answer = await api.forgePrDiffAt(repo, number, lens, at);
+      // This run starts its own head read after its diff read answered. The
+      // settle deadline applies once the entry has observed movement: a first
+      // unproven diff whose head read a stale replica answers in agreement
+      // settles at once. Bitbucket's diff names the head in its request, so
+      // this exposure is GitHub's by-number fallback's, and Bitbucket's
+      // whenever it falls back to its by-number diff.
+      let proof = wireProof(answer.headProof);
+      if (proof === "unproven")
+        proof = await headReadProof(repo, number, lens, at);
+      const prior = context.client.getQueryData<PrDiffRead>(queryKey);
+      // Once the entry is moved, only a run started at or after its settle
+      // deadline may leave moved or end the check. An earlier run (the 50 ms
+      // re-check, a focus refetch, a Retry) may have read a replica flipping
+      // back, so whatever it answered files the second check, deadline kept.
+      if (prior?.proof === "moved" && startedAt < prior.recheckAt)
+        return {
+          proof: "moved",
+          text: prior.text,
+          checks: PR_DIFF_MOVED_CHECKS - 1,
+          recheckAt: prior.recheckAt,
+          afterDetails,
+        };
+      if (proof !== "moved")
+        return answeredRead(proof, answer.diff, afterDetails);
+      if (prior?.proof !== "moved")
+        return {
+          proof: "moved",
+          text: prior?.text ?? null,
+          checks: 1,
+          recheckAt: performance.now() + PR_DIFF_MOVED_RECHECK_MS,
+          afterDetails,
+        };
+      return {
+        proof: "moved",
+        text: prior.text,
+        checks: PR_DIFF_MOVED_CHECKS,
+        recheckAt: prior.recheckAt,
+        endedAt: prior.endedAt ?? performance.now(),
+        afterDetails,
+      };
+    },
+    // An unproven or moved entry is stale at once, so any re-read retries it.
+    staleTime: (query) => (query.state.data?.proof === "proven" ? 30_000 : 0),
+    // Off once the check ended, and while a re-check failed: its Retry restarts
+    // it, where an interval would loop on the failure.
+    refetchInterval: (query) => {
+      const read = query.state.data;
+      if (read?.proof !== "moved" || query.state.error !== null) return false;
+      if (read.checks >= PR_DIFF_MOVED_CHECKS) return false;
+      // None while a read runs or parks: query-core recomputes the interval
+      // on its status updates, where a passed deadline would tick every 1 ms.
+      // The read's own idle update schedules what remains.
+      if (query.state.fetchStatus !== "idle") return false;
+      if (read.checks === 1) return PR_DIFF_MOVED_FIRST_RECHECK_MS;
+      // Every query update restarts the interval, so it aims at `recheckAt`,
+      // rounded up: a timer can fire on the whole millisecond below a fraction,
+      // and a run started before the deadline never decides.
+      return Math.max(1, Math.ceil(read.recheckAt - performance.now()));
+    },
+    // Polls keep running while the window is unfocused.
+    refetchIntervalInBackground: true,
+    retry: shouldRetryQuery,
+  });
+};
 
 export function usePrDetails(
   repo: string,
@@ -474,14 +781,15 @@ export function usePrMergeability(
   };
 }
 
-/** The divergence key's repo+PR prefix, deliberately lens-free so one invalidation
- *  covers both lenses. A SIBLING of the PR subtree rather than a child, so
- *  `["repo", repo, "pr", …]` does not prefix-cover it — update-branch has to name it. */
+/** The divergence key's repo+PR segments; `prBaseDivergenceKey` adds the lens.
+ *  A SIBLING of the PR subtree rather than a child, so `["repo", repo, "pr", …]`
+ *  does not prefix-cover it: a write names the full key, since the other lens's
+ *  PR at the same number is a different pull request. */
 export const prBaseDivergencePrefix = (repo: string, number: number) =>
   ["repo", repo, "pr-base-divergence", number] as const;
 
 /** The full key `usePrBaseDivergence` reads — the prefix plus its lens axis. */
-const prBaseDivergenceKey = (
+export const prBaseDivergenceKey = (
   repo: string,
   number: number,
   lens: RemoteLens | undefined,
@@ -590,18 +898,274 @@ export function usePrBaseDivergence(
   };
 }
 
+/** What `data` is when it is not this key's own answer: this pull request's
+ *  diff read at a head the details no longer name, or another record's. */
+export type PrDiffPlaceholder = "none" | "olderHead" | "otherRecord";
+
+/** The head axis while the details have not answered: no forge sha can equal
+ *  it, and `null` is a head-less merge request's real key. */
+const PR_DIFF_HEAD_UNANSWERED = "(unanswered)";
+
+/** The one error a check that ended with no own text presents. */
+const MOVED_ERROR = new PrDiffMovedError();
+
+interface OwnPrDiff {
+  repo: string;
+  lens: RemoteLens;
+  number: number | null;
+  text: string;
+}
+
+const sameOwnPrDiff = (a: OwnPrDiff | null, b: OwnPrDiff) =>
+  a !== null &&
+  a.repo === b.repo &&
+  a.lens === b.lens &&
+  a.number === b.number &&
+  a.text === b.text;
+
+/** The diff read as its callers see it. Every status field describes the
+ *  presented `data`: a check under way reads as a load in progress, and a
+ *  check that ended with no own text as a failure. */
+export interface PrDiffResult {
+  data: string | undefined;
+  error: unknown;
+  isError: boolean;
+  isPending: boolean;
+  isPaused: boolean;
+  isFetching: boolean;
+  isPlaceholderData: boolean;
+  refetch: () => Promise<unknown>;
+  placeholderOf: PrDiffPlaceholder;
+  /** The shown text is this key's own answer (never a retained or a
+   *  placeholder text) and no head read has proven it, or its moved check
+   *  ended. An older head's text keeps the older head's arms instead. */
+  headUnproven: boolean;
+  /** The forge answered another head or base and the entry's check has not
+   *  ended, with or without a text of this key shown. Read from the data, so
+   *  a failed or parked re-check still holds. */
+  headChecking: boolean;
+  /** A full head has no own answer of this target yet: its first read is
+   *  under way, failed or parked. Read from the key's own entry, never a
+   *  placeholder's; an older head's kept text holds on its own arms instead. */
+  headProving: boolean;
+  /** The target names no full head off Bitbucket, so no read can tie a text
+   *  to one: it holds whatever the read's state (cold, in flight, failed,
+   *  parked or answered) until the details name the full commit. */
+  headUnnamed: boolean;
+}
+
+/** A placeholder stamped with its owner where query-core hands over the
+ *  previous query, so no render-time copy decides it. */
+type StampedPrDiffRead = PrDiffRead & {
+  placeholderOf?: Exclude<PrDiffPlaceholder, "none">;
+};
+
+const stampedOwner = (read: PrDiffRead | undefined) =>
+  read !== undefined && "placeholderOf" in read
+    ? (read as StampedPrDiffRead).placeholderOf
+    : undefined;
+
+/** The ended check each diff entry last asked the details to re-read for, by
+ *  the check's `endedAt`: one hint per ended check, claimed by the first view
+ *  that sees it, however many mount and whenever. */
+const hintedChecks = new WeakMap<object, number>();
+
+/** `target` undefined: the details have not named one yet, and the read waits. */
 export function usePrDiff(
   repo: string,
   number: number | null,
   lens: RemoteLens,
-) {
-  return useQuery({
-    ...prDiffOptions(repo, number ?? 0, lens),
-    enabled: number !== null,
-    // Lens axis mirrors usePrDetails; the number axis stays placeholder-served so
-    // RemotePrView's diffStale keeps gating the Files tab during a PR switch.
-    placeholderData: keepPreviousDataForKeyAxes(repo, [[3, lens]]),
+  target: PrDiffTarget | undefined,
+): PrDiffResult {
+  const queryClient = useQueryClient();
+  const head = target?.head;
+  const baseRef = target?.baseRef;
+  const baseSha = target?.baseSha;
+  const byNumberProven = target?.byNumberProven === true;
+  // Keyed on the target's fields, never its identity: callers derive a fresh
+  // object every render, which would update the observer's options each time.
+  const named = target !== undefined;
+  const keyTarget = useMemo<PrDiffTarget>(
+    () =>
+      named
+        ? {
+            head: head ?? null,
+            baseRef: baseRef ?? "",
+            baseSha: baseSha ?? null,
+            byNumberProven,
+          }
+        : {
+            head: PR_DIFF_HEAD_UNANSWERED,
+            baseRef: "",
+            baseSha: null,
+            byNumberProven: false,
+          },
+    [named, head, baseRef, baseSha, byNumberProven],
+  );
+  const options = prDiffOptions(repo, number ?? 0, lens, keyTarget);
+  const diffHash = hashKey(options.queryKey);
+  const keepLens = keepPreviousDataForKeyAxes(repo, [[3, lens]]);
+  const query = useQuery({
+    ...options,
+    enabled: number !== null && target !== undefined,
+    // Lens axis mirrors usePrDetails; the number AND target axes stay
+    // placeholder-served, and `placeholderOf` tells a head move from a PR switch.
+    // Ownership is the previous query's repo, lens and number, never a text
+    // compare: a re-key batched before React renders can hand over an entry
+    // this render never drew. A textless entry is served only to its own record.
+    placeholderData: (previous, previousQuery) => {
+      const kept = keepLens(previous, previousQuery);
+      if (kept === undefined) return undefined;
+      const ownRecord = previousQuery?.queryKey[4] === (number ?? 0);
+      if (kept.text === null && !ownRecord) return undefined;
+      const stamped: StampedPrDiffRead = {
+        ...kept,
+        placeholderOf: ownRecord ? "olderHead" : "otherRecord",
+      };
+      return stamped;
+    },
   });
+  // The details' last answer, observed without fetching.
+  const detailsAt = useQuery({
+    ...prDetailsOptions(repo, number ?? 0, lens),
+    enabled: false,
+    notifyOnChangeProps: ["dataUpdatedAt"],
+  }).dataUpdatedAt;
+  const read = query.isPlaceholderData ? undefined : query.data;
+  const checking =
+    read?.proof === "moved" && read.checks < PR_DIFF_MOVED_CHECKS;
+  const movedEnded = read?.proof === "moved" && !checking;
+  const ownText = read?.text ?? undefined;
+  // Only this record's own entries are served textless (`placeholderData`).
+  const owner = query.isPlaceholderData ? stampedOwner(query.data) : undefined;
+  // Text drawn for this record, its own entry's or a placeholder stamped as one
+  // of its older heads: retention keeps the last one shown. Its proof and
+  // placeholder status stay the shown entry's, never this memory's.
+  const drawnText =
+    ownText ??
+    (owner === "olderHead" ? (query.data?.text ?? undefined) : undefined);
+  const current: OwnPrDiff | null =
+    drawnText === undefined ? null : { repo, lens, number, text: drawnText };
+  // The live query's last drawn text for this record, adjusted during render.
+  const [lastOwn, setLastOwn] = useState<OwnPrDiff | null>(null);
+  if (current && !sameOwnPrDiff(lastOwn, current)) setLastOwn(current);
+  const own = current ?? lastOwn;
+  const sameRecord =
+    own !== null &&
+    own.repo === repo &&
+    own.lens === lens &&
+    own.number === number;
+  const ownTextlessPlaceholder =
+    owner === "olderHead" && query.data?.text === null;
+  // A failed first read of a new head, and a moved one with no own text (its
+  // own entry, or this record's textless entry standing in as a placeholder),
+  // keep this pull request's last own diff, so the pane never swaps to its
+  // no-data arm. The entry's own data shuts out another record's text.
+  const retained =
+    sameRecord &&
+    ((read !== undefined && ownText === undefined) ||
+      ownTextlessPlaceholder ||
+      (query.data === undefined && query.isError && !query.isFetching));
+  // This record's textless placeholder with no drawable text: a cold load.
+  const textlessCold = ownTextlessPlaceholder && !retained;
+  let placeholderOf: PrDiffPlaceholder = "none";
+  if (retained) placeholderOf = "olderHead";
+  else if (query.isPlaceholderData && !textlessCold)
+    placeholderOf = owner ?? "otherRecord";
+  const holdsOwn = ownText !== undefined;
+  // A textless placeholder's null reads as no text.
+  const data = retained ? own?.text : (query.data?.text ?? undefined);
+  const isPlaceholderData =
+    retained || (query.isPlaceholderData && !textlessCold);
+  const endedBare = movedEnded && ownText === undefined;
+  const isError = query.isError || endedBare;
+  const fullHead =
+    head !== undefined && head !== null && FULL_OID_RE.test(head);
+  const headProving =
+    fullHead && number !== null && read === undefined && !retained;
+  // Derived from the target alone, never the read's state.
+  const headUnnamed =
+    target !== undefined && number !== null && !fullHead && !byNumberProven;
+  // A check under way is a load in progress until a re-check fails or parks.
+  const checkWaits = checking && query.error === null && !query.isPaused;
+  // Once this target's own answer landed, the pull request's diff entries of
+  // other targets go: dead weight, or another head's text after a repo-wide
+  // refetch. A cold load in flight is spared, since a removal would reject its
+  // waiter.
+  useEffect(() => {
+    if (!holdsOwn || number === null || head === undefined) return;
+    queryClient.removeQueries({
+      queryKey: [...prDetailsOptions(repo, number, lens).queryKey, "diff"],
+      predicate: (q) =>
+        !(
+          q.queryKey[6] === head &&
+          q.queryKey[7] === baseRef &&
+          q.queryKey[8] === baseSha
+        ) &&
+        q.getObserversCount() === 0 &&
+        !(q.state.fetchStatus !== "idle" && q.state.data === undefined),
+    });
+  }, [queryClient, repo, lens, number, head, baseRef, baseSha, holdsOwn]);
+  // A held entry (unproven, or a check that ended) reads again while the
+  // details hold an answer its run started before, so it checks again when the
+  // pull request refreshes, even when that answer landed mid-run.
+  const awaitsDetails = read?.proof === "unproven" || movedEnded;
+  const readAfter = read?.afterDetails;
+  const answeredAt = query.dataUpdatedAt;
+  const refetch = query.refetch;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: every answer re-asks (`answeredAt`), since structural sharing keeps a joined run's equal answer as the same entry.
+  useEffect(() => {
+    if (awaitsDetails && readAfter !== detailsAt)
+      void refetch({ cancelRefetch: false });
+  }, [awaitsDetails, readAfter, detailsAt, answeredAt, refetch]);
+  // The accepted entry that ends a check asks the details to re-read, once
+  // per ended check, so a real push re-keys the view. A superseded run's
+  // answer is never accepted, so it asks nothing.
+  const endedAt = read?.proof === "moved" ? (read.endedAt ?? 0) : 0;
+  useEffect(() => {
+    if (endedAt === 0 || number === null) return;
+    const entry = queryClient.getQueryCache().get(diffHash);
+    if (entry === undefined || hintedChecks.get(entry) === endedAt) return;
+    hintedChecks.set(entry, endedAt);
+    void queryClient
+      .invalidateQueries({
+        queryKey: prDetailsOptions(repo, number, lens).queryKey,
+        exact: true,
+      })
+      .catch(() => undefined);
+  }, [queryClient, diffHash, endedAt, repo, number, lens]);
+  return {
+    data,
+    error: query.error ?? (endedBare ? MOVED_ERROR : null),
+    isError,
+    isPending:
+      query.isPending ||
+      textlessCold ||
+      (checking && data === undefined && !isError),
+    isPaused: query.isPaused,
+    isFetching: query.isFetching || checkWaits,
+    isPlaceholderData,
+    // A Retry over an ended check also re-reads the details: the push it
+    // missed may be what the forge now names.
+    refetch: () => {
+      if (movedEnded && number !== null)
+        void queryClient
+          .invalidateQueries({
+            queryKey: prDetailsOptions(repo, number, lens).queryKey,
+            exact: true,
+          })
+          .catch(() => undefined);
+      return refetch();
+    },
+    placeholderOf,
+    headUnproven:
+      !checking &&
+      !isPlaceholderData &&
+      (read?.proof === "unproven" || movedEnded),
+    headChecking: checking,
+    headProving,
+    headUnnamed,
+  };
 }
 
 // File:line-anchored review threads (Copilot/CodeRabbit/human line comments); the
@@ -1082,11 +1646,94 @@ export function usePrefetchPr(repo: string, lens: RemoteLens) {
   const queryClient = useQueryClient();
   return useCallback(
     (number: number) => {
-      queryClient.prefetchQuery(prDetailsOptions(repo, number, lens));
-      queryClient.prefetchQuery(prDiffOptions(repo, number, lens));
+      // The diff waits for the head its details name; best-effort throughout.
+      queryClient
+        .fetchQuery(prDetailsOptions(repo, number, lens))
+        .then((pr) =>
+          queryClient.prefetchQuery(
+            prDiffOptions(repo, number, lens, prDiffTarget(pr)),
+          ),
+        )
+        .catch(() => undefined);
     },
     [queryClient, repo, lens],
   );
+}
+
+/** The children of a pull request's subtree a list Refresh leaves alone. */
+export const OPEN_PR_REFRESH_SKIPS: ReadonlySet<string> = new Set([
+  "commit-diff",
+  "review-drafts",
+  "resolve-worktree",
+]);
+
+/** Its head-keyed children: never re-read by prefix, only by the exact key of
+ *  the head the details name once they have answered. */
+export const OPEN_PR_HEAD_KEYED: ReadonlySet<string> = new Set([
+  "diff",
+  "content-revs",
+]);
+
+/** Re-reads the open pull request by invalidation only: a cancel would reject a
+ *  cold load's waiter (an AI run awaiting the diff). The head-keyed reads wait
+ *  for the details, then address that head's exact keys: the diff observer is
+ *  still on the previous head's key until it re-renders, so a prefix would
+ *  refetch it and file the new head's text under the old head. Only a details
+ *  answer this press landed names a head: a failed or parked read's retained
+ *  data may predate a push, and the next answer re-keys. */
+export async function refreshOpenPr(
+  queryClient: QueryClient,
+  repo: string,
+  lens: RemoteLens,
+  number: number,
+): Promise<void> {
+  const details = prDetailsOptions(repo, number, lens).queryKey;
+  const landedBefore = queryClient.getQueryState(details)?.dataUpdateCount ?? 0;
+  const settled = queryClient
+    .invalidateQueries({ queryKey: details, exact: true })
+    .catch(() => undefined);
+  queryClient
+    .invalidateQueries({
+      queryKey: details,
+      predicate: (q) => {
+        const child = q.queryKey[5];
+        return (
+          q.queryKey.length > 5 &&
+          !(
+            typeof child === "string" &&
+            (OPEN_PR_REFRESH_SKIPS.has(child) || OPEN_PR_HEAD_KEYED.has(child))
+          )
+        );
+      },
+    })
+    .catch(() => undefined);
+  queryClient
+    .invalidateQueries({ queryKey: prBaseDivergenceKey(repo, number, lens) })
+    .catch(() => undefined);
+  await settled;
+  const after = queryClient.getQueryState(details);
+  if (after?.status !== "success" || after.dataUpdateCount === landedBefore)
+    return;
+  const pr = queryClient.getQueryData(details);
+  if (pr === undefined) return;
+  const target = prDiffTarget(pr);
+  queryClient
+    .invalidateQueries({
+      queryKey: prDiffOptions(repo, number, lens, target).queryKey,
+      exact: true,
+    })
+    .catch(() => undefined);
+  // A head-less record has no revs entry: its read is disabled under "".
+  if (target.head !== null)
+    queryClient
+      .invalidateQueries({
+        queryKey: prContentRevsOptions(repo, number, lens, {
+          ...target,
+          head: target.head,
+        }).queryKey,
+        exact: true,
+      })
+      .catch(() => undefined);
 }
 
 /** {@link usePrReactions}'s query options. */
@@ -1137,7 +1784,14 @@ export function useCommentIssue(repo: string, lens: RemoteLens) {
     repo,
     "issue",
     lens,
-    (args) => api.forgeIssueComment(repo, args.number, args.body, lens),
+    (args) =>
+      api.forgeIssueComment(
+        repo,
+        args.number,
+        args.body,
+        lens,
+        args.attachments,
+      ),
     issueWriteKey("comment", repo),
   );
 }
@@ -1148,7 +1802,14 @@ export function useCommentPr(repo: string, lens: RemoteLens) {
     "pr",
     lens,
     (args) =>
-      api.forgePrComment(repo, args.number, args.body, args.asBot, lens),
+      api.forgePrComment(
+        repo,
+        args.number,
+        args.body,
+        args.asBot,
+        lens,
+        args.attachments,
+      ),
     prWriteKey("comment", repo),
   );
 }
@@ -1156,6 +1817,11 @@ export function useCommentPr(repo: string, lens: RemoteLens) {
 /** Monotonic counter for synthetic optimistic-comment ids — combined with the
  *  `optimistic:` prefix it can never collide with a real provider node id. */
 let optimisticCommentSeq = 0;
+
+/** Each attachment post's thread comment ids from just before its optimistic
+ *  row went in (null: no thread data then), by the mutation's variables, so the
+ *  watcher seeds only a row the post could have made. */
+const commentIdsBeforePost = new WeakMap<object, ReadonlySet<string> | null>();
 
 /**
  * Optimistically appends a synthetic conversation comment to a PR/issue detail cache
@@ -1169,22 +1835,40 @@ function useOptimisticCreateCommentMutation<TData>(
   repo: string,
   kind: "pr" | "issue",
   lens: RemoteLens,
-  // `asBot` posts as the configured GitLab review-bot identity (ignored elsewhere).
+  // `asBot` posts as the configured GitLab review-bot identity (ignored elsewhere);
+  // never combined with `attachments`, which Rust refuses for the bot.
   mutationFn: (args: {
     number: number;
     body: string;
     asBot?: boolean;
+    attachments?: AttachmentRefs;
   }) => Promise<TData>,
   mutationKey?: QueryKey,
 ) {
+  const keyFor = (args: { number: number }) =>
+    ["repo", repo, kind, lens, args.number] as const;
   return useOptimisticCacheMutation<
-    { number: number; body: string; author: string; asBot?: boolean },
+    {
+      number: number;
+      body: string;
+      author: string;
+      asBot?: boolean;
+      attachments?: AttachmentRefs;
+      /** The post ticket's token, carried by the optimistic row only. */
+      postToken?: string;
+    },
     TData,
     PrDetails | IssueDetails
   >(
     (args) => mutationFn(args),
-    (args) => ["repo", repo, kind, lens, args.number] as const,
+    keyFor,
     (d, args) => {
+      // Runs once, inside onMutate's write: `d` is the data before this row.
+      if (args.attachments && args.postToken)
+        commentIdsBeforePost.set(
+          args,
+          d ? new Set(d.comments.map((c) => c.id)) : null,
+        );
       const synthetic: PrThreadOut = {
         author: args.author,
         // Optimistic: login-derived (GitHub) / initial until the refetch fills it.
@@ -1199,10 +1883,163 @@ function useOptimisticCreateCommentMutation<TData>(
         minimizedReason: "",
         // Synthetic conversation comment — belongs to no review.
         reviewId: "",
+        // Shows this post's staged images until the server row replaces it.
+        ...(args.attachments && args.postToken
+          ? { postToken: args.postToken }
+          : {}),
       };
       return d ? { ...d, comments: [...d.comments, synthetic] } : d;
     },
-    (queryClient) => void invalidateRepoAfterWrite(queryClient, repo),
+    (queryClient, args) => {
+      // Subscribed before the refetch starts, so its settle is the first one seen.
+      if (args.attachments && args.postToken)
+        watchPostedCopies(
+          queryClient,
+          keyFor(args),
+          args.postToken,
+          args.body,
+          commentIdsBeforePost.get(args) ?? null,
+        );
+      void invalidateRepoAfterWrite(queryClient, repo);
+    },
     mutationKey,
   );
 }
+
+// Whole-file reads for pull request diffs (expand context, image previews).
+// None keeps previous data: another head's or pull request's revs never serve.
+
+/** How long an unobserved by-sha forge read stays cached: a sha's bytes never
+ *  change, and the bound keeps up to 20 MB per image out of session memory. */
+export const FORGE_SHA_READ_GC_MS = 30 * 60_000;
+
+/** A refusal (`invalidArgument`) answers the same every time. */
+const retryUnlessRefused = (failureCount: number, error: unknown) =>
+  !(isAppError(error) && error.kind === "invalidArgument") &&
+  shouldRetryQuery(failureCount, error);
+
+/** A pull request's content revs at one diff target: its merge base and that
+ *  head. Keyed on the same target as the diff, so a retarget re-reads the base.
+ *  In the PR subtree, so it refreshes with the diff. */
+export const prContentRevsOptions = (
+  repo: string,
+  number: number,
+  lens: RemoteLens,
+  target: PrDiffTarget & { head: string },
+) =>
+  queryOptions({
+    queryKey: [
+      "repo",
+      repo,
+      "pr",
+      lens,
+      number,
+      "content-revs",
+      target.head,
+      target.baseRef,
+      target.baseSha,
+    ] as const,
+    queryFn: () =>
+      api.forgePrContentRevs(
+        repo,
+        number,
+        lens,
+        target.head,
+        target.baseRef,
+        target.baseSha,
+      ),
+    staleTime: 30_000,
+    retry: retryUnlessRefused,
+  });
+
+/** A head-less target keeps a disabled entry under an empty head. */
+export function usePrContentRevs(
+  repo: string,
+  number: number,
+  lens: RemoteLens,
+  target: PrDiffTarget | null,
+  enabled: boolean,
+) {
+  return useQuery({
+    ...prContentRevsOptions(repo, number, lens, {
+      head: target?.head ?? "",
+      baseRef: target?.baseRef ?? "",
+      baseSha: target?.baseSha ?? null,
+    }),
+    enabled: enabled && !!target?.head,
+  });
+}
+
+/** A commit's first parent from the forge (null: a root commit). Outside the
+ *  `["repo", …]` subtree: a commit's parents never change, so a repo-wide
+ *  invalidation never re-reads them. */
+export const commitFirstParentOptions = (
+  repo: string,
+  lens: RemoteLens,
+  oid: string,
+) =>
+  queryOptions({
+    queryKey: ["forge-commit-parent", repo, lens, oid] as const,
+    queryFn: () => api.forgeCommitFirstParent(repo, oid, lens),
+    staleTime: Infinity,
+    gcTime: FORGE_SHA_READ_GC_MS,
+    retry: retryUnlessRefused,
+  });
+
+export function useCommitFirstParent(
+  repo: string,
+  lens: RemoteLens,
+  oid: string,
+  enabled: boolean,
+) {
+  return useQuery({ ...commitFirstParentOptions(repo, lens, oid), enabled });
+}
+
+/** One file's bytes at a sha, from the forge (null: absent at that commit).
+ *  `maxBytes` (null: the 20 MB image cap) keys the read, so content mode's
+ *  budgeted read never serves an image's. Outside the `["repo", …]` subtree
+ *  for the same reason as the parent read. */
+export const forgeFileAtShaOptions = (
+  repo: string,
+  lens: RemoteLens,
+  sha: string,
+  file: string,
+  maxBytes: number | null,
+) => ({
+  queryKey: ["forge-file-at-sha", repo, lens, sha, file, maxBytes] as const,
+  queryFn: () => api.forgeFileAtSha(repo, sha, file, lens, maxBytes),
+  staleTime: Infinity,
+  gcTime: FORGE_SHA_READ_GC_MS,
+  retry: retryUnlessRefused,
+});
+
+/** The `-w` hunks of one file's two versions, as read for a forge-patch diff
+ *  (`sides`: each version's base64 as read, null where absent). Keyed on the
+ *  reads' identity, never the bytes; outside the `["repo", …]` subtree, since
+ *  a rev pair's diff never changes. A local git run, so it never parks. */
+export const prWhitespaceHunksOptions = (
+  reads: {
+    repo: string;
+    sourceKey: string;
+    oldRev: string | undefined;
+    oldPath: string;
+    newRev: string;
+    path: string;
+  },
+  sides: { old: string | null; new: string | null },
+) =>
+  queryOptions({
+    queryKey: [
+      "pr-whitespace-hunks",
+      reads.repo,
+      reads.sourceKey,
+      reads.oldRev ?? null,
+      reads.oldPath,
+      reads.newRev,
+      reads.path,
+    ] as const,
+    queryFn: () => api.gitDiffBytesIgnoringWhitespace(sides.old, sides.new),
+    staleTime: Infinity,
+    gcTime: FORGE_SHA_READ_GC_MS,
+    networkMode: "always",
+  });

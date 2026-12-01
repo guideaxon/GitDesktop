@@ -1,16 +1,26 @@
 import { TrashIcon } from "@phosphor-icons/react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   type ReactNode,
   useDeferredValue,
   useEffect,
   useEffectEvent,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
+import {
+  DetailRail,
+  DetailRailFilterStatus,
+  DetailRailRow,
+} from "@/components/detail-rail";
 import { DiffStat } from "@/components/diff-stat";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { ListRowSkeletons } from "@/components/list-row-skeleton";
 import { PathText } from "@/components/path-text";
 import { RelativeTime } from "@/components/relative-time";
 import { Button } from "@/components/ui/button";
@@ -24,6 +34,13 @@ import {
 } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
+import {
+  FILE_FILTER_SURFACES,
+  type FileFilterSurface,
+  type FileListFilter,
+  useFileFilterStore,
+  useFileListFilter,
+} from "@/components/use-file-list-filter";
 import {
   DegradedListNotice,
   useRetryFocusRescue,
@@ -44,23 +61,61 @@ import {
   useSlotRead,
 } from "@/features/diff/file-slot";
 import type { ImageRevs } from "@/features/diff/ImageDiff";
-import { presentError } from "@/lib/error-summary";
+import { clipTitleFromText } from "@/lib/clip-title";
 import {
+  alreadyBackNote,
+  DELETED_BRANCHES_CAPTION,
+  DELETED_BRANCHES_EMPTY,
+  DELETED_BRANCHES_LOADING_NAME,
+  DELETED_BRANCHES_READ_FAILED,
+  LOST_STASHES_CAPTION,
+  NAME_CHECK_FAILED_NOTE,
+  nameExistsHeld,
+  PRUNED_ROW_NOTE,
+  RECOVER_DESCRIPTION,
+  RECOVER_TITLE,
+  REMOVE_FROM_LIST_LABEL,
+  REMOVING_HELD,
+  RESTORE_BRANCH_LABEL,
+  RESTORE_RUNNING_HELD,
+  removeFailedTitle,
+  shortTip,
+} from "@/lib/deleted-branches/copy";
+import {
+  claimDeletedBranchFlight,
+  DELETED_BRANCHES_KEY,
+  releaseDeletedBranchFlight,
+  useDeletedBranches,
+  useDeletedBranchFlights,
+  useDeletedNameTips,
+  useDeletedTipStates,
+} from "@/lib/deleted-branches/queries";
+import { restoreAndReport } from "@/lib/deleted-branches/restore";
+import {
+  type DeletedBranchEntry,
+  forgetDeletedBranch,
+} from "@/lib/deleted-branches/store";
+import { presentError } from "@/lib/error-summary";
+import { tipInPairs } from "@/lib/git/branch-tip-pairs";
+import { normPath } from "@/lib/git/path";
+import {
+  useBranches,
   useDropStashAtAnyDepth,
   useOrphanedStashes,
   useOrphanedStashFileDiff,
   useOrphanedStashFiles,
+  useRepoIdentity,
   useRepoStatus,
   useRestoreOrphaned,
   useStashApply,
   useStashList,
 } from "@/lib/git/queries";
-import type { StashEntry } from "@/lib/git/types";
+import type { StashEntry, StashFile } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
-import { parseableDate } from "@/lib/time";
+import { parseableDate, validEpochMs } from "@/lib/time";
 import { toastError } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useRetained } from "@/lib/use-retained";
@@ -80,6 +135,16 @@ import {
 
 /** Which source the left list is drawn from. */
 type StashesView = "stashes" | "recoverable";
+
+/** The dialog's title and description follow the view. */
+const VIEW_COPY: Record<StashesView, { title: string; description: string }> = {
+  stashes: {
+    title: "Stashes",
+    description:
+      "Changes set aside with stash. Apply re-applies a stash to the working tree; pop also removes it from the stack.",
+  },
+  recoverable: { title: RECOVER_TITLE, description: RECOVER_DESCRIPTION },
+};
 
 /** Which list the inner file browser was opened from. Both kinds read the stash
  *  commit by its sha, never a live stash's `stash@{N}` slot, which shifts. */
@@ -119,6 +184,13 @@ interface PendingDrop {
   repo: string;
 }
 
+/** Why the stash footer is held, by the write that runs; a pop is an apply. The
+ *  sentences name no stash: the hold follows the dialog into another repository. */
+const STASH_BUSY_HELD: Record<"apply" | "drop", string> = {
+  apply: "Applying a stash…",
+  drop: "Dropping a stash…",
+};
+
 const stashApplyPrompt = ({ index, pop }: PendingApply) => {
   const slot = `stash@{${index}}`;
   const copy = STASH_APPLY_COPY[pop ? "pop" : "apply"];
@@ -155,9 +227,9 @@ export function StashesDialog({
   // gate; the ref refuses the second, so one confirm fires one drop.
   const droppingRef = useRef(false);
   // Apply/pop confirm as a NESTED dialog, like the drop confirm below. The
-  // app-root confirm host is a SIBLING dialog, and Base UI only suppresses a
-  // parent's Escape for dialogs nested in its React tree — Esc over a sibling
-  // would close this dialog underneath it too.
+  // app-root confirm host is a SIBLING dialog: it handles its own Escape once
+  // it holds focus, but an Escape in the frame before that still reaches this
+  // dialog. Base UI suppresses a parent's Escape only for nested dialogs.
   const [confirmApply, setConfirmApply] = useState<PendingApply | null>(null);
   const shownApply = useRetained(confirmApply);
   const shownDrop = useRetained(confirmDrop);
@@ -173,9 +245,22 @@ export function StashesDialog({
     };
   }, []);
 
+  // Per instance: a dialog left open in a hidden panel stays open beside another
+  // instance's, and a filter scope admits one rail at a time.
+  const filterId = useId();
+  const stashScope = stashFilterScope("stash", filterId);
+  const recoverableScope = stashFilterScope("stash-recoverable", filterId);
+  const clearFilters = () =>
+    clearStashFilters([stashScope.scope, recoverableScope.scope]);
+
   // The dialog can be opened straight to either view; seed `view` from the
   // caller's intent each time it opens (mirrors the seed-on-open idiom).
-  const seedOnOpen = useEffectEvent(() => setView(initialView));
+  // The stash filters clear when the close completes (onOpenChangeComplete);
+  // this covers a reopen mid-close, which announces the cleared count once.
+  const seedOnOpen = useEffectEvent(() => {
+    setView(initialView);
+    clearFilters();
+  });
   useSeedOnOpen(open, seedOnOpen);
 
   const list = stashes.data ?? [];
@@ -183,6 +268,9 @@ export function StashesDialog({
   const effectiveKey = effective ? stashRowKey(effective) : null;
   const rowReactKeys = stashRowReactKeys(list);
   const busy = apply.isPending || drop.isPending;
+  const busyReason = busy
+    ? STASH_BUSY_HELD[drop.isPending ? "drop" : "apply"]
+    : null;
   const onError = (e: unknown) => toastError(e);
 
   function askApply(index: number, pop: boolean) {
@@ -300,15 +388,19 @@ export function StashesDialog({
   });
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={onOpenChange}
+      // Fires once the close transition ends and the popup unmounts, so a
+      // reopen's first render lists every file. A hidden panel never closes it.
+      onOpenChangeComplete={(isOpen) => {
+        if (!isOpen) clearFilters();
+      }}
+    >
       <DialogContent className="flex h-[70vh] flex-col sm:max-w-5xl">
         <DialogHeader>
-          <DialogTitle>Stashes</DialogTitle>
-          <DialogDescription>
-            {view === "recoverable"
-              ? "Lost, uncommitted work that fell out of the stash list — often left by an interrupted operation. Restore re-applies it to the working tree."
-              : "Changes set aside with stash. Apply re-applies a stash to the working tree; pop also removes it from the stack."}
-          </DialogDescription>
+          <DialogTitle className="pr-8">{VIEW_COPY[view].title}</DialogTitle>
+          <DialogDescription>{VIEW_COPY[view].description}</DialogDescription>
         </DialogHeader>
 
         {/* Segmented source toggle — keyboard-focusable native buttons. */}
@@ -336,85 +428,117 @@ export function StashesDialog({
         </div>
 
         {view === "recoverable" ? (
-          <RecoverableView repoPath={repoPath} open={open} />
-        ) : list.length === 0 ? (
-          <p className="flex-1 py-8 text-center text-xs text-muted-foreground">
-            No stashes. "Stash all changes" in the branch menu sets the working
-            tree aside here.
-          </p>
+          <RecoverableView
+            repoPath={repoPath}
+            open={open}
+            filterScope={recoverableScope}
+          />
         ) : (
-          <div className="flex min-h-0 flex-1 border">
-            <aside className="flex w-56 shrink-0 flex-col border-r">
-              <ScrollArea className="min-h-0 flex-1">
-                <div onKeyDown={onStashesKeyDown}>
-                  {list.map((stash, i) => (
-                    <button
-                      type="button"
-                      key={rowReactKeys[i]}
-                      data-stash={stashRowKey(stash)}
-                      className={cn(
-                        "block w-full border-b px-3 py-2 text-left",
-                        effectiveKey === stashRowKey(stash)
-                          ? "bg-accent text-accent-foreground"
-                          : "hover:bg-muted/60",
-                      )}
-                      onClick={() =>
-                        setSelected({ sha: stash.sha, index: stash.index })
-                      }
-                    >
-                      <p className="truncate text-xs font-medium">
-                        {stash.message}
-                      </p>
-                      <p className="mt-0.5 text-[11px] text-muted-foreground">
-                        stash@{"{"}
-                        {stash.index}
-                        {"}"} · <RelativeTime date={stash.date} />
-                      </p>
-                    </button>
-                  ))}
+          <StashFilesFilterFrame
+            repoPath={repoPath}
+            sha={effective?.sha ?? null}
+            filterScope={stashScope}
+            blank={false}
+          >
+            {(files) =>
+              list.length === 0 ? (
+                <p className="flex-1 py-8 text-center text-xs text-muted-foreground">
+                  No stashes. "Stash all changes" in the branch menu sets the
+                  working tree aside here.
+                </p>
+              ) : (
+                <div className="flex min-h-0 flex-1 border">
+                  <aside className="flex w-56 shrink-0 flex-col border-r">
+                    <ScrollArea className="min-h-0 flex-1">
+                      <div onKeyDown={onStashesKeyDown}>
+                        {list.map((stash, i) => (
+                          <button
+                            type="button"
+                            key={rowReactKeys[i]}
+                            data-stash={stashRowKey(stash)}
+                            aria-current={
+                              effectiveKey === stashRowKey(stash) || undefined
+                            }
+                            className={cn(
+                              "block w-full border-b px-3 py-2 text-left",
+                              effectiveKey === stashRowKey(stash)
+                                ? "bg-accent text-accent-foreground"
+                                : "hover:bg-muted/60",
+                            )}
+                            onClick={() =>
+                              setSelected({
+                                sha: stash.sha,
+                                index: stash.index,
+                              })
+                            }
+                          >
+                            <p className="truncate text-xs font-medium">
+                              {stash.message}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-muted-foreground">
+                              stash@{"{"}
+                              {stash.index}
+                              {"}"} · <RelativeTime date={stash.date} />
+                            </p>
+                          </button>
+                        ))}
+                      </div>
+                    </ScrollArea>
+                    {effective !== null && (
+                      <div className="flex items-center gap-1.5 border-t p-2">
+                        {busy && <Spinner className="size-3" />}
+                        <span className="flex-1" />
+                        {/* Held, not natively disabled, so focus stays through the
+                            write; a held Enter then repeats onto them. */}
+                        <DisabledReasonButton
+                          variant="ghost"
+                          size="xs"
+                          className="text-destructive"
+                          aria-label={`Drop stash@{${effective.index}}`}
+                          disabled={busy}
+                          reason={busyReason}
+                          onKeyDown={ignoreHeldEnter}
+                          onClick={() => askDrop(effective)}
+                        >
+                          <TrashIcon data-icon="inline-start" />
+                          Drop…
+                        </DisabledReasonButton>
+                        <DisabledReasonButton
+                          variant="outline"
+                          size="xs"
+                          aria-label={`Apply stash@{${effective.index}}`}
+                          disabled={busy}
+                          reason={busyReason}
+                          onKeyDown={ignoreHeldEnter}
+                          onClick={() => askApply(effective.index, false)}
+                        >
+                          Apply
+                        </DisabledReasonButton>
+                        <DisabledReasonButton
+                          size="xs"
+                          aria-label={`Pop stash@{${effective.index}}`}
+                          disabled={busy}
+                          reason={busyReason}
+                          onKeyDown={ignoreHeldEnter}
+                          onClick={() => askApply(effective.index, true)}
+                        >
+                          Pop
+                        </DisabledReasonButton>
+                      </div>
+                    )}
+                  </aside>
+                  {effective !== null ? (
+                    <StashFiles
+                      key={effective.sha}
+                      repoPath={repoPath}
+                      source={{ kind: "stash", sha: effective.sha }}
+                      {...files}
+                    />
+                  ) : null}
                 </div>
-              </ScrollArea>
-              {effective !== null && (
-                <div className="flex items-center gap-1.5 border-t p-2">
-                  {busy && <Spinner className="size-3" />}
-                  <span className="flex-1" />
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    className="text-destructive"
-                    aria-label="Drop stash"
-                    disabled={busy}
-                    onClick={() => askDrop(effective)}
-                  >
-                    <TrashIcon data-icon="inline-start" />
-                    Drop…
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    disabled={busy}
-                    onClick={() => askApply(effective.index, false)}
-                  >
-                    Apply
-                  </Button>
-                  <Button
-                    size="xs"
-                    disabled={busy}
-                    onClick={() => askApply(effective.index, true)}
-                  >
-                    Pop
-                  </Button>
-                </div>
-              )}
-            </aside>
-            {effective !== null ? (
-              <StashFiles
-                key={effective.sha}
-                repoPath={repoPath}
-                source={{ kind: "stash", sha: effective.sha }}
-              />
-            ) : null}
-          </div>
+              )
+            }
+          </StashFilesFilterFrame>
         )}
 
         {applyPrompt && (
@@ -467,14 +591,415 @@ export function StashesDialog({
   );
 }
 
-/** The "Recoverable" view: auto-scans (fsck) for orphaned stashes, lists them,
- *  browses their files/diffs, and restores non-destructively. */
+/** The "Recoverable" view: the branches deleted in this app above the lost
+ *  stashes. Each section renders on its own reads, so the slow fsck scan never
+ *  hides the deleted list, and the stash pane's state never re-keys with it. */
 function RecoverableView({
+  repoPath,
+  open,
+  filterScope,
+}: {
+  repoPath: string;
+  open: boolean;
+  filterScope: StashFilterScope;
+}) {
+  const stashesCaption = useId();
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
+      <DeletedBranchesSection repoPath={repoPath} open={open} />
+      <section
+        aria-labelledby={stashesCaption}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <h3
+          id={stashesCaption}
+          className="pb-1 text-xs font-medium text-muted-foreground"
+        >
+          {LOST_STASHES_CAPTION}
+        </h3>
+        <LostStashesPane
+          repoPath={repoPath}
+          open={open}
+          filterScope={filterScope}
+        />
+      </section>
+    </div>
+  );
+}
+
+/** A deleted-branch row's state; the footer's one button reads it. */
+type RowState =
+  | "restorable"
+  | "pruned"
+  | "nameExists"
+  | "nameCheckFailed"
+  | "alreadyBack"
+  | "restoring"
+  | "removing";
+
+/** What the footer button says and does per selected row state; a non-null
+ *  reason holds it. Pruned rows offer only removal: their commit is gone. An
+ *  already-back row, and a taken name whose tips read failed, restore through
+ *  the same path, which re-reads git, so a stale or failed read ends in
+ *  whatever that read finds (a restore, the name-exists answer, or a failure
+ *  that creates nothing). */
+const ROW_FOOTER: Record<
+  RowState,
+  {
+    label: string;
+    held: (name: string) => string | null;
+    action: "restore" | "forget" | null;
+  }
+> = {
+  restorable: {
+    label: RESTORE_BRANCH_LABEL,
+    held: () => null,
+    action: "restore",
+  },
+  pruned: { label: REMOVE_FROM_LIST_LABEL, held: () => null, action: "forget" },
+  nameExists: {
+    label: RESTORE_BRANCH_LABEL,
+    held: nameExistsHeld,
+    action: null,
+  },
+  nameCheckFailed: {
+    label: RESTORE_BRANCH_LABEL,
+    held: () => null,
+    action: "restore",
+  },
+  alreadyBack: {
+    label: RESTORE_BRANCH_LABEL,
+    held: () => null,
+    action: "restore",
+  },
+  restoring: {
+    label: RESTORE_BRANCH_LABEL,
+    held: () => RESTORE_RUNNING_HELD,
+    action: null,
+  },
+  removing: {
+    label: REMOVE_FROM_LIST_LABEL,
+    held: () => REMOVING_HELD,
+    action: null,
+  },
+};
+
+/** The note under a row whose state needs one. */
+const ROW_NOTE: Partial<
+  Record<RowState, { className: string; text: (name: string) => string }>
+> = {
+  pruned: { className: "text-destructive", text: () => PRUNED_ROW_NOTE },
+  nameCheckFailed: {
+    className: "text-muted-foreground",
+    text: () => NAME_CHECK_FAILED_NOTE,
+  },
+  alreadyBack: { className: "text-muted-foreground", text: alreadyBackNote },
+};
+
+/** Why a pruned row's Remove from list holds while its verdict comes from the
+ *  previous list's tip answers. */
+const PRUNED_RECHECK_HELD = "Checking this commit again…";
+
+/** The deleted branches recorded for this repository, newest first, with one
+ *  footer button acting on the selected row. */
+function DeletedBranchesSection({
   repoPath,
   open,
 }: {
   repoPath: string;
   open: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const deleted = useDeletedBranches(repoPath, open);
+  const rows = deleted.data ?? [];
+  const tipStates = useDeletedTipStates(
+    repoPath,
+    rows.map((e) => e.tip),
+    open,
+  );
+  const branches = useBranches(repoPath);
+  const takenNames = rows
+    .map((e) => e.name)
+    .filter((name) => branches.data?.some((b) => b.name === name));
+  const nameTips = useDeletedNameTips(repoPath, takenNames, open);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // The hold is keyed like the list: every mount and checkout of the
+  // repository sees one running press.
+  const identity = useRepoIdentity(repoPath).data;
+  const pathKey = normPath(repoPath);
+  const flightKey = identity ?? pathKey;
+  // A press claimed under the path before the identity resolved keeps holding
+  // once it resolves.
+  const inFlight =
+    useDeletedBranchFlights(
+      (s) => s.flights.get(flightKey) ?? s.flights.get(pathKey),
+    ) ?? null;
+  // Written in the commit, so a settle right after a switch reads the new key.
+  // The path rides beside it: the key turning from path to identity is the
+  // same list.
+  const liveRef = useRef({ key: flightKey, path: pathKey });
+  useLayoutEffect(() => {
+    liveRef.current = { key: flightKey, path: pathKey };
+  }, [flightKey, pathKey]);
+  const caption = useId();
+
+  const selected = rows.find((e) => e.id === selectedId) ?? rows[0] ?? null;
+
+  // "pruned" only from a confirmed read; a pending, unknown or unloaded answer
+  // stays restorable and the press decides. A taken name clears only on a tip
+  // read that answered with the recorded commit, turns pressable on a failed
+  // read (the press checks again), and otherwise stays held.
+  const rowState = (entry: DeletedBranchEntry): RowState => {
+    if (tipStates.data?.get(entry.tip) === "pruned") return "pruned";
+    if (!branches.data?.some((b) => b.name === entry.name)) return "restorable";
+    if (nameTips.isError) return "nameCheckFailed";
+    return nameTips.isSuccess &&
+      tipInPairs(nameTips.data, entry.name)?.toLowerCase() ===
+        entry.tip.toLowerCase()
+      ? "alreadyBack"
+      : "nameExists";
+  };
+  // A pruned verdict read from the previous list's answers still renders, but
+  // acts only once this list's own read lands.
+  const prunedRecheck = (entry: DeletedBranchEntry) =>
+    tipStates.isPlaceholderData && rowState(entry) === "pruned";
+
+  async function press(entry: DeletedBranchEntry) {
+    // Pinned at the press: the settle acts on this repository whatever is open.
+    const repo = repoPath;
+    const key = flightKey;
+    const path = pathKey;
+    const action = prunedRecheck(entry)
+      ? null
+      : ROW_FOOTER[rowState(entry)].action;
+    if (action === null) return;
+    const token = claimDeletedBranchFlight(
+      key,
+      action === "restore" ? "restoring" : "removing",
+      path,
+    );
+    if (token === null) return;
+    const at = rows.indexOf(entry);
+    const next = rows[at + 1] ?? rows[at - 1] ?? null;
+    try {
+      let left: boolean;
+      if (action === "restore") {
+        const outcome = await restoreAndReport(queryClient, repo, entry);
+        // A record that couldn't be removed keeps its row listed.
+        left = outcome.status === "restored" && !outcome.recordKept;
+      } else {
+        left = await forgetDeletedBranch(repo, entry.id);
+        if (!left) toast.error(removeFailedTitle(entry.name));
+      }
+      if (left) {
+        // A pick made during the wait stands; only the pressed row or the
+        // unpicked fallback moves on, and only in the list the press began on.
+        const live = liveRef.current;
+        if (live.key === key || live.path === path)
+          setSelectedId((cur) =>
+            cur === null || cur === entry.id ? (next?.id ?? null) : cur,
+          );
+        // Held until the list re-reads, so the row that left can't be pressed.
+        await queryClient.invalidateQueries({ queryKey: DELETED_BRANCHES_KEY });
+      }
+    } finally {
+      releaseDeletedBranchFlight(key, token);
+    }
+  }
+
+  const onListKeyDown = listKeyboardNav({
+    items: rows,
+    activeIndex: selected ? rows.indexOf(selected) : -1,
+    onActivate: (e) => setSelectedId(e.id),
+    rowKey: (e) => e.id,
+    rowAttr: "data-deleted-branch",
+  });
+
+  const showRetry = deleted.isError && deleted.data === undefined;
+  // Rows already on screen stay under a notice when a refresh fails.
+  const degraded = deleted.data !== undefined && refreshFailed(deleted);
+  const { hostRef, retryRef } = useRetryFocusRescue(showRetry);
+  // A restored or removed row, or an arm swap, can unmount the focused node and
+  // drop focus to <body>; land it on the section. Change-only, so a mount never
+  // takes focus from elsewhere.
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const frame = `${deleted.data === undefined ? "none" : rows.length}:${selected?.id ?? ""}`;
+  const lastFrame = useRef(frame);
+  useLayoutEffect(() => {
+    if (lastFrame.current === frame) return;
+    lastFrame.current = frame;
+    if (document.activeElement === document.body)
+      sectionRef.current?.focus({ preventScroll: true });
+  }, [frame]);
+
+  const body = (() => {
+    if (deleted.data === undefined) {
+      if (deleted.isError)
+        return (
+          <div className="flex flex-col items-start gap-1.5 px-3 py-2 text-xs">
+            <p>{DELETED_BRANCHES_READ_FAILED}</p>
+            <p className="text-muted-foreground">
+              {presentError(deleted.error).summary}
+            </p>
+            <Button
+              ref={retryRef}
+              variant="outline"
+              size="xs"
+              onClick={() => void deleted.refetch()}
+            >
+              Retry
+            </Button>
+          </div>
+        );
+      return (
+        <ListRowSkeletons
+          rows={2}
+          lines={2}
+          name={DELETED_BRANCHES_LOADING_NAME}
+        />
+      );
+    }
+    if (rows.length === 0)
+      return (
+        <p className="px-3 py-2 text-xs text-muted-foreground">
+          {DELETED_BRANCHES_EMPTY}
+        </p>
+      );
+    return null;
+  })();
+
+  // The label follows the selected row; only the hold follows a running press.
+  const footer = selected === null ? null : ROW_FOOTER[rowState(selected)];
+  const heldReason = (() => {
+    switch (true) {
+      case selected === null:
+        return null;
+      case inFlight !== null:
+        return ROW_FOOTER[inFlight.kind].held(selected.name);
+      case prunedRecheck(selected):
+        return PRUNED_RECHECK_HELD;
+      default:
+        return ROW_FOOTER[rowState(selected)].held(selected.name);
+    }
+  })();
+
+  return (
+    <section
+      ref={(node) => {
+        hostRef(node);
+        sectionRef.current = node;
+      }}
+      tabIndex={-1}
+      aria-labelledby={caption}
+      className="flex shrink-0 flex-col outline-none"
+    >
+      <h3
+        id={caption}
+        className="pb-1 text-xs font-medium text-muted-foreground"
+      >
+        {DELETED_BRANCHES_CAPTION}
+      </h3>
+      <DegradedListNotice
+        noun="deleted branches"
+        degraded={degraded}
+        onRetry={() => void deleted.refetch()}
+      />
+      <div className="flex flex-col border">
+        {body ?? (
+          <>
+            {/* A plain scroller: ScrollArea's viewport is size-full, which a
+                max-height parent never bounds. */}
+            <div className="max-h-44 overflow-y-auto">
+              <div onKeyDown={onListKeyDown}>
+                {rows.map((entry) => {
+                  const isSelected = selected?.id === entry.id;
+                  const note = ROW_NOTE[rowState(entry)];
+                  return (
+                    <button
+                      type="button"
+                      key={entry.id}
+                      data-deleted-branch={entry.id}
+                      aria-current={isSelected || undefined}
+                      // One tab stop for the list; arrows move between rows.
+                      tabIndex={isSelected ? 0 : -1}
+                      className={cn(
+                        "block w-full border-b px-3 py-2 text-left",
+                        isSelected
+                          ? "bg-accent text-accent-foreground"
+                          : "hover:bg-muted/60",
+                      )}
+                      onClick={() => setSelectedId(entry.id)}
+                    >
+                      <p
+                        className="truncate font-mono text-xs font-medium"
+                        onMouseEnter={clipTitleFromText}
+                      >
+                        {entry.name}
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        {shortTip(entry.tip)}
+                        {validEpochMs(entry.deletedAt) && (
+                          <>
+                            {" · deleted "}
+                            <RelativeTime
+                              date={new Date(entry.deletedAt).toISOString()}
+                            />
+                          </>
+                        )}
+                        {entry.keptLocal && " · Keep local"}
+                      </p>
+                      {note && (
+                        <p className={cn("mt-0.5 text-[11px]", note.className)}>
+                          {note.text(entry.name)}
+                        </p>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            {selected !== null && footer !== null && (
+              <div className="flex items-center gap-1.5 p-2">
+                {inFlight && <Spinner className="size-3" />}
+                <span className="flex-1" />
+                {/* One mounted button whose label follows the selected row, so
+                    focus never moves with it; a held Enter repeats onto the
+                    next row and must not act on it. */}
+                <DisabledReasonButton
+                  size="xs"
+                  aria-label={`${footer.label}: ${selected.name}`}
+                  disabled={heldReason !== null}
+                  reason={heldReason}
+                  onKeyDown={ignoreHeldEnter}
+                  onClick={() => void press(selected)}
+                >
+                  {footer.label}
+                </DisabledReasonButton>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/** Rescan's hold; worded apart from the visible scanning line. */
+const SCAN_RUNNING_HELD = "A scan is already running.";
+/** The lost-stash Restore's hold; names no stash, since the write's observer
+ *  follows the dialog into another repository. */
+const RESTORE_ORPHANED_HELD = "Restoring a stash…";
+
+/** The lost stashes: auto-scans (fsck) for orphaned stashes, lists them,
+ *  browses their files/diffs, and restores non-destructively. */
+function LostStashesPane({
+  repoPath,
+  open,
+  filterScope,
+}: {
+  repoPath: string;
+  open: boolean;
+  filterScope: StashFilterScope;
 }) {
   // Auto-scan whenever this view is shown; `enabled` gates the slow fsck so it
   // never runs on the Stashes view.
@@ -525,92 +1050,244 @@ function RecoverableView({
     rowAttr: "data-orphaned",
   });
 
-  if (orphaned.isPending || orphaned.isFetching) {
-    return (
-      <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
-        <Spinner className="size-4" />
-        Scanning for recoverable work…
-      </div>
-    );
-  }
+  const scanning = orphaned.isPending || orphaned.isFetching;
+  // Scanning and empty share one box, so Rescan stays mounted through its scan.
+  const arm: "box" | "list" = scanning || list.length === 0 ? "box" : "list";
+  const selectedMessage = list.find((s) => s.sha === effectiveSha)?.message;
 
-  if (list.length === 0) {
-    return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-3">
-        <p className="text-center text-xs text-muted-foreground">
-          No recoverable work found.
-        </p>
-        <Button variant="outline" size="xs" onClick={() => orphaned.refetch()}>
-          Rescan
-        </Button>
-      </div>
-    );
-  }
+  // A swap unmounts the focused control and drops focus to <body>: land it on
+  // the selected row (box -> list) or Rescan (list -> box), the wrapper only
+  // when that is missing. Change-only, so a mount never takes focus.
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const rescanRef = useRef<HTMLButtonElement | null>(null);
+  const lastArm = useRef(arm);
+  const landSwapFocus = useEffectEvent((to: "box" | "list") => {
+    const wrapper = wrapperRef.current;
+    const active = document.activeElement;
+    if (active !== document.body && active !== wrapper) return;
+    let target: HTMLElement | null | undefined = rescanRef.current;
+    if (to === "list")
+      target =
+        effectiveSha === null
+          ? null
+          : wrapper?.querySelector<HTMLElement>(
+              `[data-orphaned="${CSS.escape(effectiveSha)}"]`,
+            );
+    (target?.isConnected ? target : wrapper)?.focus({ preventScroll: true });
+    // The list remounts scrolled to the top, so a landed row brings itself
+    // into view the way the arrow keys do.
+    if (to === "list" && target?.isConnected)
+      target.scrollIntoView({ block: "nearest" });
+  });
+  useLayoutEffect(() => {
+    if (lastArm.current === arm) return;
+    lastArm.current = arm;
+    landSwapFocus(arm);
+  }, [arm]);
 
   return (
-    <div className="flex min-h-0 flex-1 border">
-      <aside className="flex w-56 shrink-0 flex-col border-r">
-        <ScrollArea className="min-h-0 flex-1">
-          <div onKeyDown={onListKeyDown}>
-            {list.map((o) => (
-              <button
-                type="button"
-                key={o.sha}
-                data-orphaned={o.sha}
-                className={cn(
-                  "block w-full border-b px-3 py-2 text-left",
-                  effectiveSha === o.sha
-                    ? "bg-accent text-accent-foreground"
-                    : "hover:bg-muted/60",
+    <div
+      ref={wrapperRef}
+      tabIndex={-1}
+      className="flex min-h-0 flex-1 flex-col outline-none"
+    >
+      <StashFilesFilterFrame
+        repoPath={repoPath}
+        sha={effectiveSha}
+        filterScope={filterScope}
+        blank={arm === "box"}
+      >
+        {(files) =>
+          arm === "box" ? (
+            <div className="flex flex-col items-start gap-1.5 border px-3 py-2 text-xs">
+              <p className="flex items-center gap-2 text-muted-foreground">
+                {scanning ? (
+                  <>
+                    <Spinner className="size-4" />
+                    Scanning for lost stashes…
+                  </>
+                ) : (
+                  "No lost stashes found."
                 )}
-                onClick={() => setSelectedSha(o.sha)}
+              </p>
+              <DisabledReasonButton
+                ref={rescanRef}
+                variant="outline"
+                size="xs"
+                disabled={scanning}
+                reason={scanning ? SCAN_RUNNING_HELD : null}
+                onKeyDown={ignoreHeldEnter}
+                onClick={() => void orphaned.refetch()}
               >
-                <p className="truncate text-xs font-medium">{o.message}</p>
-                <p className="mt-0.5 text-[11px] text-muted-foreground">
-                  <RelativeTime date={o.date} /> · {o.fileCount} file
-                  {o.fileCount === 1 ? "" : "s"}
-                </p>
-              </button>
-            ))}
-          </div>
-        </ScrollArea>
-        {effectiveSha !== null && (
-          <div className="flex items-center gap-1.5 border-t p-2">
-            {restore.isPending && <Spinner className="size-3" />}
-            <span className="flex-1" />
-            <Button
-              size="xs"
-              disabled={restore.isPending}
-              onClick={() => onRestoreClick(effectiveSha)}
-            >
-              Restore to working tree
-            </Button>
-          </div>
-        )}
-      </aside>
-      {effectiveSha !== null ? (
-        <StashFiles
-          key={effectiveSha}
-          repoPath={repoPath}
-          source={{ kind: "orphaned", sha: effectiveSha }}
-        />
-      ) : null}
+                Rescan
+              </DisabledReasonButton>
+            </div>
+          ) : (
+            <div className="flex min-h-0 flex-1 border">
+              <aside className="flex w-56 shrink-0 flex-col border-r">
+                <ScrollArea className="min-h-0 flex-1">
+                  <div onKeyDown={onListKeyDown}>
+                    {list.map((o) => (
+                      <button
+                        type="button"
+                        key={o.sha}
+                        data-orphaned={o.sha}
+                        aria-current={effectiveSha === o.sha || undefined}
+                        className={cn(
+                          "block w-full border-b px-3 py-2 text-left",
+                          effectiveSha === o.sha
+                            ? "bg-accent text-accent-foreground"
+                            : "hover:bg-muted/60",
+                        )}
+                        onClick={() => setSelectedSha(o.sha)}
+                      >
+                        <p className="truncate text-xs font-medium">
+                          {o.message}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-muted-foreground">
+                          <RelativeTime date={o.date} /> · {o.fileCount} file
+                          {o.fileCount === 1 ? "" : "s"}
+                        </p>
+                      </button>
+                    ))}
+                  </div>
+                </ScrollArea>
+                {effectiveSha !== null && (
+                  <div className="flex items-center gap-1.5 border-t p-2">
+                    {restore.isPending && <Spinner className="size-3" />}
+                    <span className="flex-1" />
+                    <DisabledReasonButton
+                      size="xs"
+                      aria-label={`Restore to working tree: ${selectedMessage ?? ""}`}
+                      disabled={restore.isPending}
+                      reason={RESTORE_ORPHANED_HELD}
+                      onKeyDown={ignoreHeldEnter}
+                      onClick={() => onRestoreClick(effectiveSha)}
+                    >
+                      Restore to working tree
+                    </DisabledReasonButton>
+                  </div>
+                )}
+              </aside>
+              {effectiveSha !== null ? (
+                <StashFiles
+                  key={effectiveSha}
+                  repoPath={repoPath}
+                  source={{ kind: "orphaned", sha: effectiveSha }}
+                  {...files}
+                />
+              ) : null}
 
-      <ConfirmDialog
-        open={confirmRestore !== null}
-        onCancel={() => setConfirmRestore(null)}
-        title="Restore over your changes?"
-        body="You have uncommitted changes — restoring may conflict. Continue?"
-        confirmLabel="Restore"
-        pending={restore.isPending}
-        onConfirm={() => {
-          if (confirmRestore === null) return;
-          const sha = confirmRestore;
-          setConfirmRestore(null);
-          void restoreSha(sha);
-        }}
-      />
+              <ConfirmDialog
+                open={confirmRestore !== null}
+                onCancel={() => setConfirmRestore(null)}
+                title="Restore over your changes?"
+                body="You have uncommitted changes — restoring may conflict. Continue?"
+                confirmLabel="Restore"
+                pending={restore.isPending}
+                onConfirm={() => {
+                  if (confirmRestore === null) return;
+                  const sha = confirmRestore;
+                  setConfirmRestore(null);
+                  void restoreSha(sha);
+                }}
+              />
+            </div>
+          )
+        }
+      </StashFilesFilterFrame>
     </div>
+  );
+}
+
+type StashFilterScope = { scope: string; claimFocusFilter: boolean };
+
+/** One dialog instance's filter scope over a stash surface. */
+function stashFilterScope(
+  surface: Extract<FileFilterSurface, "stash" | "stash-recoverable">,
+  id: string,
+): StashFilterScope {
+  const base = FILE_FILTER_SURFACES[surface];
+  return {
+    scope: `${base.scope}:${id}`,
+    claimFocusFilter: base.claimFocusFilter,
+  };
+}
+
+/** Removes these scopes' texts from the store; a no-op when none is stored. */
+function clearStashFilters(scopes: readonly string[]) {
+  const { texts } = useFileFilterStore.getState();
+  if (!scopes.some((scope) => Object.hasOwn(texts, scope))) return;
+  useFileFilterStore.setState({
+    texts: Object.fromEntries(
+      Object.entries(texts).filter(([scope]) => !scopes.includes(scope)),
+    ),
+  });
+}
+
+/** What a stash view hands its keyed `StashFiles`. */
+type StashFilesFilter = {
+  filter: FileListFilter<StashFile>;
+  onSelectPath: (path: string) => void;
+};
+
+/** A stash view's filter over the selected stash's files, and its one status.
+ *  It wraps every arm of the view, so a stash switch, a rescan or an emptied
+ *  list updates the mounted live region instead of mounting one that already
+ *  holds text; the keyed rows and diff below it remount per stash. */
+function StashFilesFilterFrame({
+  repoPath,
+  sha,
+  filterScope,
+  blank,
+  children,
+}: {
+  repoPath: string;
+  /** The selected stash; null while none is (an empty list included). */
+  sha: string | null;
+  /** Required: each view keeps its own filter text, and a default would let a
+   *  new mount silently share another view's. */
+  filterScope: StashFilterScope;
+  /** The view shows no file rail for a reason of its own (a scan's box). */
+  blank: boolean;
+  children: (files: StashFilesFilter) => ReactNode;
+}) {
+  const files = useOrphanedStashFiles(repoPath, sha);
+  // The user's pick, else the first match under a filter, else the first file.
+  // The pick belongs to one stash, so it resets in the render that switches;
+  // the text persists in its store.
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [pickedIn, setPickedIn] = useState(sha);
+  if (pickedIn !== sha) {
+    setPickedIn(sha);
+    setSelectedPath(null);
+  }
+  // Another stash's rows never reach the filter: their first path would open
+  // as this stash's file, and its diff would be read under this stash's sha.
+  const filter = useFileListFilter({
+    ...filterScope,
+    files: files.isPlaceholderData ? [] : (files.data ?? []),
+    settled: files.data !== undefined && !files.isPlaceholderData,
+    picked: selectedPath,
+    onPick: setSelectedPath,
+  });
+  const pane = resolveDetailPane({
+    pending: files.isPending,
+    error: files.isError,
+    hasData: files.data !== undefined,
+    paused: files.isPaused,
+    fetching: files.isFetching,
+  });
+  // Blank wherever no file rail shows: no stash, the view's own box, the
+  // files read's error arm.
+  return (
+    <>
+      <DetailRailFilterStatus
+        filter={filter.rail}
+        blank={blank || sha === null || pane === "error"}
+      />
+      {children({ filter, onSelectPath: setSelectedPath })}
+    </>
   );
 }
 
@@ -619,20 +1296,20 @@ function RecoverableView({
 function StashFiles({
   repoPath,
   source,
+  filter,
+  onSelectPath,
 }: {
   repoPath: string;
   source: FileSource;
+  /** The view's filter over this stash's files (`StashFilesFilterFrame`). */
+  filter: FileListFilter<StashFile>;
+  onSelectPath: (path: string) => void;
 }) {
   // The commit-ish the file lives under.
   const base = source.sha;
 
   const files = useOrphanedStashFiles(repoPath, base);
-
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const effectivePath =
-    selectedPath && files.data?.some((f) => f.path === selectedPath)
-      ? selectedPath
-      : (files.data?.[0]?.path ?? null);
+  const effectivePath = filter.openPath;
   // Diff off a deferred path so rapid file arrowing only fetches the landed-on
   // file; the highlight stays on effectivePath.
   const deferredPath = useDeferredValue(effectivePath);
@@ -732,22 +1409,21 @@ function StashFiles({
   const fileList = files.data;
   // Arrow keys walk the file list, mirroring the app's other lists.
   const onFilesKeyDown = listKeyboardNav({
-    items: fileList,
-    activeIndex: fileList.findIndex((f) => f.path === effectivePath),
-    onActivate: (file) => setSelectedPath(file.path),
+    items: filter.visible,
+    activeIndex: filter.activeIndex,
+    onActivate: (file) => onSelectPath(file.path),
     rowKey: (file) => file.path,
     rowAttr: "data-path",
   });
 
   return shell(
-    <>
-      <aside className="flex w-60 shrink-0 flex-col border-r">
-        <p className="border-b px-3 py-1.5 text-xs text-muted-foreground">
-          {fileList.length} changed file{fileList.length === 1 ? "" : "s"}
-        </p>
-        <ScrollArea className="min-h-0 flex-1">
+    <DetailRailRow>
+      <DetailRail ariaLabel="Changed files" filter={filter.rail}>
+        {/* overflow-hidden contains the list's natural height (vendored Root
+            is `relative`-only) so a long file list can't leak a window scrollbar. */}
+        <ScrollArea className="min-h-0 flex-1 overflow-hidden">
           <div onKeyDown={onFilesKeyDown}>
-            {fileList.map((file) => (
+            {filter.visible.map((file) => (
               <button
                 type="button"
                 key={file.path}
@@ -759,19 +1435,20 @@ function StashFiles({
                     ? "bg-accent text-accent-foreground"
                     : "hover:bg-muted/60",
                 )}
-                onClick={() => setSelectedPath(file.path)}
+                onClick={() => onSelectPath(file.path)}
               >
                 <PathText path={file.path} className="flex-1 font-mono" />
                 <DiffStat
                   added={file.added}
                   deleted={file.deleted}
                   isBinary={file.isBinary}
+                  binaryKind={file.binaryKind}
                 />
               </button>
             ))}
           </div>
         </ScrollArea>
-      </aside>
+      </DetailRail>
       <main className="min-w-0 flex-1">
         <FileSlots
           slots={diffSlots}
@@ -795,7 +1472,7 @@ function StashFiles({
           }
         </FileSlots>
       </main>
-    </>,
+    </DetailRailRow>,
   );
 }
 

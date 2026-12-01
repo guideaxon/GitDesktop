@@ -14,8 +14,8 @@
 //! Pagination default: one page at the endpoint's max `pagelen`, no `next`-following
 //! (the PR-list endpoint caps at 50; repos/pipelines allow 100). Readers that DO follow
 //! `next` go through [`bb_paginate`], or walk inline when they need a different failure
-//! posture; either way [`BB_MAX_PAGES`] bounds them, and each states that bound at its
-//! call site.
+//! posture; [`BB_MAX_PAGES`] bounds them except the Failed two-stream walker, which
+//! is bounded by page depth as stated at [`run_page`]. Other readers state their bound locally.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,7 +25,7 @@ use tauri_plugin_http::reqwest;
 
 use crate::error::{AppError, AppResult};
 use crate::forge::encode_query_value;
-use crate::forge::gitlab::null_to_default;
+use crate::forge::gitlab::{delete_flag, null_to_default};
 use crate::forge::http::{
     self, BbCredentials, BbOpKind, BB_API_BASE, BB_HOST, KEY_DISPLAY_NAME, KEY_EMAIL, KEY_TOKEN,
     KEY_USERNAME,
@@ -33,22 +33,22 @@ use crate::forge::http::{
 use crate::forge::model::{
     namespace_set, Capabilities, CompletedReviewerOut, ForgeForkActivity, ForgeForkEntry,
     ForgeForkResult, ForgeRepo, ForgeRepoList, ForgeSearchList, ForgeSearchRepo, ForgeStatus,
-    ForgeTimelineEventOut, ForgeUserRef, Implemented, Provider,
+    ForgeTimelineEventOut, ForgeUserList, ForgeUserRef, Implemented, Provider,
 };
 use crate::forge::my_work::{
     merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MyWorkPage, MY_WORK_LIMIT,
 };
-use crate::forge::{
-    cap_readme, validate_owner, validate_repo_name, FORK_LIST_CAP, FORK_POLL_ATTEMPTS,
-    FORK_POLL_DELAY, README_CANDIDATES,
-};
 use crate::forge::Forge;
-use crate::github::actions::{CiRunPage, RunDetail, RunJob, WorkflowRun};
+use crate::forge::{
+    cap_readme, paren_parts, validate_owner, validate_repo_name, LandedWrite, FORK_LIST_CAP,
+    FORK_POLL_ATTEMPTS, FORK_POLL_DELAY, README_CANDIDATES,
+};
+use crate::github::actions::{CiRunPage, RunActor, RunDetail, RunFilters, RunJob, WorkflowRun};
 use crate::github::pr::{
-    comments_or_unknown, read_or_unknown, ApprovalState, CommitCommentOut,
-    DraftCommentIn, PrAuthor, PrCiRefIn, PrCiStatus, PrCommitOut, PrDetails, PrFileOut,
-    PrHeadRef, PrInfo, PrListLabel, PrMergeability, PrPollInfo, PrRef, PrThreadOut,
-    ReviewSubmitOut, ReviewThreadOut, ReviewThreadsOut,
+    comments_or_unknown, read_or_unknown, ApprovalState, CommitCommentOut, DraftCommentIn,
+    PrAuthor, PrCiRefIn, PrCiStatus, PrCommitOut, PrDetails, PrFileOut, PrHeadRef, PrInfo,
+    PrListLabel, PrMergeability, PrPollInfo, PrRef, PrThreadOut, ReviewSubmitOut, ReviewThreadOut,
+    ReviewThreadsOut,
 };
 
 /// Whether this process has SUCCESSFULLY seeded git's credential store this session
@@ -190,7 +190,15 @@ pub(super) async fn workspace_slug(repo_path: &str) -> AppResult<(String, String
     // Bitbucket repo paths are exactly `workspace/slug` (no nested groups).
     let mut parts = path.splitn(2, '/');
     match (parts.next(), parts.next()) {
-        (Some(w), Some(s)) if !w.is_empty() && !s.is_empty() => Ok((w.to_string(), s.to_string())),
+        // A `.` or `..` part would resolve away in the request URL and read another API path.
+        (Some(w), Some(s))
+            if !w.is_empty()
+                && !s.is_empty()
+                && !matches!(w, "." | "..")
+                && !matches!(s, "." | "..") =>
+        {
+            Ok((w.to_string(), s.to_string()))
+        }
         _ => Err(AppError::Bitbucket(format!(
             "unexpected Bitbucket repository path: {path}"
         ))),
@@ -424,6 +432,11 @@ impl<T> Default for BbPage<T> {
 /// walkers may still discard that signal.
 pub(super) const BB_MAX_PAGES: usize = 5;
 
+/// `pagelen` of the workspace-members walk; with [`BB_MAX_PAGES`] it sets the ceiling
+/// the reviewer picker reports.
+const BB_MEMBER_PAGE_SIZE: usize = 100;
+const BB_MEMBER_CEILING: usize = BB_MAX_PAGES * BB_MEMBER_PAGE_SIZE;
+
 /// The next page's URL, or `None` when there is no page to follow. Three cases stop
 /// the walk: an ABSENT `next`, an EMPTY one, and one pointing anywhere but
 /// [`BB_API_BASE`] — the last because every request attaches the user's Basic
@@ -460,10 +473,7 @@ async fn bb_paginate_with_truncation<T: serde::de::DeserializeOwned>(
 
 /// Reports unread next pages at the cap or origin boundary exactly, unlike
 /// GitLab's full-page heuristic. Followed URLs stay within the authenticated origin.
-async fn bb_walk_pages<T, F, Fut>(
-    first_url: String,
-    fetch_page: F,
-) -> AppResult<(Vec<T>, bool)>
+async fn bb_walk_pages<T, F, Fut>(first_url: String, fetch_page: F) -> AppResult<(Vec<T>, bool)>
 where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = AppResult<BbPage<T>>>,
@@ -889,13 +899,8 @@ pub async fn pr_head_ref(repo_path: &str, number: u64) -> AppResult<PrHeadRef> {
         encode_query_value(&ws),
         encode_query_value(&slug),
     );
-    let pr: serde_json::Value = http::bb_get_json(
-        &creds,
-        &path,
-        "pull request",
-        BbOpKind::Read,
-    )
-    .await?;
+    let pr: serde_json::Value =
+        http::bb_get_json(&creds, &path, "pull request", BbOpKind::Read).await?;
     let str_at = |p: &str| {
         pr.pointer(p)
             .and_then(serde_json::Value::as_str)
@@ -939,13 +944,9 @@ pub async fn list_repos() -> AppResult<ForgeRepoList> {
             "repositories/{}?role=member&sort=-updated_on&pagelen=100",
             encode_query_value(slug)
         );
-        match http::bb_get_json::<BbPage<BbRepo>>(
-            &creds,
-            &path,
-            "repositories",
-            BbOpKind::Read,
-        )
-        .await {
+        match http::bb_get_json::<BbPage<BbRepo>>(&creds, &path, "repositories", BbOpKind::Read)
+            .await
+        {
             Ok(page) => {
                 any_ok = true;
                 repos.extend(page.values.into_iter().map(from_bb_repo));
@@ -1020,11 +1021,11 @@ struct BbHtmlLinks {
 struct BbPr {
     #[serde(default)]
     id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     title: String,
     #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     state: String,
     #[serde(default, deserialize_with = "null_to_default")]
     draft: bool,
@@ -1039,7 +1040,7 @@ struct BbPr {
     /// The reviewer list (present on the unfielded single-PR GET) — feeds the
     /// reviewers picker. Distinct from `participants`, which also includes
     /// commenters/approvers who were never asked to review.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     reviewers: Vec<BbUser>,
     /// The participant list (present on the unfielded single-PR GET). Carries each
     /// participant's approval `state`, so `view_pr` derives completed reviewers without
@@ -1047,9 +1048,12 @@ struct BbPr {
     /// never asked to review.
     #[serde(default, deserialize_with = "null_to_default")]
     participants: Vec<BbParticipant>,
-    /// ISO-8601 open time (`created_on`); "" when absent.
-    #[serde(default)]
+    /// ISO-8601 open time (`created_on`); "" when absent or null.
+    #[serde(default, deserialize_with = "null_to_default")]
     created_on: String,
+    /// The PR's own "Close source branch" choice. Raw JSON, read through `delete_flag`.
+    #[serde(default)]
+    close_source_branch: Option<serde_json::Value>,
 }
 
 fn view_head_sha(pr: &BbPr) -> &str {
@@ -1092,6 +1096,205 @@ fn endpoint_repo(ep: &Option<BbPrEndpoint>) -> String {
 fn cross_repo(source: &Option<BbPrEndpoint>, destination: &Option<BbPrEndpoint>) -> bool {
     let (src, dst) = (endpoint_repo(source), endpoint_repo(destination));
     !src.is_empty() && !dst.is_empty() && src != dst
+}
+
+/// The source repository's workspace (the `workspace` of `workspace/slug`), or None
+/// when the source repo is absent or its name isn't two non-empty halves.
+fn head_repo_owner(source: &Option<BbPrEndpoint>) -> Option<String> {
+    repo_owner(&endpoint_repo(source))
+}
+
+/// The workspace of a `workspace/slug` repository name, or None unless both halves
+/// are non-empty.
+fn repo_owner(full: &str) -> Option<String> {
+    let (owner, slug) = full.trim().split_once('/')?;
+    let owner = owner.trim();
+    (!owner.is_empty() && !slug.trim().is_empty()).then(|| owner.to_string())
+}
+
+/// The refusal for a pull request whose source repository is gone.
+fn source_repo_gone() -> AppError {
+    AppError::InvalidArgument(
+        "The pull request's source repository is no longer available on Bitbucket, so its branch can't be checked out."
+            .into(),
+    )
+}
+
+/// The checkout's slice of a pull request: only its endpoints, every level
+/// null-tolerant, so a null in a field the checkout never reads can't fail it.
+#[derive(Deserialize)]
+struct BbCheckoutPr {
+    #[serde(default)]
+    source: Option<BbCheckoutEndpoint>,
+    #[serde(default)]
+    destination: Option<BbCheckoutEndpoint>,
+}
+
+#[derive(Deserialize)]
+struct BbCheckoutEndpoint {
+    #[serde(default)]
+    branch: Option<BbCheckoutBranch>,
+    #[serde(default)]
+    repository: Option<BbRepoRef>,
+}
+
+#[derive(Deserialize)]
+struct BbCheckoutBranch {
+    #[serde(default, deserialize_with = "null_to_default")]
+    name: String,
+}
+
+impl BbCheckoutEndpoint {
+    fn repo(ep: &Option<Self>) -> String {
+        ep.as_ref()
+            .and_then(|e| e.repository.as_ref())
+            .map(|r| r.full_name.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// The checkout's fields of a pull request: the trimmed source branch and both
+/// endpoint repositories. A missing destination refuses as unreadable, so fork-ness
+/// is never defaulted.
+fn checkout_fields(pr: &BbCheckoutPr) -> AppResult<(String, String, String)> {
+    let what = "the pull request's branch";
+    let head = pr
+        .source
+        .as_ref()
+        .and_then(|e| e.branch.as_ref())
+        .map(|b| b.name.trim().to_string())
+        .unwrap_or_default();
+    if head.is_empty() {
+        return Err(http::bb_unreadable(
+            what,
+            "the pull request has no source branch".into(),
+        ));
+    }
+    let (src, dst) = (
+        BbCheckoutEndpoint::repo(&pr.source),
+        BbCheckoutEndpoint::repo(&pr.destination),
+    );
+    if src.trim().is_empty() {
+        return Err(source_repo_gone());
+    }
+    if dst.trim().is_empty() {
+        return Err(http::bb_unreadable(
+            what,
+            "the pull request has no destination repository".into(),
+        ));
+    }
+    Ok((head, src, dst))
+}
+
+/// A fork's HTTPS clone URL from its repository body, userinfo stripped; only an
+/// `https://` URL on bitbucket.org is accepted.
+fn fork_clone_url(body: &str) -> AppResult<String> {
+    use serde_json::Value;
+    let what = "the pull request's source repository";
+    let unreadable = |detail: &str| http::bb_unreadable(what, detail.to_string());
+    let value: Value = serde_json::from_str(body).map_err(|e| unreadable(&e.to_string()))?;
+    let href = value
+        .get("links")
+        .and_then(|l| l.get("clone"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|c| c.get("name").and_then(Value::as_str) == Some("https"))
+                .and_then(|c| c.get("href").and_then(Value::as_str))
+        })
+        .ok_or_else(|| unreadable("the repository has no https clone link"))?;
+    let url = strip_https_userinfo(href.trim());
+    let https = url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+    if !https || crate::forge::remote_host(&url).as_deref() != Some(BB_HOST) {
+        return Err(unreadable(
+            "the clone link isn't an https bitbucket.org URL",
+        ));
+    }
+    // Schemes are case-insensitive (RFC 3986), so it goes out lowercase and no consumer
+    // downstream ever meets an uppercase one.
+    Ok(format!("https://{}", &url[8..]))
+}
+
+/// The native checkout's fresh read of a pull request: its source branch, whether the
+/// source repository is the destination, and for a fork the URL to fetch it from.
+pub(crate) async fn pr_checkout_source(
+    repo_path: &str,
+    number: u64,
+) -> AppResult<crate::git::pr_checkout::PrCheckoutSource> {
+    let (ws, slug) = workspace_slug(repo_path).await?;
+    let creds = http::load_credentials().await?;
+    let path = format!(
+        "repositories/{}/{}/pullrequests/{number}",
+        encode_query_value(&ws),
+        encode_query_value(&slug),
+    );
+    let pr: BbCheckoutPr = http::bb_get_json(&creds, &path, "pull request", BbOpKind::Read).await?;
+    let (head, src, dst) = checkout_fields(&pr)?;
+    let fork = src != dst;
+    if !fork {
+        return Ok(bb_checkout_source(head, None));
+    }
+    let owner = repo_owner(&src).ok_or_else(|| {
+        http::bb_unreadable(
+            "the pull request's source repository",
+            format!("unreadable repository name {src}"),
+        )
+    })?;
+    let (src_ws, src_slug) = src.trim().split_once('/').unwrap_or_default();
+    // A `.` or `..` part would resolve away in the request URL and read another API path.
+    if [src_ws.trim(), src_slug.trim()]
+        .iter()
+        .any(|v| matches!(*v, "." | ".."))
+    {
+        return Err(http::bb_unreadable(
+            "the pull request's source repository",
+            format!("unreadable repository name {src}"),
+        ));
+    }
+    let repo = format!(
+        "repositories/{}/{}",
+        encode_query_value(src_ws.trim()),
+        encode_query_value(src_slug.trim()),
+    );
+    let (status, body) = http::bb_get_text_status(&creds, &repo).await?;
+    if status == 404 {
+        return Err(source_repo_gone());
+    }
+    if !(200..300).contains(&status) {
+        return Err(http::http_error(status, &body));
+    }
+    let url = fork_clone_url(&body)?;
+    Ok(bb_checkout_source(head, Some((owner, url))))
+}
+
+/// A Bitbucket source: the head branch itself, from origin for a same-repo PR or from
+/// the fork's `(owner, clone url)`.
+fn bb_checkout_source(
+    head: String,
+    fork: Option<(String, String)>,
+) -> crate::git::pr_checkout::PrCheckoutSource {
+    use crate::git::pr_checkout::{FetchFrom, PrCheckoutSource, SourceRef};
+    let source_ref = SourceRef::Branch(head.clone());
+    match fork {
+        None => PrCheckoutSource {
+            head,
+            fork: false,
+            same_repo: true,
+            owner: None,
+            from: FetchFrom::Remote("origin"),
+            source_ref,
+        },
+        Some((owner, url)) => PrCheckoutSource {
+            head,
+            fork: true,
+            same_repo: false,
+            owner: Some(owner),
+            from: FetchFrom::BitbucketUrl(url),
+            source_ref,
+        },
+    }
 }
 
 fn branch_name(ep: &Option<BbPrEndpoint>) -> String {
@@ -1172,13 +1375,8 @@ pub async fn list_prs(repo_path: &str, state: &str, limit: Option<u32>) -> AppRe
         encode_query_value(&ws),
         encode_query_value(&slug),
     );
-    let page: BbPage<BbPr> = http::bb_get_json(
-        &creds,
-        &path,
-        "pull requests",
-        BbOpKind::Read,
-    )
-    .await?;
+    let page: BbPage<BbPr> =
+        http::bb_get_json(&creds, &path, "pull requests", BbOpKind::Read).await?;
     let mut prs: Vec<PrInfo> = page.values.into_iter().map(from_bb_pr).collect();
     if let Some(n) = limit {
         prs.truncate(n as usize);
@@ -1201,21 +1399,479 @@ pub async fn prs_for_branch(repo_path: &str, head: &str) -> AppResult<Vec<PrInfo
     }
     let creds = http::load_credentials().await?;
     let (ws, slug) = workspace_slug(repo_path).await?;
+    let path = source_branch_path(&ws, &slug, head);
+    let page: BbPage<BbPr> =
+        http::bb_get_json(&creds, &path, "pull requests", BbOpKind::Read).await?;
+    Ok(page.values.into_iter().map(from_bb_pr).collect())
+}
+
+/// The read of `ws/slug`'s open pull requests whose source branch is `head` (quotes and
+/// backslashes already refused).
+fn source_branch_path(ws: &str, slug: &str, head: &str) -> String {
     let query = format!(r#"source.branch.name="{head}" AND state="OPEN""#);
-    let path = format!(
-        "repositories/{}/{}/pullrequests?q={}&pagelen=50",
+    format!(
+        "repositories/{}/{}/pullrequests?q={}&pagelen={SOURCE_BRANCH_PAGELEN}",
+        encode_query_value(ws),
+        encode_query_value(slug),
+        encode_query_value(&query),
+    )
+}
+
+/// The remote-branch lookup's repository scope: open pull requests in origin's repository
+/// sourced from its own `head`, read through [`lookup_scope_read`].
+pub(crate) async fn repository_open_prs(
+    repo_path: &str,
+    head: &str,
+) -> AppResult<crate::forge::ScopeRead> {
+    if head.is_empty() || head.starts_with('-') {
+        return Err(AppError::InvalidArgument(format!("invalid branch: {head}")));
+    }
+    if head.contains('"') || head.contains('\\') {
+        return Err(AppError::InvalidArgument(format!(
+            "unexpected characters in branch name: {head}"
+        )));
+    }
+    let creds = http::load_credentials().await?;
+    let (ws, slug) = workspace_slug(repo_path).await?;
+    let path = source_branch_path(&ws, &slug, head);
+    let page: BbLookupPage =
+        http::bb_get_json(&creds, &path, "pull requests", BbOpKind::Read).await?;
+    Ok(repository_scope_from_page(
+        page,
+        head,
+        &format!("{ws}/{slug}"),
+    ))
+}
+
+/// The repository scope from the page one read answered ([`lookup_scope_read`]). Pure.
+fn repository_scope_from_page(
+    page: BbLookupPage,
+    head: &str,
+    own: &str,
+) -> crate::forge::ScopeRead {
+    lookup_scope_read(page, |rows| {
+        crate::forge::repository_scope_rows(rows.into_iter().map(from_bb_pr).collect(), head, own)
+    })
+}
+
+/// A lookup read's page: `values` is required, so a `{}` answer is unreadable rather than
+/// an empty page, and each row parses on its own. [`BbPage`] keeps its lenient default.
+#[derive(Deserialize)]
+struct BbLookupPage {
+    values: Vec<serde_json::Value>,
+    #[serde(default)]
+    next: Option<String>,
+}
+
+/// A lookup page's rows, and how many wouldn't parse or carry no id, source branch or
+/// source repository: such a row can't be shown as, or ruled out as, this branch's. A
+/// `null` source repository (a deleted fork) is no repository the lookup asks for, so it
+/// is skipped uncounted; an absent one still counts. Pure.
+fn lookup_rows(values: Vec<serde_json::Value>) -> (Vec<BbPr>, usize) {
+    let mut dropped = 0;
+    let mut rows = Vec::new();
+    for value in values {
+        if value
+            .get("source")
+            .and_then(|source| source.get("repository"))
+            .is_some_and(serde_json::Value::is_null)
+        {
+            continue;
+        }
+        match serde_json::from_value::<BbPr>(value) {
+            Ok(p)
+                if p.id != 0
+                    && !branch_name(&p.source).is_empty()
+                    && !endpoint_repo(&p.source).is_empty() =>
+            {
+                rows.push(p)
+            }
+            _ => dropped += 1,
+        }
+    }
+    (rows, dropped)
+}
+
+/// One lookup scope from one page: the rows `keep` kept, incomplete when the RAW page
+/// filled, Bitbucket named a next page, or a row was dropped. Pure.
+fn lookup_scope_read(
+    page: BbLookupPage,
+    keep: impl FnOnce(Vec<BbPr>) -> Vec<crate::forge::RemoteBranchPull>,
+) -> crate::forge::ScopeRead {
+    let raw = page.values.len();
+    let more = page.next.is_some();
+    let (rows, dropped) = lookup_rows(page.values);
+    crate::forge::ScopeRead::paged_more(keep(rows), raw, SOURCE_BRANCH_PAGELEN, more).dropping(
+        dropped,
+        || {
+            http::bb_unreadable(
+                "pull requests",
+                format!("could not parse {dropped} of the Bitbucket pull request rows"),
+            )
+        },
+    )
+}
+
+/// The fork field of `repositories/<ws>/<slug>`: the parent embed Bitbucket sends for a
+/// fork.
+#[derive(Deserialize)]
+struct BbForkOf {
+    #[serde(default)]
+    parent: Option<BbForkParent>,
+}
+
+/// A fork's parent as `(workspace, slug)`: `Ok(None)` for a repository that is not a fork,
+/// an `Err` for a parent whose `full_name` isn't `workspace/slug` (a `.` or `..` part
+/// included). Pure.
+fn bb_fork_parent(repo: &BbForkOf) -> AppResult<Option<(String, String)>> {
+    let Some(parent) = repo.parent.as_ref() else {
+        return Ok(None);
+    };
+    match parent.full_name.as_deref().and_then(|f| f.split_once('/')) {
+        // A `.` or `..` part would resolve away in the request URL and read another API path.
+        Some((ws, slug))
+            if !ws.is_empty()
+                && !slug.is_empty()
+                && !slug.contains('/')
+                && !matches!(ws, "." | "..")
+                && !matches!(slug, "." | "..") =>
+        {
+            Ok(Some((ws.to_string(), slug.to_string())))
+        }
+        _ => Err(AppError::Bitbucket(
+            "Couldn't read which repository this fork was forked from.".into(),
+        )),
+    }
+}
+
+/// `pagelen` of the source-branch pull request reads (the endpoint's maximum).
+pub(crate) const SOURCE_BRANCH_PAGELEN: usize = 50;
+
+/// Open PRs in the repository origin was forked from whose source is `head` on THIS fork.
+/// Not a fork: none. The BBQL values are quoted, so a `"` or `\` in any of them is refused
+/// as `prs_for_branch` refuses it.
+pub(crate) async fn parent_open_prs(
+    repo_path: &str,
+    head: &str,
+) -> AppResult<crate::forge::ScopeRead> {
+    if head.is_empty() || head.starts_with('-') {
+        return Err(AppError::InvalidArgument(format!("invalid branch: {head}")));
+    }
+    let (ws, slug) = workspace_slug(repo_path).await?;
+    let own = format!("{ws}/{slug}");
+    if [head, own.as_str()]
+        .iter()
+        .any(|v| v.contains('"') || v.contains('\\'))
+    {
+        return Err(AppError::InvalidArgument(format!(
+            "unexpected characters in branch or repository name: {head}, {own}"
+        )));
+    }
+    let creds = http::load_credentials().await?;
+    let base = format!(
+        "repositories/{}/{}",
         encode_query_value(&ws),
         encode_query_value(&slug),
+    );
+    let repo: BbForkOf = http::bb_get_json(&creds, &base, "repository", BbOpKind::Read).await?;
+    let Some((parent_ws, parent_slug)) = bb_fork_parent(&repo)? else {
+        return Ok(crate::forge::ScopeRead::default());
+    };
+    let query = format!(
+        r#"source.branch.name="{head}" AND source.repository.full_name="{own}" AND state="OPEN""#
+    );
+    let path = format!(
+        "repositories/{}/{}/pullrequests?q={}&pagelen={SOURCE_BRANCH_PAGELEN}",
+        encode_query_value(&parent_ws),
+        encode_query_value(&parent_slug),
         encode_query_value(&query),
     );
-    let page: BbPage<BbPr> = http::bb_get_json(
-        &creds,
-        &path,
-        "pull requests",
-        BbOpKind::Read,
-    )
-    .await?;
-    Ok(page.values.into_iter().map(from_bb_pr).collect())
+    let page: BbLookupPage =
+        http::bb_get_json(&creds, &path, "pull requests", BbOpKind::Read).await?;
+    Ok(parent_scope_read(
+        page,
+        &own,
+        head,
+        &format!("{parent_ws}/{parent_slug}"),
+    ))
+}
+
+/// The parent scope from the page one read answered ([`lookup_scope_read`]). Pure.
+fn parent_scope_read(
+    page: BbLookupPage,
+    own: &str,
+    head: &str,
+    parent: &str,
+) -> crate::forge::ScopeRead {
+    lookup_scope_read(page, |rows| fork_pr_rows(rows, own, head, parent))
+}
+
+/// The parent scope's rows: sourced from `own` (`workspace/slug`, compared ignoring case)
+/// on the branch `head`, so another fork's same-named branch never counts. Pure.
+fn fork_pr_rows(
+    rows: Vec<BbPr>,
+    own: &str,
+    head: &str,
+    parent: &str,
+) -> Vec<crate::forge::RemoteBranchPull> {
+    rows.into_iter()
+        .filter(|p| endpoint_repo(&p.source).eq_ignore_ascii_case(own))
+        .filter(|p| branch_name(&p.source) == head)
+        .map(|p| crate::forge::RemoteBranchPull {
+            number: p.id,
+            url: html_href(&p.links),
+            title: p.title,
+            is_draft: p.draft,
+            scope: crate::forge::PullScope::Parent,
+            repo: parent.to_string(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod remote_branch_pull_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parent_of(body: serde_json::Value) -> AppResult<Option<(String, String)>> {
+        bb_fork_parent(&serde_json::from_value(body).unwrap())
+    }
+
+    /// Not a fork is none; a fork whose parent isn't `workspace/slug` is an `Err`, so the
+    /// scope reads unchecked, never empty.
+    #[test]
+    fn bb_fork_parent_is_unknown_without_a_usable_parent() {
+        assert_eq!(
+            parent_of(json!({"parent": {"full_name": "up/repo"}})).unwrap(),
+            Some(("up".to_string(), "repo".to_string()))
+        );
+        assert_eq!(parent_of(json!({})).unwrap(), None);
+        assert_eq!(parent_of(json!({"parent": null})).unwrap(), None);
+        for body in [
+            json!({"parent": {}}),
+            json!({"parent": {"full_name": null}}),
+            json!({"parent": {"full_name": "noslash"}}),
+            json!({"parent": {"full_name": "/repo"}}),
+            json!({"parent": {"full_name": "up/"}}),
+            json!({"parent": {"full_name": "a/b/c"}}),
+            json!({"parent": {"full_name": "../repo"}}),
+            json!({"parent": {"full_name": "up/.."}}),
+            json!({"parent": {"full_name": "./repo"}}),
+            json!({"parent": {"full_name": "up/."}}),
+        ] {
+            assert!(
+                matches!(parent_of(body.clone()), Err(AppError::Bitbucket(_))),
+                "{body}"
+            );
+        }
+        for (full_name, slug) in [("up/re.po", "re.po"), ("up/...", "...")] {
+            assert_eq!(
+                parent_of(json!({"parent": {"full_name": full_name}})).unwrap(),
+                Some(("up".to_string(), slug.to_string())),
+                "{full_name}"
+            );
+        }
+    }
+
+    /// The parent scope keeps only this fork's rows on the branch (the repository compared
+    /// ignoring case); another fork's same-named branch and another branch are dropped.
+    #[test]
+    fn fork_pr_rows_keep_only_this_forks_rows() {
+        let row = |id: u64, repo: &str, branch: &str| -> BbPr {
+            serde_json::from_value(json!({
+                "id": id, "title": format!("t{id}"), "draft": id == 2,
+                "links": {"html": {"href": format!("https://bitbucket.org/up/repo/pull-requests/{id}")}},
+                "source": {"branch": {"name": branch}, "repository": {"full_name": repo}},
+                "destination": {"branch": {"name": "main"}, "repository": {"full_name": "up/repo"}}
+            }))
+            .unwrap()
+        };
+        let rows = vec![
+            row(1, "me/fork", "feat"),
+            row(2, "Me/Fork", "feat"),
+            row(3, "other/fork", "feat"),
+            row(4, "me/fork", "other"),
+            row(5, "me/fork", "Feat"),
+        ];
+        let kept = fork_pr_rows(rows, "me/fork", "feat", "up/repo");
+        let numbers: Vec<u64> = kept.iter().map(|r| r.number).collect();
+        assert_eq!(numbers, [1, 2]);
+        assert!(kept
+            .iter()
+            .all(|r| r.scope == crate::forge::PullScope::Parent && r.repo == "up/repo"));
+        assert!(!kept[0].is_draft && kept[1].is_draft);
+        assert_eq!(kept[0].url, "https://bitbucket.org/up/repo/pull-requests/1");
+    }
+
+    /// A full page of other forks' rows keeps no item and leaves the scope incomplete: the
+    /// page is judged on the raw rows.
+    #[test]
+    fn a_full_parent_page_of_other_forks_is_incomplete() {
+        let rows = |n: usize| -> BbLookupPage {
+            let values = (1..=n as u64)
+                .map(|id| {
+                    json!({
+                        "id": id, "title": "t", "links": {"html": {"href": "u"}},
+                        "source": {"branch": {"name": "feat"}, "repository": {"full_name": "other/fork"}},
+                        "destination": {"branch": {"name": "main"}, "repository": {"full_name": "up/repo"}}
+                    })
+                })
+                .collect();
+            BbLookupPage { values, next: None }
+        };
+        let read = parent_scope_read(rows(SOURCE_BRANCH_PAGELEN), "me/fork", "feat", "up/repo");
+        assert!(read.rows.is_empty());
+        assert!(
+            matches!(&read.incomplete, Some(AppError::Command(m))
+                if m == "GitDesktop read only the first 50 matches."),
+            "{:?}",
+            read.incomplete
+        );
+        let short = parent_scope_read(
+            rows(SOURCE_BRANCH_PAGELEN - 1),
+            "me/fork",
+            "feat",
+            "up/repo",
+        );
+        assert!(short.incomplete.is_none());
+        // A short page that names a next page is incomplete too.
+        let mut more = rows(1);
+        more.next = Some("https://api.bitbucket.org/2.0/next".into());
+        let read = parent_scope_read(more, "me/fork", "feat", "up/repo");
+        assert!(
+            matches!(&read.incomplete, Some(AppError::Command(m))
+                if m == "GitDesktop read only the first page of matches."),
+            "{:?}",
+            read.incomplete
+        );
+    }
+
+    /// The repository scope keeps only this repository's rows on the branch, judges the
+    /// page on its raw rows, counts a row without a source repository, and skips one whose
+    /// source repository is `null`.
+    #[test]
+    fn the_repository_scope_keeps_only_this_repositorys_rows() {
+        let row = |id: u64, source: serde_json::Value| {
+            json!({
+                "id": id, "title": format!("t{id}"), "draft": false,
+                "links": {"html": {"href": format!("u{id}")}},
+                "source": source,
+                "destination": {"branch": {"name": "main"}, "repository": {"full_name": "o/r"}}
+            })
+        };
+        let from =
+            |repo: &str| json!({"branch": {"name": "feat"}, "repository": {"full_name": repo}});
+        let page = |values: Vec<serde_json::Value>, next: Option<&str>| BbLookupPage {
+            values,
+            next: next.map(str::to_string),
+        };
+        let numbers =
+            |read: &crate::forge::ScopeRead| read.rows.iter().map(|r| r.number).collect::<Vec<_>>();
+        // Own repository kept, another fork's same-named branch dropped, a null source
+        // repository skipped without counting.
+        let read = repository_scope_from_page(
+            page(
+                vec![
+                    row(1, from("o/r")),
+                    row(2, from("other/fork")),
+                    row(3, json!({"branch": {"name": "feat"}, "repository": null})),
+                ],
+                None,
+            ),
+            "feat",
+            "o/r",
+        );
+        assert_eq!(numbers(&read), [1]);
+        assert!(read.incomplete.is_none(), "{:?}", read.incomplete);
+        assert!(read
+            .rows
+            .iter()
+            .all(|r| r.scope == crate::forge::PullScope::Repository && r.repo == "o/r"));
+        // An absent source repository is counted as unreadable.
+        let read = repository_scope_from_page(
+            page(
+                vec![
+                    row(1, from("o/r")),
+                    row(4, json!({"branch": {"name": "feat"}})),
+                ],
+                None,
+            ),
+            "feat",
+            "o/r",
+        );
+        assert_eq!(numbers(&read), [1]);
+        assert!(
+            matches!(&read.incomplete, Some(AppError::Bitbucket(m))
+                if m.ends_with("could not parse 1 of the Bitbucket pull request rows")),
+            "{:?}",
+            read.incomplete
+        );
+        // A full page of other forks' rows keeps nothing and is incomplete.
+        let forks = (1..=SOURCE_BRANCH_PAGELEN as u64)
+            .map(|id| row(id, from("other/fork")))
+            .collect::<Vec<_>>();
+        let read = repository_scope_from_page(page(forks, None), "feat", "o/r");
+        assert!(read.rows.is_empty());
+        assert!(
+            matches!(&read.incomplete, Some(AppError::Command(m))
+                if m == "GitDesktop read only the first 50 matches."),
+            "{:?}",
+            read.incomplete
+        );
+        // A short page that names a next page is incomplete, without a count.
+        let read = repository_scope_from_page(
+            page(
+                vec![row(1, from("o/r"))],
+                Some("https://api.bitbucket.org/2.0/next"),
+            ),
+            "feat",
+            "o/r",
+        );
+        assert_eq!(numbers(&read), [1]);
+        assert!(
+            matches!(&read.incomplete, Some(AppError::Command(m))
+                if m == "GitDesktop read only the first page of matches."),
+            "{:?}",
+            read.incomplete
+        );
+    }
+
+    /// A lookup page needs its `values`: `{}` is unreadable, never an empty page.
+    #[test]
+    fn a_lookup_page_without_values_is_unreadable() {
+        assert!(serde_json::from_value::<BbLookupPage>(json!({})).is_err());
+        assert!(serde_json::from_value::<BbLookupPage>(json!({"values": null})).is_err());
+        let page: BbLookupPage = serde_json::from_value(json!({"values": []})).unwrap();
+        assert!(page.values.is_empty() && page.next.is_none());
+    }
+
+    /// A row that won't parse or has no id, source branch or source repository key is
+    /// counted, so a short page of them never reads as "checked, none"; a `null` source
+    /// repository is skipped (lookup_rows).
+    #[test]
+    fn lookup_rows_count_rows_without_identity() {
+        let row = |source: serde_json::Value| json!({"id": 3, "title": "t", "links": {"html": {"href": "u"}}, "source": source});
+        let page = BbLookupPage {
+            values: vec![
+                row(json!({"branch": {"name": "feat"}, "repository": {"full_name": "me/fork"}})),
+                row(json!({"branch": {"name": "feat"}})),
+                row(json!({"repository": {"full_name": "me/fork"}})),
+                row(json!(null)),
+                json!({"title": "no id", "source": {"branch": {"name": "feat"},
+                    "repository": {"full_name": "me/fork"}}}),
+                json!(42),
+            ],
+            next: None,
+        };
+        let read = parent_scope_read(page, "me/fork", "feat", "up/repo");
+        assert_eq!(read.rows.iter().map(|r| r.number).collect::<Vec<_>>(), [3]);
+        assert!(
+            matches!(&read.incomplete, Some(AppError::Bitbucket(m))
+                if m.ends_with("could not parse 5 of the Bitbucket pull request rows")),
+            "{:?}",
+            read.incomplete
+        );
+    }
 }
 
 // ── Pull-request poll (notifications + remote pr-sync) ─────────────────────────
@@ -1298,7 +1954,11 @@ fn from_bb_poll_pr(p: BbPollPr, viewer_uuid: &str, viewer_login: &str) -> PrPoll
         checks_unconfirmed: false,
         // The 12-char SHORT sha as-is; `sameSha` on the frontend prefix-matches it
         // against the full head sha seeded by pr-open events.
-        head_sha: p.source.and_then(|s| s.commit).map(|c| c.hash).unwrap_or_default(),
+        head_sha: p
+            .source
+            .and_then(|s| s.commit)
+            .map(|c| c.hash)
+            .unwrap_or_default(),
         // New-comment / new-review / review-requested detection is GitHub-only in v1 —
         // Bitbucket's PR list carries none of these.
         comment_count: 0,
@@ -1327,17 +1987,14 @@ pub async fn poll_prs(repo_path: &str) -> AppResult<Vec<PrPollInfo>> {
         encode_query_value(&ws),
         encode_query_value(&slug),
     );
-    let page: BbPage<BbPollPr> = http::bb_get_json(
-        &creds,
-        &path,
-        "pull requests",
-        BbOpKind::Read,
-    )
-    .await?;
+    let page: BbPage<BbPollPr> =
+        http::bb_get_json(&creds, &path, "pull requests", BbOpKind::Read).await?;
 
     // Resolve the viewer's identity (uuid to match the author, login to emit as the
     // author when it's the viewer's own PR) — one GET, like `pr_approvals`.
-    let self_user = http::bb_get_json::<BbUser>(&creds, "user", "user", BbOpKind::Read).await.ok();
+    let self_user = http::bb_get_json::<BbUser>(&creds, "user", "user", BbOpKind::Read)
+        .await
+        .ok();
     let viewer_uuid = self_user
         .as_ref()
         .and_then(|u| u.uuid.clone())
@@ -1522,7 +2179,10 @@ fn reduce_bb_ci(states: &[String]) -> String {
     if states.is_empty() {
         return "none".to_string();
     }
-    let up: Vec<String> = states.iter().map(|s| s.trim().to_ascii_uppercase()).collect();
+    let up: Vec<String> = states
+        .iter()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .collect();
     if up.iter().any(|s| s == "FAILED") {
         return "failing".to_string();
     }
@@ -1614,6 +2274,24 @@ fn commit_author(c: &BbCommit) -> String {
 }
 
 /// The PR source embeds a short hash; only the newest commit's full oid is usable.
+/// Bitbucket walks commits newest-first: reversed to the neutral model's
+/// oldest-first order, so the last row is the newest, which a truncated walk
+/// still holds.
+fn bb_commits_oldest_first(newest_first: Vec<BbCommit>) -> Vec<PrCommitOut> {
+    let mut commits: Vec<PrCommitOut> = newest_first
+        .into_iter()
+        .map(|c| PrCommitOut {
+            headline: commit_headline(&c),
+            message_body: commit_body(&c),
+            author: commit_author(&c),
+            oid: c.hash,
+            date: c.date,
+        })
+        .collect();
+    commits.reverse();
+    commits
+}
+
 fn full_head_oid(commits: &[PrCommitOut]) -> Option<String> {
     commits
         .last()
@@ -1652,29 +2330,15 @@ pub async fn view_pr(repo_path: &str, number: u64) -> AppResult<PrDetails> {
     // Core PR — a hard error (the view can't render without it).
     let pr: BbPr = http::bb_get_json(&creds, &base, "pull request", BbOpKind::Read).await?;
 
-    // Bitbucket returns newest-first; reverse to the neutral model's oldest-first order.
-    let (mut commits, commits_unknown, commits_truncated) = read_or_unknown(
+    let (commits, commits_unknown, commits_truncated) = read_or_unknown(
         bb_paginate_with_truncation::<BbCommit>(
             &creds,
             format!("{base}/commits?pagelen=100"),
             "commits",
         )
         .await
-        .map(|(commits, more_pages)| {
-            let commits = commits
-                .into_iter()
-                .map(|c| PrCommitOut {
-                    headline: commit_headline(&c),
-                    message_body: commit_body(&c),
-                    author: commit_author(&c),
-                    oid: c.hash,
-                    date: c.date,
-                })
-                .collect();
-            (commits, more_pages)
-        }),
+        .map(|(commits, more_pages)| (bb_commits_oldest_first(commits), more_pages)),
     );
-    commits.reverse();
 
     // Follow diffstat next links up to BB_MAX_PAGES, retaining parsed pages on failure.
     let (diffstat, files_unknown, files_truncated) =
@@ -1764,6 +2428,7 @@ pub async fn view_pr(repo_path: &str, number: u64) -> AppResult<PrDetails> {
         base_ref_name: branch_name(&pr.destination),
         head_ref_name: branch_name(&pr.source),
         head_sha: full_head_oid(&commits),
+        base_sha: None,
         additions,
         deletions,
         url: html_href(&pr.links),
@@ -1820,12 +2485,14 @@ pub async fn view_pr(repo_path: &str, number: u64) -> AppResult<PrDetails> {
         // GitHub's "allow edits by maintainers" has no Bitbucket equivalent —
         // unknown, not denied.
         maintainer_can_modify: None,
+        head_repository_owner: head_repo_owner(&pr.source),
         // Bitbucket has no conversation lock, so nothing ever holds the composer.
         locked: false,
         lock_unknown: false,
         active_lock_reason: None,
         viewer_can_comment: None,
         viewer_can_react: None,
+        delete_source_branch: delete_flag(pr.close_source_branch.as_ref()),
     })
 }
 
@@ -1892,14 +2559,10 @@ pub async fn pr_activity(repo_path: &str, number: u64) -> AppResult<Vec<ForgeTim
         encode_query_value(&ws),
         encode_query_value(&slug),
     );
-    let page: BbPage<BbActivity> = http::bb_get_json(
-        &creds,
-        &path,
-        "pull request activity",
-        BbOpKind::Read,
-    )
-        .await
-        .unwrap_or_default();
+    let page: BbPage<BbActivity> =
+        http::bb_get_json(&creds, &path, "pull request activity", BbOpKind::Read)
+            .await
+            .unwrap_or_default();
 
     let mut events: Vec<ForgeTimelineEventOut> = page
         .values
@@ -2077,7 +2740,9 @@ pub async fn diff_pr(repo_path: &str, number: u64) -> AppResult<String> {
 /// Rejects empty/non-hex before any network call.
 fn validate_commit_sha(sha: &str) -> AppResult<()> {
     if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(AppError::InvalidArgument(format!("invalid commit id: {sha}")));
+        return Err(AppError::InvalidArgument(format!(
+            "invalid commit id: {sha}"
+        )));
     }
     Ok(())
 }
@@ -2198,11 +2863,7 @@ pub async fn commit_comment_edit(
 
 /// Delete a commit comment (`DELETE …/commit/{sha}/comments/{id}`). Id parse runs
 /// BEFORE the request.
-pub async fn commit_comment_delete(
-    repo_path: &str,
-    sha: &str,
-    comment_id: &str,
-) -> AppResult<()> {
+pub async fn commit_comment_delete(repo_path: &str, sha: &str, comment_id: &str) -> AppResult<()> {
     validate_commit_sha(sha)?;
     let cid = parse_bb_comment_id(comment_id)?;
     let creds = http::load_credentials().await?;
@@ -2214,8 +2875,9 @@ pub async fn commit_comment_delete(
 // ── Pipelines (CI, read) ───────────────────────────────────────────────────────
 
 /// Collapse Bitbucket's pipeline/step state onto GitHub's two-field
-/// `(status, conclusion)` model. `state_name` is PENDING/IN_PROGRESS/COMPLETED;
-/// `result_name` (present when COMPLETED) is SUCCESSFUL/FAILED/ERROR/STOPPED.
+/// `(status, conclusion)` model. States are PENDING/READY/IN_PROGRESS/COMPLETED;
+/// completed results are SUCCESSFUL/FAILED/ERROR/STOPPED/NOT_RUN/EXPIRED.
+/// `READY` and `NOT_RUN` are step-only state/result names, harmless on pipelines.
 fn map_bb_pipeline_status(state_name: &str, result_name: &str) -> (String, String) {
     let (status, conclusion) = match state_name {
         "COMPLETED" => match result_name {
@@ -2223,11 +2885,14 @@ fn map_bb_pipeline_status(state_name: &str, result_name: &str) -> (String, Strin
             "FAILED" => ("completed", "failure"),
             "ERROR" => ("completed", "failure"),
             "STOPPED" => ("completed", "cancelled"),
+            "NOT_RUN" => ("completed", "skipped"),
+            "EXPIRED" => ("completed", "cancelled"),
             // COMPLETED with a missing/unknown result — finished, neutral.
             _ => ("completed", ""),
         },
         "IN_PROGRESS" => ("in_progress", ""),
         "PENDING" => ("queued", ""),
+        "READY" => ("queued", ""),
         // Unknown/new Bitbucket state — treat as finished-neutral rather than guess.
         _ => ("completed", ""),
     };
@@ -2292,6 +2957,20 @@ struct BbPipeline {
     created_on: String,
     #[serde(default)]
     completed_on: Option<String>,
+    #[serde(default)]
+    creator: Option<BbUser>,
+}
+
+/// A pipeline's creator as a run actor, keyed by the braced uuid the `creator.uuid`
+/// facet filters on and named display_name → nickname → uuid; `None` without a uuid.
+fn bb_run_actor(creator: BbUser) -> Option<RunActor> {
+    let id = creator.uuid.filter(|u| !u.is_empty())?;
+    let name = creator
+        .display_name
+        .filter(|n| !n.is_empty())
+        .or(creator.nickname.filter(|n| !n.is_empty()))
+        .unwrap_or_else(|| id.clone());
+    Some(RunActor { name, id })
 }
 
 /// The state/result names of a pipeline or step (helper for the mapper).
@@ -2351,38 +3030,165 @@ fn from_bb_pipeline(p: BbPipeline, ws: &str, slug: &str) -> WorkflowRun {
             .unwrap_or(p.created_on),
         url: pipeline_url(ws, slug, p.build_number),
         head_sha,
+        actor: p.creator.and_then(bb_run_actor),
     }
 }
 
-/// One page of pipelines for this repo, newest first; optionally scoped to one
-/// branch. `page` is 1-based. Note the TRAILING SLASH on `pipelines/` (required).
-/// The envelope's own `next`/`size` answer both paging questions, so this asks for
-/// exactly one page and never follows the link itself.
+/// Bitbucket has no per-workflow entity, so a workflow facet is refused before any
+/// network rather than answered with every pipeline.
+fn refuse_workflow_facet(filters: &RunFilters) -> AppResult<()> {
+    if filters.workflow_id.is_some() {
+        return Err(AppError::InvalidArgument(
+            "Bitbucket pipelines have no workflow filter".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn bb_status_values(status: Option<&str>) -> Vec<&str> {
+    match status {
+        None | Some("") => Vec::new(),
+        Some("FAILED") => vec!["FAILED", "ERROR"],
+        Some(value) => vec![value],
+    }
+}
+
+fn pipelines_list_path(
+    ws: &str,
+    slug: &str,
+    pagelen: u32,
+    page: u32,
+    filters: &RunFilters,
+    status: Option<&str>,
+) -> String {
+    let mut path = format!(
+        "repositories/{}/{}/pipelines/?sort=-created_on&pagelen={pagelen}&page={page}",
+        encode_query_value(ws),
+        encode_query_value(slug),
+    );
+    for (key, value) in [
+        ("target.branch", filters.branch.as_deref()),
+        ("trigger_type", filters.event.as_deref()),
+        ("status", status),
+        ("creator.uuid", filters.actor.as_deref()),
+    ] {
+        if let Some(v) = value.filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&{key}={}", encode_query_value(v)));
+        }
+    }
+    path
+}
+
+struct StatusStream {
+    items: Vec<BbPipeline>,
+    size: Option<u64>,
+    more: bool,
+}
+
+async fn collect_status_stream<F, Fut>(need: usize, mut fetch: F) -> AppResult<StatusStream>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = AppResult<BbPage<BbPipeline>>>,
+{
+    let mut stream = StatusStream {
+        items: Vec::new(),
+        size: None,
+        more: false,
+    };
+    let mut page_no = 1;
+    loop {
+        let page = fetch(page_no).await?;
+        if page_no == 1 {
+            stream.size = page.size;
+        }
+        let empty = page.values.is_empty();
+        stream.more = !empty && page.next.is_some();
+        stream.items.extend(page.values);
+        if stream.items.len() >= need || page.next.is_none() || empty {
+            return Ok(stream);
+        }
+        page_no += 1;
+    }
+}
+
+fn merge_status_streams(
+    streams: Vec<StatusStream>,
+    per_page: usize,
+    page_num: usize,
+) -> (Vec<BbPipeline>, Option<u64>, bool) {
+    let total = streams.iter().map(|stream| stream.size).sum();
+    let more = streams.iter().any(|stream| stream.more);
+    let mut items: Vec<_> = streams
+        .into_iter()
+        .flat_map(|stream| stream.items)
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    // Both identity fields have serde defaults, so (0, "") cannot establish a duplicate.
+    items.retain(|p| {
+        (p.build_number == 0 && p.uuid.is_empty()) || seen.insert((p.build_number, p.uuid.clone()))
+    });
+    // Descending build numbers order by creation, avoiding varying-precision created_on strings.
+    items.sort_by_key(|p| std::cmp::Reverse(p.build_number));
+    let end = page_num.saturating_mul(per_page);
+    let start = page_num.saturating_sub(1).saturating_mul(per_page);
+    let has_more = items.len() > end || more;
+    let page = items.into_iter().skip(start).take(per_page).collect();
+    (page, total, has_more)
+}
+
+/// One page of pipelines, newest first; `page` is 1-based and filters retain their
+/// wire values (event → `trigger_type`, actor → `creator.uuid`). Failed reads both
+/// FAILED and ERROR because rows label them alike, at a cost growing with depth:
+/// at most `2 * ceil(page * limit / 100)` requests with full pages after clamping page and limit.
+/// Other statuses take one request. Paths keep the required `pipelines/` slash;
+/// page numbers advance locally, never following the envelope's `next` URL.
 pub async fn run_page(
     repo_path: &str,
     limit: u32,
     page: u32,
-    branch: Option<String>,
+    filters: RunFilters,
 ) -> AppResult<CiRunPage> {
+    refuse_workflow_facet(&filters)?;
     let creds = http::load_credentials().await?;
     let (ws, slug) = workspace_slug(repo_path).await?;
     let per_page = limit.clamp(1, 100);
     let page_num = page.max(1);
-    let mut path = format!(
-        "repositories/{}/{}/pipelines/?sort=-created_on&pagelen={per_page}&page={page_num}",
-        encode_query_value(&ws),
-        encode_query_value(&slug),
-    );
-    if let Some(b) = branch.as_deref().filter(|s| !s.is_empty()) {
-        path.push_str(&format!("&target.branch={}", encode_query_value(b)));
+    let statuses = bb_status_values(filters.status.as_deref());
+    if let [first, second] = statuses[..] {
+        let need = (per_page as usize).saturating_mul(page_num as usize);
+        let collect_stream = |status| {
+            let (creds, ws, slug, filters) = (&creds, &ws, &slug, &filters);
+            collect_status_stream(need, move |stream_page| {
+                let path = pipelines_list_path(ws, slug, 100, stream_page, filters, Some(status));
+                async move { http::bb_get_json(creds, &path, "pipelines", BbOpKind::Read).await }
+            })
+        };
+        let (failed, error) = tokio::try_join!(
+            Box::pin(collect_stream(first)),
+            Box::pin(collect_stream(second)),
+        )?;
+        let streams = vec![failed, error];
+        let (items, total_count, has_more) =
+            merge_status_streams(streams, per_page as usize, page_num as usize);
+        return Ok(CiRunPage {
+            total_count,
+            has_more,
+            runs: items
+                .into_iter()
+                .map(|p| from_bb_pipeline(p, &ws, &slug))
+                .collect(),
+        });
     }
-    let fetched: BbPage<BbPipeline> = http::bb_get_json(
-        &creds,
-        &path,
-        "pipelines",
-        BbOpKind::Read,
-    )
-    .await?;
+    let path = pipelines_list_path(
+        &ws,
+        &slug,
+        per_page,
+        page_num,
+        &filters,
+        statuses.first().copied(),
+    );
+    let fetched: BbPage<BbPipeline> =
+        http::bb_get_json(&creds, &path, "pipelines", BbOpKind::Read).await?;
     Ok(CiRunPage {
         total_count: fetched.size,
         has_more: fetched.next.is_some(),
@@ -2401,7 +3207,11 @@ pub async fn list_runs(
     limit: u32,
     branch: Option<String>,
 ) -> AppResult<Vec<WorkflowRun>> {
-    Ok(run_page(repo_path, limit, 1, branch).await?.runs)
+    let filters = RunFilters {
+        branch,
+        ..Default::default()
+    };
+    Ok(run_page(repo_path, limit, 1, filters).await?.runs)
 }
 
 /// A pipeline step (`{uuid, name?, state{name, result{name}}, …}`). No numeric id.
@@ -2450,25 +3260,19 @@ async fn resolve_pipeline(
     // second request (401/429/… should surface, not fire a doomed retry).
     let (status, body) = http::bb_get_text_status(creds, &primary).await?;
     if (200..300).contains(&status) {
-        serde_json::from_str::<BbPipeline>(&body)
-            .map_err(|e| {
-                http::bb_unreadable(
-                    "the pipeline",
-                    format!("could not parse Bitbucket pipeline: {e}"),
-                )
-            })
+        serde_json::from_str::<BbPipeline>(&body).map_err(|e| {
+            http::bb_unreadable(
+                "the pipeline",
+                format!("could not parse Bitbucket pipeline: {e}"),
+            )
+        })
     } else if status == 404 {
         // Fallback: query by build_number and take the single match.
         let q = format!(
             "repositories/{ws_e}/{slug_e}/pipelines/?q=build_number={build_number}&pagelen=1"
         );
-        let page: BbPage<BbPipeline> = http::bb_get_json(
-            creds,
-            &q,
-            "pipeline",
-            BbOpKind::Read,
-        )
-        .await?;
+        let page: BbPage<BbPipeline> =
+            http::bb_get_json(creds, &q, "pipeline", BbOpKind::Read).await?;
         page.values.into_iter().next().ok_or_else(|| {
             AppError::Bitbucket(format!(
                 "no Bitbucket pipeline with build number {build_number}"
@@ -2751,9 +3555,10 @@ pub async fn comment_pr(repo_path: &str, number: u64, body: &str) -> AppResult<(
 /// Bitbucket's comment endpoints take — a pre-mutation guard, before any network
 /// call.
 fn parse_bb_comment_id(comment_id: &str) -> AppResult<u64> {
-    comment_id.trim().parse::<u64>().map_err(|_| {
-        AppError::InvalidArgument(format!("invalid comment id: {comment_id}"))
-    })
+    comment_id
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| AppError::InvalidArgument(format!("invalid comment id: {comment_id}")))
 }
 
 /// Edit a PR comment's body (`PUT …/pullrequests/{n}/comments/{cid}`,
@@ -2913,7 +3718,11 @@ fn group_bb_threads(comments: Vec<BbComment>, viewer_uuid: &str) -> Vec<ReviewTh
                     author: c.user.as_ref().map(user_login).unwrap_or_default(),
                     author_avatar_url: c.user.as_ref().map(user_avatar).unwrap_or_default(),
                     state: String::new(),
-                    body: c.content.as_ref().map(|r| r.raw.clone()).unwrap_or_default(),
+                    body: c
+                        .content
+                        .as_ref()
+                        .map(|r| r.raw.clone())
+                        .unwrap_or_default(),
                     date: c.created_on.clone(),
                     id: c.id.to_string(),
                     url: html_href(&c.links),
@@ -3089,41 +3898,251 @@ struct BbMergeTask {
     task_status: String,
 }
 
+/// The `message` a Bitbucket merge sends, refused over Bitbucket's 128 KiB cap.
+fn bb_merge_message(m: &crate::forge::MergeMessage) -> AppResult<String> {
+    let text = crate::forge::merge_message_text(m);
+    if text.len() > 131_072 {
+        return Err(AppError::InvalidArgument(format!(
+            "Bitbucket limits a commit message to 128 KiB, and this one is {} KiB.",
+            text.len().div_ceil(1024)
+        )));
+    }
+    Ok(text)
+}
+
+/// The merge POST's body; without a message it is the three-key object Bitbucket
+/// always received, so its own default message goes through.
+fn merge_payload(
+    merge_strategy: &str,
+    close_source_branch: bool,
+    message: Option<&str>,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "type": "pullrequest",
+        "merge_strategy": merge_strategy,
+        "close_source_branch": close_source_branch,
+    });
+    if let Some(message) = message {
+        payload["message"] = serde_json::Value::from(message);
+    }
+    payload
+}
+
+const BB_DECLINED_REFUSAL: &str =
+    "This pull request was declined on Bitbucket, so nothing was merged.";
+const BB_SUPERSEDED_REFUSAL: &str =
+    "This pull request was superseded on Bitbucket, so nothing was merged.";
+const BB_MERGED_REFUSAL: &str =
+    "This pull request was already merged on Bitbucket, so there was nothing left to merge.";
+const BB_UNREACHABLE_LEAD: &str = "Couldn't reach Bitbucket to confirm this pull request is still open, so nothing was merged. Try again.";
+const BB_UNCONFIRMED_LEAD: &str = "Couldn't confirm this pull request is still open on Bitbucket, so nothing was merged. Try again.";
+
+/// The state-only read's request path.
+fn pr_merge_state_path(base: &str, number: u64) -> String {
+    format!("{base}/pullrequests/{number}?fields=state")
+}
+
+/// The state-only read ahead of the merge POST.
+async fn pr_merge_state_read(
+    creds: &BbCredentials,
+    base: &str,
+    number: u64,
+) -> Result<Vec<u8>, http::BbGetFailure> {
+    http::bb_get_json_bytes(creds, &pr_merge_state_path(base, number), BbOpKind::Read).await
+}
+
+/// `OPEN` or an unknown state lets the merge go; `DECLINED`, `SUPERSEDED` and `MERGED`
+/// refuse (matched exactly, as `map_bb_pr_state` does), and so does a read that failed
+/// or didn't answer with a JSON object.
+fn bb_merge_guard_outcome(read: Result<Vec<u8>, http::BbGetFailure>) -> AppResult<()> {
+    let body = read.map_err(bb_merge_guard_failed)?;
+    // Strict UTF-8: a lossy decode turns an invalid byte in `state` into an unknown state,
+    // which would proceed.
+    let value = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(value) if value.is_object() => value,
+        Ok(_) => {
+            return Err(AppError::Bitbucket(format!(
+                "{BB_UNCONFIRMED_LEAD}\ncould not parse Bitbucket pull request: the answer was not a JSON object"
+            )))
+        }
+        Err(e) => {
+            return Err(AppError::Bitbucket(format!(
+                "{BB_UNCONFIRMED_LEAD}\ncould not parse Bitbucket pull request: {e}"
+            )))
+        }
+    };
+    let refusal = match value.get("state").and_then(serde_json::Value::as_str) {
+        Some("DECLINED") => BB_DECLINED_REFUSAL,
+        Some("SUPERSEDED") => BB_SUPERSEDED_REFUSAL,
+        Some("MERGED") => BB_MERGED_REFUSAL,
+        _ => return Ok(()),
+    };
+    Err(AppError::Bitbucket(refusal.into()))
+}
+
+/// A failed state read refuses the merge. A transport failure (sending or reading the
+/// body) leads with "Couldn't reach", which the frontend's network rewrite keeps; any
+/// other failure, an HTTP answer included, leads with "Couldn't confirm"; a missing
+/// account passes through as itself.
+fn bb_merge_guard_failed(failure: http::BbGetFailure) -> AppError {
+    let (lead, e) = match failure {
+        http::BbGetFailure::Transport(e) => (BB_UNREACHABLE_LEAD, e),
+        http::BbGetFailure::Other(e) => (BB_UNCONFIRMED_LEAD, e),
+    };
+    let detail = match e {
+        AppError::BitbucketNotConfigured => return e,
+        AppError::Bitbucket(text) => text,
+        other => crate::forge::error_detail(other),
+    };
+    AppError::Bitbucket(format!("{lead}\n{detail}"))
+}
+
 /// Merge a pull request (`POST …/pullrequests/{n}/merge`). Bitbucket has no
 /// expected-hash guard (the caller's `sha` is dropped upstream); `close_source_branch`
 /// auto-deletes the source branch. Small repos merge SYNCHRONOUSLY (200); large/slow
 /// merges return 202 with a `Location` task-status URL we poll until `SUCCESS`. Any other
-/// status errors via [`http::http_error`] (an already-closed PR surfaces its 400).
+/// status errors via [`http::http_error`] (an already-closed PR surfaces its 400), or the
+/// body read's own error when that read failed. The body is never consulted on a 200
+/// (merged) or a 202: a 202 with a non-empty `Location` is queued (the poll decides), and
+/// one without errors. Each message in `messages` already passed the shape checks; the
+/// slot is chosen after this function's own strategy check, before credentials load.
 pub async fn merge_pr(
     repo_path: &str,
     number: u64,
     strategy: &str,
     delete_branch: bool,
+    messages: crate::forge::MergeMessages,
 ) -> AppResult<()> {
     let merge_strategy = map_merge_strategy(strategy)?;
+    let message = crate::forge::single_commit_message(strategy, &["fast_forward"], messages)?;
+    let text = message.as_ref().map(bb_merge_message).transpose()?;
     let creds = http::load_credentials().await?;
     let base = repo_base(repo_path).await?;
+    bb_merge_guard_outcome(pr_merge_state_read(&creds, &base, number).await)?;
     let path = format!("{base}/pullrequests/{number}/merge");
-    let payload = serde_json::json!({
-        "type": "pullrequest",
-        "merge_strategy": merge_strategy,
-        "close_source_branch": delete_branch,
-    });
+    let payload = merge_payload(merge_strategy, delete_branch, text.as_deref());
     let (status, location, body) =
-        http::bb_send(&creds, reqwest::Method::POST, &path, Some(&payload)).await?;
-    match status {
-        // Synchronous merge — done.
-        200 => Ok(()),
+        http::bb_send_request_split(&creds, reqwest::Method::POST, &path, Some(&payload)).await?;
+    match merge_answer(status, location, body)? {
         // Asynchronous merge — poll the task-status URL from the Location header.
-        202 => {
-            let task_url = location.filter(|l| !l.is_empty()).ok_or_else(|| {
-                AppError::Bitbucket(
-                    "Bitbucket accepted the merge but returned no task-status URL to poll.".into(),
-                )
-            })?;
-            poll_merge_task(&creds, &task_url).await
+        Some(task_url) => poll_merge_task(&creds, &task_url).await,
+        // Synchronous merge — done.
+        None => Ok(()),
+    }
+}
+
+/// A draft of Bitbucket's default merge message, composed locally (Bitbucket's API
+/// doesn't expose it, so the reply marks it inexact). The squash draft keeps the PR
+/// title paragraph and lists the commits oldest first; `Approved-by:` trailers aren't
+/// reproduced.
+fn bb_default_merge_draft(
+    source_branch: &str,
+    number: u64,
+    pr_title: &str,
+    commits: Option<&[String]>,
+) -> crate::forge::MergeMessage {
+    let mut body = pr_title.trim().to_string();
+    if let Some(commits) = commits.filter(|c| !c.is_empty()) {
+        body.push_str("\n\n");
+        let lines: Vec<String> = commits.iter().map(|h| format!("* {h}")).collect();
+        body.push_str(&lines.join("\n"));
+    }
+    crate::forge::MergeMessage {
+        title: format!("Merged in {source_branch} (pull request #{number})"),
+        body,
+    }
+}
+
+/// The squash draft's commit list, oldest first, from the commits read. A failed read
+/// stays an error (the dialog offers Retry); a truncated one is `Ok(None)`, an unknown
+/// default, since a draft without its full list would misstate Bitbucket's message.
+fn squash_draft_commits(read: AppResult<(Vec<BbCommit>, bool)>) -> AppResult<Option<Vec<String>>> {
+    match read? {
+        (_, true) => Ok(None),
+        (commits, false) => Ok(Some(commits.iter().rev().map(commit_headline).collect())),
+    }
+}
+
+/// The commit a Bitbucket merge with `strategy` writes and a draft of its default
+/// message. Bitbucket's merge takes no head precondition, so no head is reported.
+pub async fn merge_message_defaults(
+    repo_path: &str,
+    number: u64,
+    strategy: &str,
+) -> AppResult<crate::forge::MergeMessageDefaults> {
+    use crate::forge::{MergeCommitKind, MergeMessageCommit, MergeMessageDefaults};
+    let kind = match map_merge_strategy(strategy)? {
+        "fast_forward" => {
+            return Ok(MergeMessageDefaults {
+                commits: Vec::new(),
+                reason: Some(crate::forge::NoMergeMessageReason::FastForward),
+                head_sha: None,
+            });
         }
-        _ => Err(http::http_error(status, &body)),
+        "squash" => MergeCommitKind::Squash,
+        _ => MergeCommitKind::Merge,
+    };
+    let creds = http::load_credentials().await?;
+    let (ws, slug) = workspace_slug(repo_path).await?;
+    let base = format!(
+        "repositories/{}/{}/pullrequests/{number}",
+        encode_query_value(&ws),
+        encode_query_value(&slug),
+    );
+    let pr: BbPr = http::bb_get_json(&creds, &base, "pull request", BbOpKind::Read).await?;
+    // `known` is false for a squash whose commit list is truncated; the merge-commit
+    // draft never lists commits.
+    let (commits, known) = if kind == MergeCommitKind::Squash {
+        let read = bb_paginate_with_truncation::<BbCommit>(
+            &creds,
+            format!("{base}/commits?pagelen=100"),
+            "commits",
+        )
+        .await;
+        let list = squash_draft_commits(read)?;
+        let known = list.is_some();
+        (list, known)
+    } else {
+        (None, true)
+    };
+    let source_branch = pr
+        .source
+        .as_ref()
+        .and_then(|s| s.branch.as_ref())
+        .map(|b| b.name.as_str())
+        .filter(|name| !name.is_empty() && known);
+    let message = source_branch
+        .map(|branch| bb_default_merge_draft(branch, number, &pr.title, commits.as_deref()));
+    Ok(MergeMessageDefaults {
+        commits: vec![MergeMessageCommit {
+            kind,
+            message,
+            exact: false,
+        }],
+        reason: None,
+        head_sha: None,
+    })
+}
+
+/// The merge POST's answer: 200 merged (`None`), 202 queued behind its `Location` task
+/// URL for the caller to poll. The body only reports any other status, so a 200 or 202
+/// answers the same whether or not it could be read.
+fn merge_answer(
+    status: u16,
+    location: Option<String>,
+    body: AppResult<String>,
+) -> AppResult<Option<String>> {
+    match status {
+        200 => Ok(None),
+        202 => location.filter(|l| !l.is_empty()).map(Some).ok_or_else(|| {
+            AppError::Bitbucket(
+                "Bitbucket accepted the merge but returned no task-status URL to poll.".into(),
+            )
+        }),
+        _ => Err(match body {
+            Ok(text) => http::http_error(status, &text),
+            Err(e) => e,
+        }),
     }
 }
 
@@ -3145,15 +4164,13 @@ fn merge_unconfirmed(err: AppError) -> AppError {
 /// refuses one outside the API base before any request.
 async fn poll_merge_task(creds: &BbCredentials, task_url: &str) -> AppResult<()> {
     for _ in 0..30 {
-        let (status, _, body) = http::bb_send(creds, reqwest::Method::GET, task_url, None)
+        let (status, _, body) = http::bb_send(creds, task_url)
             .await
             .map_err(merge_unconfirmed)?;
         if !(200..300).contains(&status) {
-            return Err(merge_unconfirmed(AppError::Bitbucket(http::bb_error_detail(
-                status,
-                &body,
-                BbOpKind::Read,
-            ))));
+            return Err(merge_unconfirmed(AppError::Bitbucket(
+                http::bb_error_detail(status, &body, BbOpKind::Read),
+            )));
         }
         let task: BbMergeTask = serde_json::from_str(&body).map_err(|e| {
             merge_unconfirmed(http::bb_unreadable(
@@ -3318,65 +4335,102 @@ struct BbPrAuthorOnly {
     author: Option<BbUser>,
 }
 
-/// Map + filter workspace members into picker candidates. Pure (testable): drops
-/// uuid-less entries and the PR author, and sorts by label (case-insensitive) so
-/// the popover list is stable across refetches.
-fn reviewer_candidates_from(members: Vec<BbUser>, author_uuid: &str) -> Vec<ForgeUserRef> {
-    let mut out: Vec<ForgeUserRef> = members
+/// Map workspace members into picker candidates through `ForgeUserList::build`, which
+/// drops uuid-less entries and the PR author and sorts by label, so the popover list
+/// is stable across refetches. Pure.
+fn reviewer_candidates_from(
+    members: Vec<BbUser>,
+    author_uuid: &str,
+    truncated: bool,
+) -> ForgeUserList {
+    let refs = members
         .into_iter()
-        .filter_map(|u| {
-            let id = u.uuid.clone().unwrap_or_default();
-            if id.is_empty() || id == author_uuid {
-                return None;
-            }
-            Some(ForgeUserRef {
-                id,
-                label: user_login(&u),
-                avatar_url: user_avatar(&u),
-                is_bot: false,
-            })
+        .map(|u| ForgeUserRef {
+            id: u.uuid.clone().unwrap_or_default(),
+            label: user_login(&u),
+            avatar_url: user_avatar(&u),
+            is_bot: false,
         })
         .collect();
-    out.sort_by_key(|a| a.label.to_lowercase());
-    out
+    ForgeUserList::build(refs, author_uuid, truncated, BB_MEMBER_CEILING)
 }
 
-/// Walk a workspace's members, following `next` up to 5 pages (500 members at
-/// `pagelen=100`) — a larger workspace truncates rather than hanging the caller,
-/// consistent with the module's bounded-pagination posture. Shared by
-/// [`reviewer_candidates`] (which then filters the PR author) and
-/// [`member_candidates`] (which keeps everyone).
-async fn workspace_members(creds: &BbCredentials, ws: &str) -> AppResult<Vec<BbUser>> {
+fn workspace_members_url(ws: &str) -> String {
     // `next` is in the `fields` selector on purpose: omit it and the server omits the
     // link, silently truncating the walk to page 1.
-    let url = format!(
-        "workspaces/{}/members?pagelen=100&fields=values.user.uuid,values.user.display_name,values.user.nickname,values.user.links.avatar.href,next",
+    format!(
+        "workspaces/{}/members?pagelen={BB_MEMBER_PAGE_SIZE}&fields=values.user.uuid,values.user.display_name,values.user.nickname,values.user.links.avatar.href,next",
         encode_query_value(ws),
-    );
-    let memberships: Vec<BbMembership> = bb_paginate(creds, url, "workspace members").await?;
-    Ok(memberships.into_iter().filter_map(|m| m.user).collect())
+    )
+}
+
+/// Walk a workspace's members, following `next` up to [`BB_MAX_PAGES`] pages of
+/// [`BB_MEMBER_PAGE_SIZE`] — a larger workspace truncates (and says so in the flag)
+/// rather than hanging the caller. Shared by [`reviewer_candidates`] (which then
+/// filters the PR author) and [`member_candidates`] (which keeps everyone).
+async fn workspace_members(creds: &BbCredentials, ws: &str) -> AppResult<(Vec<BbUser>, bool)> {
+    walk_workspace_members(
+        workspace_members_url(ws),
+        std::time::Instant::now,
+        |url| async move {
+            http::bb_get_json::<BbPage<BbMembership>>(
+                creds,
+                &url,
+                "workspace members",
+                BbOpKind::Read,
+            )
+            .await
+        },
+    )
+    .await
+}
+
+/// The members walk over `fetch_page`, with one request's timeout as the whole walk's
+/// budget. The budget is checked before each page after the first; a spent one fails
+/// the read as a timed-out request does, and a page in flight is never cancelled.
+async fn walk_workspace_members<F, Fut>(
+    first_url: String,
+    now: impl Fn() -> std::time::Instant,
+    fetch_page: F,
+) -> AppResult<(Vec<BbUser>, bool)>
+where
+    F: Fn(String) -> Fut + Copy,
+    Fut: std::future::Future<Output = AppResult<BbPage<BbMembership>>>,
+{
+    let budget = crate::forge::http::REQUEST_TIMEOUT;
+    let start = now();
+    let mut first_page = true;
+    let (memberships, truncated) = bb_walk_pages(first_url, |url| {
+        let later_page = !std::mem::replace(&mut first_page, false);
+        let spent = later_page && now().duration_since(start) >= budget;
+        async move {
+            if spent {
+                return Err(AppError::Bitbucket(format!(
+                    "Bitbucket request failed: the workspace member list took longer than {}s: {}",
+                    budget.as_secs(),
+                    http::TRANSPORT_TIMED_OUT
+                )));
+            }
+            fetch_page(url).await
+        }
+    })
+    .await?;
+    let users = memberships.into_iter().filter_map(|m| m.user).collect();
+    Ok((users, truncated))
 }
 
 /// The reviewer picker's candidate list: the repo's WORKSPACE members, minus the user
 /// the server would reject as a reviewer. For an EXISTING PR (`Some(number)`) that's
 /// the PR author; at CREATE time (`None`, no PR yet) it's the VIEWER (the create body's
 /// author, whom the server 400s "…is the author…").
-pub async fn reviewer_candidates(
-    repo_path: &str,
-    number: Option<u64>,
-) -> AppResult<Vec<ForgeUserRef>> {
+pub async fn reviewer_candidates(repo_path: &str, number: Option<u64>) -> AppResult<ForgeUserList> {
     let creds = http::load_credentials().await?;
     let base = repo_base(repo_path).await?;
     let exclude_uuid = match number {
         Some(n) => {
             let pr_path = format!("{base}/pullrequests/{n}?fields=author.uuid");
-            let pr: BbPrAuthorOnly = http::bb_get_json(
-                &creds,
-                &pr_path,
-                "pull request",
-                BbOpKind::Read,
-            )
-            .await?;
+            let pr: BbPrAuthorOnly =
+                http::bb_get_json(&creds, &pr_path, "pull request", BbOpKind::Read).await?;
             pr.author.and_then(|a| a.uuid).unwrap_or_default()
         }
         None => {
@@ -3388,8 +4442,8 @@ pub async fn reviewer_candidates(
     };
 
     let (ws, _slug) = workspace_slug(repo_path).await?;
-    let members = workspace_members(&creds, &ws).await?;
-    Ok(reviewer_candidates_from(members, &exclude_uuid))
+    let (members, truncated) = workspace_members(&creds, &ws).await?;
+    Ok(reviewer_candidates_from(members, &exclude_uuid, truncated))
 }
 
 /// A newly-created PR's identity (id + web link), for mapping onto [`PrRef`].
@@ -3627,37 +4681,83 @@ pub async fn create_pr(
     // unconfigured user (or an SSH origin) gets no entries — fail-open.
     let cred = crate::forge::credential_config_for_remote(repo_path, "origin").await?;
     let spec = crate::git::remote::publish_refspec(head);
-    let push_args =
-        crate::git::remote::with_credentials(&cred, &["push", "-u", "origin", &spec]);
+    let push_args = crate::git::remote::with_credentials(&cred, &["push", "-u", "origin", &spec]);
     let push_refs: Vec<&str> = push_args.iter().map(String::as_str).collect();
     // The NETWORK domain: a transfer runs for minutes on a large branch, and the
     // working-tree lock must stay free for staging and commits meanwhile. Empty
     // `cred` because the argv above already carries the entries — that also keeps the
     // ambient-auth retry (gated on a non-empty slice) off, as this funnel expects.
-    crate::git::remote::run_git_mutating_with_creds(
+    crate::git::remote::run_git_mutating_with_creds_for_branch(
         state,
         repo_path,
         &[],
         &push_refs,
         crate::git::runner::NETWORK_TIMEOUT,
+        head,
     )
     .await?;
 
-    let creds = http::load_credentials().await?;
-    let repo = repo_base(repo_path).await?;
-    let path = format!("{repo}/pullrequests");
-    let payload = build_create_body(base, head, title, body, draft, reviewers);
-    let created: BbCreatedPr = http::bb_post_json(&creds, &path, &payload, "created pull request")
-        .await
-        .map_err(|e| {
-            // The branch is already on the remote; disclose that partial state so the
-            // user knows a retry needn't re-push (and the branch isn't orphaned silently).
-            AppError::Bitbucket(format!("The branch was pushed, but creating the pull request failed: {e}"))
-        })?;
-    Ok(PrRef {
-        number: created.id,
-        url: html_href(&created.links),
+    // Every step after the push sits in the wrap, the credential and remote reads included,
+    // so each Err discloses the pushed branch.
+    let reply = async {
+        let creds = http::load_credentials().await?;
+        let repo = repo_base(repo_path).await?;
+        let path = format!("{repo}/pullrequests");
+        let payload = build_create_body(base, head, title, body, draft, reviewers);
+        let sent =
+            http::bb_send_request_split(&creds, reqwest::Method::POST, &path, Some(&payload)).await;
+        sent.and_then(|(status, _, body)| created_pr_response(status, body))
+    }
+    .await
+    .map_err(pr_post_error)?;
+    // Outside the wrap: an accepted create whose reply isn't JSON may exist, so its error
+    // never says the create failed.
+    created_pr_ref(&reply)
+}
+
+/// `create_pr`'s Err after the push, led by the push fact so the user knows a retry
+/// needn't re-push. A timed-out write takes the after-push sentence; a bare `Timeout` came
+/// from a git read before the send, so it wraps like any other Err. The frontend keys on
+/// the lead (`BRANCH_PUSHED_FAILED_LEAD`); keep in step.
+fn pr_post_error(e: AppError) -> AppError {
+    let landed = LandedWrite::CreatedAfterPush("pull request");
+    match e {
+        e @ AppError::WriteTimedOut(_) => crate::forge::timed_out_write(e, "Bitbucket", landed),
+        e => {
+            let detail = crate::forge::error_detail(e);
+            AppError::Bitbucket(format!(
+                "The branch was pushed, but creating the pull request failed: {detail}"
+            ))
+        }
+    }
+}
+
+/// A created pull request's id and web link, or (0, "") when an empty or JSON body doesn't
+/// carry them; a body that isn't JSON is the `created_reply` error, since the pull request
+/// may exist but nothing proves it.
+fn created_pr_ref(body: &str) -> AppResult<PrRef> {
+    let reply = crate::forge::created_reply(body, Provider::Bitbucket, "pull request", true)?;
+    Ok(match serde_json::from_value::<BbCreatedPr>(reply) {
+        Ok(created) => PrRef {
+            number: created.id,
+            url: html_href(&created.links),
+        },
+        Err(_) => PrRef {
+            number: 0,
+            url: String::new(),
+        },
     })
+}
+
+/// Only a received 2xx establishes the create, and gives its body to classify ("" when the
+/// body couldn't be read: created, number unknown); a non-2xx keeps its error.
+fn created_pr_response(status: u16, body: AppResult<String>) -> AppResult<String> {
+    match body {
+        Ok(body) if !(200..300).contains(&status) => Err(http::http_error(status, &body)),
+        Err(error) if !(200..300).contains(&status) => Err(error),
+        Ok(body) => Ok(body),
+        Err(_) => Ok(String::new()),
+    }
 }
 
 /// Approve a pull request (`POST …/pullrequests/{n}/approve`, no body). The author CAN
@@ -3690,12 +4790,29 @@ pub async fn request_changes_pr(repo_path: &str, number: u64, body: &str) -> App
     http::bb_post_empty(&creds, &path).await?;
     if !body.trim().is_empty() {
         if let Err(e) = comment_pr(repo_path, number, body).await {
-            return Err(AppError::Bitbucket(format!(
-                "Changes were requested, but posting the comment failed: {e}"
-            )));
+            return Err(change_request_comment_error(e));
         }
     }
     Ok(())
+}
+
+/// `request_changes_pr`'s error for a comment that failed after the change request stood. A
+/// timed-out comment may have been posted, so it is never told it failed; the parentheses
+/// hold its cause, never its hedge a second time.
+fn change_request_comment_error(e: AppError) -> AppError {
+    if matches!(e, AppError::WriteTimedOut(_)) {
+        let cause = crate::forge::timed_out_cause(&e)
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        return AppError::Bitbucket(format!(
+            "Changes were requested, but Bitbucket didn't answer in time on the comment, so it \
+             may or may not have been posted. Check the pull request on Bitbucket before \
+             posting it again.{cause}"
+        ));
+    }
+    AppError::Bitbucket(format!(
+        "Changes were requested, but posting the comment failed: {e}"
+    ))
 }
 
 /// Submit a review on a PR — SEQUENTIAL. Bitbucket has NO invisible-draft flow that
@@ -3722,11 +4839,7 @@ pub async fn review_submit(
         let payload = serde_json::json!({ "content": { "raw": s } });
         http::bb_post_json::<serde_json::Value>(&creds, &endpoint, &payload, "review summary")
             .await
-            .map_err(|e| {
-                AppError::Bitbucket(format!(
-                    "The review summary couldn't be posted, so the review was not submitted: {e}"
-                ))
-            })?;
+            .map_err(review_summary_error)?;
     }
 
     // Each comment → a LIVE anchored comment. Stop at the first failure and disclose.
@@ -3743,11 +4856,7 @@ pub async fn review_submit(
             http::bb_post_json::<serde_json::Value>(&creds, &endpoint, &payload, "review comment")
                 .await
         {
-            return Err(AppError::Bitbucket(format!(
-                "Posted {} of {} review comments before the failure; the review was not \
-                 submitted. Check the pull request on Bitbucket before retrying. ({e})",
-                i, total
-            )));
+            return Err(review_comment_error(e, i, total));
         }
     }
 
@@ -3775,10 +4884,7 @@ pub async fn review_submit(
         } else {
             String::new()
         };
-        return Err(AppError::Bitbucket(format!(
-            "The review was posted, but the {action} step failed: {landed}only re-run the \
-             {action} action on Bitbucket. ({e})"
-        )));
+        return Err(verdict_step_error(e, action, &landed));
     }
 
     Ok(ReviewSubmitOut {
@@ -3786,6 +4892,76 @@ pub async fn review_submit(
         total,
         verdict_applied: verdict != "comment",
     })
+}
+
+/// `review_submit`'s error for a summary that failed before anything posted. A timed-out
+/// summary may have been posted, so it is never told it failed; the parentheses hold its
+/// cause, never its hedge a second time.
+fn review_summary_error(e: AppError) -> AppError {
+    if matches!(e, AppError::WriteTimedOut(_)) {
+        let cause = crate::forge::timed_out_cause(&e)
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        return AppError::Bitbucket(format!(
+            "Bitbucket didn't answer in time on the review summary, so it may or may not have \
+             been posted. No review comment and no verdict was sent. Check the pull request on \
+             Bitbucket before retrying.{cause}"
+        ));
+    }
+    AppError::Bitbucket(format!(
+        "The review summary couldn't be posted, so the review was not submitted: {e}"
+    ))
+}
+
+/// `review_submit`'s error for the review comment after the `i` of `total` that posted. A
+/// timed-out comment may have been posted, so it is never told it failed; the parentheses
+/// hold its cause, never its hedge a second time.
+fn review_comment_error(e: AppError, i: usize, total: u32) -> AppError {
+    if matches!(e, AppError::WriteTimedOut(_)) {
+        let cause = crate::forge::timed_out_cause(&e)
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        return AppError::Bitbucket(format!(
+            "Posted {} of {} review comments, then Bitbucket didn't answer in time on the next \
+             one, so it may or may not have been posted. Nothing after it was sent. Check \
+             the pull request on Bitbucket before retrying.{cause}",
+            i, total
+        ));
+    }
+    let (first, rest) = paren_parts(&e);
+    AppError::Bitbucket(format!(
+        "Posted {} of {} review comments before the failure; the review was not \
+         submitted. Check the pull request on Bitbucket before \
+         retrying. ({first}){rest}",
+        i, total
+    ))
+}
+
+/// `review_submit`'s error for a verdict step that failed after the review posted, with
+/// `landed` naming what posted. A timed-out step may have applied the verdict, so it is
+/// never told to re-run; the parentheses hold its cause, never its hedge a second time.
+/// With nothing landed (a verdict-only review) the timed-out sentence claims no post.
+fn verdict_step_error(e: AppError, action: &str, landed: &str) -> AppError {
+    if matches!(e, AppError::WriteTimedOut(_)) {
+        let cause = crate::forge::timed_out_cause(&e)
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        let posted = if landed.is_empty() {
+            ""
+        } else {
+            "The review was posted, but "
+        };
+        return AppError::Bitbucket(format!(
+            "{posted}Bitbucket didn't answer in time on the {action} step, so it \
+             may or may not have gone through: {landed}check the pull request on \
+             Bitbucket before running the {action} action again.{cause}"
+        ));
+    }
+    let (first, rest) = paren_parts(&e);
+    AppError::Bitbucket(format!(
+        "The review was posted, but the {action} step failed: {landed}only re-run the \
+         {action} action on Bitbucket. ({first}){rest}"
+    ))
 }
 
 /// Revoke the viewer's requested-changes state
@@ -3849,9 +5025,8 @@ fn build_approval_state(
     viewer_uuid: &str,
     viewer_login: &str,
 ) -> ApprovalState {
-    let is_viewer = |u: &BbUser| -> bool {
-        !viewer_uuid.is_empty() && u.uuid.as_deref() == Some(viewer_uuid)
-    };
+    let is_viewer =
+        |u: &BbUser| -> bool { !viewer_uuid.is_empty() && u.uuid.as_deref() == Some(viewer_uuid) };
     let approved_by: Vec<String> = participants
         .iter()
         .filter(|p| p.approved)
@@ -3926,17 +5101,14 @@ pub async fn pr_approvals(repo_path: &str, number: u64) -> AppResult<ApprovalSta
     let creds = http::load_credentials().await?;
     let base = repo_base(repo_path).await?;
     let path = format!("{base}/pullrequests/{number}?fields=participants.user.uuid,participants.user.nickname,participants.user.display_name,participants.approved,participants.state");
-    let pr: BbPrParticipants = http::bb_get_json(
-        &creds,
-        &path,
-        "pull request participants",
-        BbOpKind::Read,
-    )
-    .await?;
+    let pr: BbPrParticipants =
+        http::bb_get_json(&creds, &path, "pull request participants", BbOpKind::Read).await?;
 
     // Resolve the viewer's uuid (for matching) and login (for the reconciling
     // approved_by entry) from the self object — one GET, like GitLab's approvals read.
-    let self_user = http::bb_get_json::<BbUser>(&creds, "user", "user", BbOpKind::Read).await.ok();
+    let self_user = http::bb_get_json::<BbUser>(&creds, "user", "user", BbOpKind::Read)
+        .await
+        .ok();
     let viewer_uuid = self_user
         .as_ref()
         .and_then(|u| u.uuid.clone())
@@ -3949,7 +5121,11 @@ pub async fn pr_approvals(repo_path: &str, number: u64) -> AppResult<ApprovalSta
             .and_then(|u| u.username.clone().or_else(|| u.display_name.clone()))
             .unwrap_or_default()
     });
-    Ok(build_approval_state(&pr.participants, &viewer_uuid, &viewer_login))
+    Ok(build_approval_state(
+        &pr.participants,
+        &viewer_uuid,
+        &viewer_login,
+    ))
 }
 
 // ── Pull-request tasks (checklist) ───────────────────────────────────────────────
@@ -4036,10 +5212,7 @@ fn from_bb_task(t: BbTask) -> PrTask {
         creator: t.creator.as_ref().map(task_user_name).unwrap_or_default(),
         created_on: t.created_on,
         resolved_by: t.resolved_by.as_ref().map(task_user_name),
-        comment_id: t
-            .comment
-            .and_then(|c| c.id)
-            .map(|n| n.to_string()),
+        comment_id: t.comment.and_then(|c| c.id).map(|n| n.to_string()),
         url: html_href(&t.links),
     }
 }
@@ -4067,13 +5240,28 @@ fn parse_task_id(task_id: &str) -> AppResult<u64> {
 /// whitespace-only text is rejected before the request (a pre-mutation guard).
 pub async fn pr_task_create(repo_path: &str, number: u64, text: &str) -> AppResult<PrTask> {
     if text.trim().is_empty() {
-        return Err(AppError::InvalidArgument("a task description is required".into()));
+        return Err(AppError::InvalidArgument(
+            "a task description is required".into(),
+        ));
     }
     let creds = http::load_credentials().await?;
     let base = repo_base(repo_path).await?;
     let path = format!("{base}/pullrequests/{number}/tasks");
     let payload = serde_json::json!({ "content": { "raw": text } });
-    let created: BbTask = http::bb_post_json(&creds, &path, &payload, "created task").await?;
+    let created: BbTask = http::bb_post_json(&creds, &path, &payload, "task").await?;
+    created_task(created)
+}
+
+/// The created task, which the caller acts on by id: an accepted reply without one is
+/// the may-already-exist hedge.
+fn created_task(created: BbTask) -> AppResult<PrTask> {
+    if created.id.is_none() {
+        return Err(crate::forge::created_reply_unreadable(
+            Provider::Bitbucket,
+            "task",
+            false,
+        ));
+    }
     Ok(from_bb_task(created))
 }
 
@@ -4087,7 +5275,9 @@ pub async fn pr_task_edit(
     text: &str,
 ) -> AppResult<PrTask> {
     if text.trim().is_empty() {
-        return Err(AppError::InvalidArgument("a task description is required".into()));
+        return Err(AppError::InvalidArgument(
+            "a task description is required".into(),
+        ));
     }
     let id = parse_task_id(task_id)?;
     let creds = http::load_credentials().await?;
@@ -4523,13 +5713,8 @@ pub async fn repo_admin(repo_path: &str) -> AppResult<bool> {
         encode_query_value(&ws),
         encode_query_value(&query),
     );
-    let page: BbPage<BbRepoSlug> = http::bb_get_json(
-        &creds,
-        &path,
-        "repositories",
-        BbOpKind::Read,
-    )
-    .await?;
+    let page: BbPage<BbRepoSlug> =
+        http::bb_get_json(&creds, &path, "repositories", BbOpKind::Read).await?;
     Ok(repo_admin_matches(&page.values, &slug))
 }
 
@@ -4554,13 +5739,8 @@ pub async fn repo_write_access(repo_path: &str) -> AppResult<crate::forge::Forge
         encode_query_value(&ws),
         encode_query_value(&query),
     );
-    let page: BbPage<BbRepoSlug> = http::bb_get_json(
-        &creds,
-        &path,
-        "repositories",
-        BbOpKind::Read,
-    )
-    .await?;
+    let page: BbPage<BbRepoSlug> =
+        http::bb_get_json(&creds, &path, "repositories", BbOpKind::Read).await?;
     let listed = repo_admin_matches(&page.values, &slug);
     Ok(crate::forge::ForgeRepoWriteAccess {
         can_push: Some(listed),
@@ -4659,7 +5839,11 @@ fn rewritten_origin_url(old_url: &str, ws: &str, new_slug: &str) -> Option<Strin
 /// Rename the repository and rewrite origin, as GitLab's arm does.
 /// Bitbucket's old slug 404s outright; GitLab still redirects reads.
 /// A local update failure discloses the completed rename and manual repair URL.
-pub async fn rename_repo(state: &crate::state::AppState, repo_path: &str, new_name: &str) -> AppResult<()> {
+pub async fn rename_repo(
+    state: &crate::state::AppState,
+    repo_path: &str,
+    new_name: &str,
+) -> AppResult<()> {
     let new_name = new_name.trim();
     if new_name.is_empty() || new_name.starts_with('-') {
         return Err(AppError::InvalidArgument(
@@ -4793,13 +5977,8 @@ fn settings_from_repo(r: BbRepoSettingsRaw) -> BitbucketRepoSettings {
 pub async fn repo_settings(repo_path: &str) -> AppResult<BitbucketRepoSettings> {
     let creds = http::load_credentials().await?;
     let base = repo_base(repo_path).await?;
-    let raw: BbRepoSettingsRaw = http::bb_get_json(
-        &creds,
-        &base,
-        "repository",
-        BbOpKind::Read,
-    )
-    .await?;
+    let raw: BbRepoSettingsRaw =
+        http::bb_get_json(&creds, &base, "repository", BbOpKind::Read).await?;
     Ok(settings_from_repo(raw))
 }
 
@@ -4827,13 +6006,8 @@ struct BbForkParent {
 pub async fn repo_visibility(repo_path: &str) -> AppResult<crate::forge::RepoVisibilityRaw> {
     let creds = http::load_credentials().await?;
     let base = repo_base(repo_path).await?;
-    let raw: BbRepoVisibility = http::bb_get_json(
-        &creds,
-        &base,
-        "repository",
-        BbOpKind::Read,
-    )
-    .await?;
+    let raw: BbRepoVisibility =
+        http::bb_get_json(&creds, &base, "repository", BbOpKind::Read).await?;
     let is_private = raw.is_private.ok_or_else(|| {
         http::bb_unreadable(
             "the repository's visibility",
@@ -4924,7 +6098,10 @@ fn from_bb_workspace_membership(m: BbWorkspaceMembership) -> Option<BitbucketWor
     m.workspace
         .map(|w| w.slug)
         .filter(|s| !s.is_empty())
-        .map(|slug| BitbucketWorkspace { slug, administrator })
+        .map(|slug| BitbucketWorkspace {
+            slug,
+            administrator,
+        })
 }
 
 /// The viewer's workspaces (`GET /2.0/user/workspaces`), account-scoped (no repo).
@@ -4995,9 +6172,10 @@ pub async fn default_reviewer_remove(repo_path: &str, uuid: &str) -> AppResult<(
 pub async fn member_candidates(repo_path: &str) -> AppResult<Vec<ForgeUserRef>> {
     let creds = http::load_credentials().await?;
     let (ws, _slug) = workspace_slug(repo_path).await?;
-    let members = workspace_members(&creds, &ws).await?;
-    // Reuse the map/sort with an empty author filter (nothing excluded).
-    Ok(reviewer_candidates_from(members, ""))
+    let (members, truncated) = workspace_members(&creds, &ws).await?;
+    // Reuse the map/sort with an empty author filter (nothing excluded). This command's
+    // wire shape is the bare array, so the walk flag and ceiling stop here.
+    Ok(reviewer_candidates_from(members, "", truncated).users)
 }
 
 // ── Branch restrictions ──────────────────────────────────────────────────────
@@ -5042,7 +6220,11 @@ fn from_bb_branch_restriction(r: BbBranchRestrictionRaw) -> BitbucketBranchRestr
 /// Build a branch-restriction create/update body. Pure (testable). Always sends the
 /// FULL shape (`kind` + `branch_match_kind:"glob"` + `pattern` + empty `users`/
 /// `groups` + `value`) — a partial PUT is rejected. `value` rides only when present.
-fn build_branch_restriction_body(kind: &str, pattern: &str, value: Option<u32>) -> serde_json::Value {
+fn build_branch_restriction_body(
+    kind: &str,
+    pattern: &str,
+    value: Option<u32>,
+) -> serde_json::Value {
     let mut body = serde_json::json!({
         "kind": kind,
         "branch_match_kind": "glob",
@@ -5241,10 +6423,7 @@ pub async fn pipeline_variable_update(
 ) -> AppResult<()> {
     let creds = http::load_credentials().await?;
     let base = repo_base(repo_path).await?;
-    let path = format!(
-        "{base}/pipelines_config/variables/{}",
-        encode_uuid(uuid)
-    );
+    let path = format!("{base}/pipelines_config/variables/{}", encode_uuid(uuid));
     let payload = serde_json::json!({ "value": value, "secured": secured });
     http::bb_put_json::<serde_json::Value>(&creds, &path, &payload, "pipeline variable").await?;
     Ok(())
@@ -5255,10 +6434,7 @@ pub async fn pipeline_variable_update(
 pub async fn pipeline_variable_delete(repo_path: &str, uuid: &str) -> AppResult<()> {
     let creds = http::load_credentials().await?;
     let base = repo_base(repo_path).await?;
-    let path = format!(
-        "{base}/pipelines_config/variables/{}",
-        encode_uuid(uuid)
-    );
+    let path = format!("{base}/pipelines_config/variables/{}", encode_uuid(uuid));
     http::bb_delete(&creds, &path).await
 }
 
@@ -5303,7 +6479,11 @@ fn from_bb_pipeline_schedule(s: BbPipelineScheduleRaw) -> BitbucketPipelineSched
 
 /// Build a schedule-create body. Pure (testable). The `selector.pattern` rides the
 /// same `ref_name` as the target branch. `cron_pattern` is QUARTZ format (validated).
-fn build_schedule_create_body(ref_name: &str, cron_pattern: &str, enabled: bool) -> serde_json::Value {
+fn build_schedule_create_body(
+    ref_name: &str,
+    cron_pattern: &str,
+    enabled: bool,
+) -> serde_json::Value {
     serde_json::json!({
         "type": "pipeline_schedule",
         "enabled": enabled,
@@ -5540,7 +6720,14 @@ fn parse_created_repo(status: u16, body: &str, created_at_url: &str) -> AppResul
     })
 }
 
+/// Leads with the repository left behind; a publishing refusal carries no retry advice,
+/// since a retry is refused again.
 fn created_repo_push_error(url: &str, error: AppError) -> AppError {
+    if crate::git::remote::is_publishing_refusal(&error) {
+        return AppError::Bitbucket(format!(
+            "Publishing didn't finish, but the repository WAS created at {url} and origin points at it.\n{error}"
+        ));
+    }
     AppError::Bitbucket(format!(
         "The repository WAS created at {url} and origin points at it — retry the push.\n{error}"
     ))
@@ -5580,19 +6767,7 @@ pub async fn publish_repo(
 
     // Origin must not already exist (an externally-added origin would strand an
     // orphaned repo when the post-create `remote add` fails).
-    if crate::git::runner::run_git_raw(
-        Some(repo_path),
-        &["remote", "get-url", "origin"],
-        crate::git::runner::DEFAULT_TIMEOUT,
-    )
-    .await
-    .map(|o| o.code == 0)
-    .unwrap_or(false)
-    {
-        return Err(AppError::InvalidArgument(
-            "this repository already has an origin remote — push to it instead".into(),
-        ));
-    }
+    crate::git::remote::refuse_existing_origin(repo_path).await?;
 
     let creds = http::load_credentials().await?;
 
@@ -5609,9 +6784,11 @@ pub async fn publish_repo(
     // POST does — the create's own parse failure is already past the point of no return.
     let created_at_url = format!("https://bitbucket.org/{workspace}/{slug}");
     // Only a received 2xx can establish creation when the response body is unreadable.
+    let landed = LandedWrite::Created("repository");
     let (status, _, body) =
         http::bb_send_request_split(&creds, reqwest::Method::POST, &create_path, Some(&payload))
-            .await?;
+            .await
+            .map_err(|e| crate::forge::timed_out_write(e, "Bitbucket", landed))?;
     let created = created_repo_response(status, body, &created_at_url)?;
     let created_slug = if created.slug.is_empty() {
         slug.clone()
@@ -5647,18 +6824,28 @@ pub async fn publish_repo(
             e,
             &format!("it wasn't added — add {remote_url} as 'origin' and push manually."),
         );
-        return Err(AppError::Bitbucket(format!("{created_hint}adding the 'origin' remote failed: {e}")));
+        return Err(AppError::Bitbucket(format!(
+            "{created_hint}adding the 'origin' remote failed: {e}"
+        )));
     }
 
     let spec = crate::git::remote::publish_refspec(&branch);
     // NETWORK domain (see `create_pr`'s push): the credentials ride the argv, so the
     // empty `cred` slice leaves both the command and the ambient retry unchanged.
-    if let Err(e) = crate::git::remote::run_git_mutating_with_creds(
+    if let Err(e) = crate::git::remote::run_git_mutating_with_creds_for_branch(
         state,
         repo_path,
         &[],
-        &["-c", "credential.interactive=false", "push", "-u", "origin", &spec],
+        &[
+            "-c",
+            "credential.interactive=false",
+            "push",
+            "-u",
+            "origin",
+            &spec,
+        ],
         crate::git::runner::NETWORK_TIMEOUT,
+        &branch,
     )
     .await
     {
@@ -5743,7 +6930,10 @@ fn bb_search_repo_from_value(item: &serde_json::Value) -> Option<ForgeSearchRepo
         owner,
         name,
         full_name,
-        private: item.get("is_private").and_then(Value::as_bool).unwrap_or(false),
+        private: item
+            .get("is_private")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         // Bitbucket Cloud has no repo-archived concept.
         archived: false,
         fork: item.get("parent").map(|v| !v.is_null()).unwrap_or(false),
@@ -5829,7 +7019,6 @@ pub async fn search_repos(query: &str, _sort: &str, _page: u32) -> AppResult<For
 /// response is the new repo object (its `full_name` names where the fork actually
 /// landed); readiness is a bounded `GET` poll on the fork (5×2s → ready on 200).
 pub async fn fork_repo(owner: &str, name: &str) -> AppResult<ForgeForkResult> {
-    use serde_json::Value;
     validate_owner(owner)?;
     validate_repo_name(name)?;
     let creds = http::load_credentials().await?;
@@ -5838,12 +7027,33 @@ pub async fn fork_repo(owner: &str, name: &str) -> AppResult<ForgeForkResult> {
         encode_query_value(owner),
         encode_query_value(name),
     );
-    let fork: Value = http::bb_post_json(&creds, &path, &serde_json::json!({}), "fork").await?;
+    let reply: serde_json::Value =
+        http::bb_post_json(&creds, &path, &serde_json::json!({}), "fork").await?;
+    let mut fork = forked_repo(&reply)?;
+    // Readiness: poll the fork by its full_name (5×2s) — 200 ⇒ ready. Bitbucket's
+    // async fork semantics aren't documented-confirmed; the bounded poll covers
+    // both a synchronous and an eventual-consistency case.
+    fork.ready = poll_fork_ready(&creds, &fork.full_name).await;
+    Ok(fork)
+}
+
+/// The fork an accepted reply names, not yet polled (`ready` false). A reply without
+/// a readable `full_name` names no fork to poll or open, so it is the may-already-exist
+/// hedge, as for a created task.
+fn forked_repo(fork: &serde_json::Value) -> AppResult<ForgeForkResult> {
+    use serde_json::Value;
     let full_name = fork
         .get("full_name")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if full_name.is_empty() {
+        return Err(crate::forge::created_reply_unreadable(
+            Provider::Bitbucket,
+            "fork",
+            false,
+        ));
+    }
     let clone_url = fork
         .get("links")
         .and_then(|l| l.get("clone"))
@@ -5861,19 +7071,11 @@ pub async fn fork_repo(owner: &str, name: &str) -> AppResult<ForgeForkResult> {
         .and_then(|h| h.get("href"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    // Readiness: poll the fork by its full_name (5×2s) — 200 ⇒ ready. Bitbucket's
-    // async fork semantics aren't documented-confirmed; the bounded poll covers
-    // both a synchronous and an eventual-consistency case.
-    let ready = if full_name.is_empty() {
-        false
-    } else {
-        poll_fork_ready(&creds, &full_name).await
-    };
     Ok(ForgeForkResult {
         full_name,
         clone_url,
         web_url,
-        ready,
+        ready: false,
     })
 }
 
@@ -5915,7 +7117,8 @@ pub async fn repo_readme(owner: &str, name: &str) -> AppResult<Option<String>> {
         #[serde(default)]
         mainbranch: Option<BbBranchRef>,
     }
-    let repo: RepoMain = http::bb_get_json(&creds, &repo_path, "repository", BbOpKind::Read).await?;
+    let repo: RepoMain =
+        http::bb_get_json(&creds, &repo_path, "repository", BbOpKind::Read).await?;
     let branch = repo.mainbranch.map(|b| b.name).filter(|s| !s.is_empty());
     let Some(branch) = branch else {
         return Ok(None);
@@ -5996,7 +7199,10 @@ fn fork_entry_from_repo(item: &serde_json::Value) -> Option<ForgeForkEntry> {
             .and_then(Value::as_str)
             .map(str::to_string),
         stars: None,
-        is_private: item.get("is_private").and_then(Value::as_bool).unwrap_or(false),
+        is_private: item
+            .get("is_private")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         default_branch: item
             .get("mainbranch")
             .and_then(|b| b.get("name"))
@@ -6016,7 +7222,11 @@ pub async fn fork_activity(repo_path: &str) -> AppResult<ForgeForkActivity> {
     let base = repo_base(repo_path).await?;
     let path = format!("{base}/forks?pagelen={FORK_LIST_CAP}&sort=-updated_on");
     let page: BbForkPage = http::bb_get_json(&creds, &path, "forks", BbOpKind::Read).await?;
-    let forks: Vec<ForgeForkEntry> = page.values.iter().filter_map(fork_entry_from_repo).collect();
+    let forks: Vec<ForgeForkEntry> = page
+        .values
+        .iter()
+        .filter_map(fork_entry_from_repo)
+        .collect();
     Ok(ForgeForkActivity {
         total_count: page.size,
         default_branch: None,
@@ -6301,8 +7511,6 @@ mod tests {
             ("branch restriction", "the branch restriction"),
             ("comment", "the comment"),
             ("commit comment", "the commit comment"),
-            ("created pull request", "the created pull request"),
-            ("created task", "the created task"),
             ("default reviewer", "the default reviewer"),
             ("fork", "the fork"),
             ("pipeline", "the pipeline"),
@@ -6310,10 +7518,7 @@ mod tests {
             ("pipeline variable", "the pipeline variable"),
             ("pull request", "the pull request"),
             ("pull request activity", "the pull request activity"),
-            ("reply", "the reply"),
             ("repository", "the repository"),
-            ("review comment", "the review comment"),
-            ("review summary", "the review summary"),
             ("task", "the task"),
             ("user", "the user"),
             ("webhook", "the webhook"),
@@ -6345,7 +7550,7 @@ mod tests {
             let _ = crate::git::runner::run_git(
                 Some(repo),
                 args,
-                crate::git::runner::DEFAULT_TIMEOUT,
+                crate::git::runner::TEST_GIT_HANG_GUARD,
             )
             .await;
         }
@@ -6370,6 +7575,54 @@ mod tests {
         }
     }
 
+    /// A `.` or `..` origin part is refused before any request is built; a `.` inside a
+    /// name stays legal. A fresh temp repo per row (`git_remote_url`'s TTL cache).
+    #[tokio::test]
+    async fn workspace_slug_refuses_a_dot_segment() {
+        async fn run(repo: &str, args: &[&str]) {
+            let _ = crate::git::runner::run_git(
+                Some(repo),
+                args,
+                crate::git::runner::TEST_GIT_HANG_GUARD,
+            )
+            .await;
+        }
+
+        let rows: [(&str, Option<(&str, &str)>); 6] = [
+            ("https://bitbucket.org/ws/..", None),
+            ("https://bitbucket.org/../repo.git", None),
+            ("git@bitbucket.org:ws/..git", None),
+            ("https://bitbucket.org/./repo", None),
+            (
+                "https://bitbucket.org/ws/my.repo.git",
+                Some(("ws", "my.repo")),
+            ),
+            ("https://bitbucket.org/ws/....git", Some(("ws", "..."))),
+        ];
+        let mut wrong = Vec::new();
+        for (i, (remote, want)) in rows.into_iter().enumerate() {
+            let dir = tempfile::Builder::new()
+                .prefix(&format!("gd-bb-dot-seg-{i}-"))
+                .tempdir()
+                .expect("create temp dir");
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let repo_s = repo.to_string_lossy().into_owned();
+            run(&repo_s, &["init", "-q"]).await;
+            run(&repo_s, &["remote", "add", "origin", remote]).await;
+            let got = workspace_slug(&repo_s).await;
+            let ok = match (&got, want) {
+                (Err(AppError::Bitbucket(_)), None) => true,
+                (Ok((w, s)), Some((ww, ws))) => w == ww && s == ws,
+                _ => false,
+            };
+            if !ok {
+                wrong.push(format!("{remote}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// Bitbucket Cloud's PR payload has no mergeability field and its only
     /// pre-check needs a write scope, so the honest answer is "unavailable" —
     /// mirroring how `merge_commit_allowed` stays `None` here.
@@ -6378,6 +7631,52 @@ mod tests {
         let m = PrMergeability::unavailable();
         assert_eq!(m.state, "unavailable");
         assert_eq!(m.detail, None);
+    }
+
+    /// The head owner is the source workspace for every PR; an absent or malformed
+    /// source name stays unknown.
+    #[test]
+    fn bb_head_repo_owner_is_the_source_workspace() {
+        let owner = |source: &str| {
+            let pr: BbPr =
+                serde_json::from_str(&format!(r#"{{"id":7,"state":"OPEN"{source}}}"#)).unwrap();
+            head_repo_owner(&pr.source)
+        };
+        let named = |name: &str| {
+            owner(&format!(
+                r#","source":{{"repository":{{"full_name":"{name}"}}}}"#
+            ))
+        };
+        assert_eq!(named("someone/fork"), Some("someone".to_string()));
+        assert_eq!(named("acme/tools"), Some("acme".to_string()));
+        assert_eq!(named(""), None);
+        assert_eq!(named("noslash"), None);
+        assert_eq!(named(" /x"), None);
+        assert_eq!(named("ws/"), None);
+        assert_eq!(owner(r#","source":{"repository":null}"#), None);
+        assert_eq!(owner(r#","source":{"branch":{"name":"feat"}}"#), None);
+        assert_eq!(owner(""), None);
+    }
+
+    /// A non-boolean `close_source_branch` reads as unknown and never fails the parse.
+    #[test]
+    fn pr_close_source_branch_reads_only_booleans() {
+        let read = |field: &str| {
+            let pr: BbPr = serde_json::from_str(&format!(
+                r#"{{"id":7,"state":"OPEN",
+                    "source":{{"branch":{{"name":"feat"}}}},
+                    "destination":{{"branch":{{"name":"main"}}}}{field}}}"#
+            ))
+            .unwrap_or_else(|e| panic!("{field}: {e}"));
+            delete_flag(pr.close_source_branch.as_ref())
+        };
+        assert_eq!(read(r#","close_source_branch":true"#), Some(true));
+        assert_eq!(read(r#","close_source_branch":false"#), Some(false));
+        assert_eq!(read(r#","close_source_branch":null"#), None);
+        assert_eq!(read(""), None);
+        for odd in [r#""yes""#, "1", "{}"] {
+            assert_eq!(read(&format!(r#","close_source_branch":{odd}"#)), None);
+        }
     }
 
     /// A fork PR's source repo differs from its destination; an unfielded payload
@@ -6391,7 +7690,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(endpoint_repo(&fork.source), "me/app");
-        assert_ne!(endpoint_repo(&fork.source), endpoint_repo(&fork.destination));
+        assert_ne!(
+            endpoint_repo(&fork.source),
+            endpoint_repo(&fork.destination)
+        );
 
         let same: BbPr = serde_json::from_str(
             r#"{"id":7,"state":"OPEN",
@@ -6399,7 +7701,10 @@ mod tests {
                 "destination":{"branch":{"name":"main"},"repository":{"full_name":"acme/app"}}}"#,
         )
         .unwrap();
-        assert_eq!(endpoint_repo(&same.source), endpoint_repo(&same.destination));
+        assert_eq!(
+            endpoint_repo(&same.source),
+            endpoint_repo(&same.destination)
+        );
 
         let absent: BbPr = serde_json::from_str(
             r#"{"id":7,"state":"OPEN","source":{"branch":{"name":"feat"}},
@@ -6475,11 +7780,17 @@ mod tests {
         assert_eq!(r.language.as_deref(), Some("python"));
         assert_eq!(r.clone_url, "https://bitbucket.org/myws/repo.git");
         assert_eq!(r.ssh_url, "git@bitbucket.org:myws/repo.git");
-        assert_eq!(r.web_url.as_deref(), Some("https://bitbucket.org/myws/repo"));
+        assert_eq!(
+            r.web_url.as_deref(),
+            Some("https://bitbucket.org/myws/repo")
+        );
         assert_eq!(r.default_branch.as_deref(), Some("main"));
         // An empty language string is normalized to None.
         let no_lang = serde_json::json!({ "full_name": "w/r", "language": "" });
-        assert!(bb_search_repo_from_value(&no_lang).unwrap().language.is_none());
+        assert!(bb_search_repo_from_value(&no_lang)
+            .unwrap()
+            .language
+            .is_none());
         // Missing full_name → skipped.
         assert!(bb_search_repo_from_value(&serde_json::json!({ "name": "x" })).is_none());
     }
@@ -6495,7 +7806,10 @@ mod tests {
             "name": "Pretty Name"
         });
         let r = bb_search_repo_from_value(&item).expect("parses");
-        assert_eq!(r.name, "pretty-name", "name must be the slug, not the display name");
+        assert_eq!(
+            r.name, "pretty-name",
+            "name must be the slug, not the display name"
+        );
         assert_eq!(r.owner, "ws");
         assert_eq!(r.full_name, "ws/pretty-name");
         // The load-bearing identity every by-owner/name command relies on.
@@ -6697,7 +8011,10 @@ mod tests {
     #[test]
     fn view_head_sha_reads_the_core_pr_or_stays_unavailable() {
         for (body, expected) in [
-            (r#"{"source":{"commit":{"hash":"abc123def456"}}}"#, "abc123def456"),
+            (
+                r#"{"source":{"commit":{"hash":"abc123def456"}}}"#,
+                "abc123def456",
+            ),
             (r#"{"source":{"commit":null}}"#, ""),
             ("{}", ""),
         ] {
@@ -6747,7 +8064,10 @@ mod tests {
             reduce_bb_ci(&["SUCCESSFUL".into(), "FAILED".into()]),
             "failing"
         );
-        assert_eq!(reduce_bb_ci(&["STOPPED".into(), "FAILED".into()]), "failing");
+        assert_eq!(
+            reduce_bb_ci(&["STOPPED".into(), "FAILED".into()]),
+            "failing"
+        );
         // Stopped without a failure → neutral: finished, no verdict.
         assert_eq!(reduce_bb_ci(&["STOPPED".into()]), "neutral");
         assert_eq!(
@@ -6820,7 +8140,9 @@ mod tests {
     #[test]
     fn unreadable_pipeline_config_and_empty_work_keep_the_detail() {
         let body = "not json";
-        let detail = serde_json::from_str::<BbPipelinesConfigRaw>(body).err().unwrap();
+        let detail = serde_json::from_str::<BbPipelinesConfigRaw>(body)
+            .err()
+            .unwrap();
         assert_eq!(
             parse_pipelines_config(200, body).err().unwrap().to_string(),
             format!("Couldn't read the pipeline settings from Bitbucket.\ncould not parse Bitbucket pipelines config: {detail}"),
@@ -7013,7 +8335,11 @@ mod tests {
     #[test]
     fn status_pages_keep_remaining_next_as_a_truncation_signal() {
         // SYNTHETIC: the same status with a remaining, absent or empty next URL.
-        for next in [Some("https://api.bitbucket.org/2.0/statuses?page=2"), None, Some("")] {
+        for next in [
+            Some("https://api.bitbucket.org/2.0/statuses?page=2"),
+            None,
+            Some(""),
+        ] {
             let page: BbPage<BbCommitStatus> = serde_json::from_value(serde_json::json!({
                 "values": [{"key": "ci", "name": "build", "state": "SUCCESSFUL"}],
                 "next": next,
@@ -7040,7 +8366,9 @@ mod tests {
         assert_eq!((unknown, truncated), (true, false));
     }
 
-    async fn walk_diffstat(pages: Vec<Option<String>>) -> (Vec<BbDiffstat>, bool, bool, Vec<String>) {
+    async fn walk_diffstat(
+        pages: Vec<Option<String>>,
+    ) -> (Vec<BbDiffstat>, bool, bool, Vec<String>) {
         let mut pages = pages.into_iter();
         let mut requested = Vec::new();
         let (rows, unknown, truncated) = diffstat_paged(format!("{BB_API_BASE}diffstat"), |url| {
@@ -7071,17 +8399,15 @@ mod tests {
             assert!(rows.is_empty());
             assert_eq!((unknown, truncated), (true, false));
             assert_eq!(requested.len(), 1);
-            let (rows, unknown, truncated, requested) = walk_diffstat(vec![
-                Some(diffstat_page("first.rs", Some(&next))),
-                failure,
-            ])
-            .await;
+            let (rows, unknown, truncated, requested) =
+                walk_diffstat(vec![Some(diffstat_page("first.rs", Some(&next))), failure]).await;
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].new.as_ref().unwrap().path, "first.rs");
             assert_eq!((unknown, truncated), (true, false));
             assert_eq!(requested.len(), 2);
         }
-        let (rows, unknown, truncated, _) = walk_diffstat(vec![Some(r#"{"values":[]}"#.into())]).await;
+        let (rows, unknown, truncated, _) =
+            walk_diffstat(vec![Some(r#"{"values":[]}"#.into())]).await;
         assert!(rows.is_empty());
         assert_eq!((unknown, truncated), (false, false));
     }
@@ -7133,6 +8459,30 @@ mod tests {
             full_head_oid(&[commit("a".repeat(40)), commit("b".repeat(12))]),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_truncated_newest_first_walk_still_names_the_newest_commit_as_head() {
+        // SYNTHETIC: a bounded walk with a next link left, newest first, as Bitbucket lists.
+        let hash = |n: usize| format!("{:040x}", 1000 - n);
+        let mut requested = 0;
+        let read = bb_walk_pages(format!("{BB_API_BASE}commits"), |_url| {
+            requested += 1;
+            let next = Some(format!("{BB_API_BASE}commits?page={}", requested + 1));
+            let page: BbPage<BbCommit> = serde_json::from_value(serde_json::json!({
+                "values": [{"hash": hash(requested), "message": "commit"}],
+                "next": next
+            }))
+            .unwrap();
+            async move { Ok(page) }
+        })
+        .await;
+        let (commits, unknown, truncated) = read_or_unknown(read);
+        assert_eq!((unknown, truncated), (true, true));
+        let commits = bb_commits_oldest_first(commits);
+        assert_eq!(commits.len(), BB_MAX_PAGES);
+        assert_eq!(full_head_oid(&commits), Some(hash(1)));
+        assert_eq!(commits[0].oid, hash(BB_MAX_PAGES));
     }
 
     #[tokio::test]
@@ -7325,6 +8675,304 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_status_matrix_documented_names_and_fallbacks() {
+        for (state, result, status, conclusion) in [
+            ("PENDING", "", "queued", ""),
+            ("READY", "", "queued", ""),
+            ("IN_PROGRESS", "", "in_progress", ""),
+            ("COMPLETED", "SUCCESSFUL", "completed", "success"),
+            ("COMPLETED", "FAILED", "completed", "failure"),
+            ("COMPLETED", "ERROR", "completed", "failure"),
+            ("COMPLETED", "STOPPED", "completed", "cancelled"),
+            ("COMPLETED", "NOT_RUN", "completed", "skipped"),
+            ("COMPLETED", "EXPIRED", "completed", "cancelled"),
+            ("COMPLETED", "", "completed", ""),
+            ("COMPLETED", "NOVEL", "completed", ""),
+            ("NOVEL", "", "completed", ""),
+        ] {
+            assert_eq!(
+                map_bb_pipeline_status(state, result),
+                (status.into(), conclusion.into()),
+                "{state}/{result}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_status_expands_to_both_failure_conclusions() {
+        for (input, expected) in [
+            (None, vec![]),
+            (Some(""), vec![]),
+            (Some("FAILED"), vec!["FAILED", "ERROR"]),
+            (Some("ERROR"), vec!["ERROR"]),
+            (Some("failed"), vec!["failed"]),
+            (Some("PASSED"), vec!["PASSED"]),
+        ] {
+            assert_eq!(bb_status_values(input), expected, "{input:?}");
+        }
+        for result in bb_status_values(Some("FAILED")) {
+            assert_eq!(map_bb_pipeline_status("COMPLETED", result).1, "failure");
+        }
+    }
+
+    #[test]
+    fn pipelines_list_path_preserves_encoding_and_status_slot() {
+        assert_eq!(
+            pipelines_list_path("ws", "repo", 40, 2, &RunFilters::default(), None),
+            "repositories/ws/repo/pipelines/?sort=-created_on&pagelen=40&page=2"
+        );
+        let filters = RunFilters {
+            branch: Some("feature/a & b".into()),
+            event: Some("MANUAL".into()),
+            status: Some("FAILED".into()),
+            actor: Some("{actor}".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            pipelines_list_path("ws", "repo", 40, 3, &filters, Some("FAILED")),
+            "repositories/ws/repo/pipelines/?sort=-created_on&pagelen=40&page=3&target.branch=feature%2Fa%20%26%20b&trigger_type=MANUAL&status=FAILED&creator.uuid=%7Bactor%7D"
+        );
+        for status in bb_status_values(filters.status.as_deref()) {
+            assert_eq!(
+                pipelines_list_path("ws", "repo", 100, 2, &filters, Some(status)),
+                format!("repositories/ws/repo/pipelines/?sort=-created_on&pagelen=100&page=2&target.branch=feature%2Fa%20%26%20b&trigger_type=MANUAL&status={status}&creator.uuid=%7Bactor%7D")
+            );
+        }
+        assert_eq!(
+            pipelines_list_path("ws", "repo", 1, 1, &RunFilters::default(), Some("")),
+            "repositories/ws/repo/pipelines/?sort=-created_on&pagelen=1&page=1"
+        );
+    }
+
+    fn status_pipeline(build_number: u64, uuid: &str) -> BbPipeline {
+        serde_json::from_value(serde_json::json!({
+            "build_number": build_number,
+            "uuid": uuid,
+        }))
+        .unwrap()
+    }
+
+    fn status_stream(builds: &[u64], size: Option<u64>, more: bool) -> StatusStream {
+        StatusStream {
+            items: builds
+                .iter()
+                .map(|n| status_pipeline(*n, &n.to_string()))
+                .collect(),
+            size,
+            more,
+        }
+    }
+
+    #[test]
+    fn status_merge_orders_and_slices_interleaved_streams() {
+        for (limit, page, expected, more) in [
+            (2, 1, vec![9, 8], true),
+            (2, 2, vec![7, 4], true),
+            (2, 3, vec![3], false),
+            (2, 4, vec![], false),
+            (1, 5, vec![3], false),
+            (100, 1, vec![9, 8, 7, 4, 3], false),
+        ] {
+            let (items, total, has_more) = merge_status_streams(
+                vec![
+                    status_stream(&[9, 7, 3], Some(3), false),
+                    status_stream(&[8, 4], Some(2), false),
+                ],
+                limit,
+                page,
+            );
+            assert_eq!(
+                items.iter().map(|p| p.build_number).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(total, Some(5));
+            assert_eq!(has_more, more);
+        }
+    }
+
+    #[test]
+    fn status_merge_empty_totals_and_stream_remainders() {
+        for (failed, errors, total, more, expected) in [
+            (
+                status_stream(&[], Some(0), false),
+                status_stream(&[8, 4], Some(2), false),
+                Some(2),
+                false,
+                vec![8, 4],
+            ),
+            (
+                status_stream(&[], Some(0), false),
+                status_stream(&[], Some(0), false),
+                Some(0),
+                false,
+                vec![],
+            ),
+            (
+                status_stream(&[9], None, false),
+                status_stream(&[8], Some(1), false),
+                None,
+                false,
+                vec![9, 8],
+            ),
+            (
+                status_stream(&[9], Some(9), true),
+                status_stream(&[8], Some(1), false),
+                Some(10),
+                true,
+                vec![9, 8],
+            ),
+        ] {
+            let (items, count, has_more) = merge_status_streams(vec![failed, errors], 2, 1);
+            assert_eq!(
+                items.iter().map(|p| p.build_number).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(count, total);
+            assert_eq!(has_more, more);
+        }
+    }
+
+    #[test]
+    fn status_merge_deduplicates_identity_pairs() {
+        let (items, _, more) = merge_status_streams(
+            vec![
+                status_stream(&[9, 7], Some(2), false),
+                status_stream(&[9, 8], Some(2), false),
+            ],
+            3,
+            1,
+        );
+        assert_eq!(
+            items.iter().map(|p| p.build_number).collect::<Vec<_>>(),
+            vec![9, 8, 7]
+        );
+        assert!(!more);
+        let (items, _, _) = merge_status_streams(
+            vec![StatusStream {
+                items: vec![
+                    status_pipeline(9, "a"),
+                    status_pipeline(9, "b"),
+                    status_pipeline(8, "a"),
+                ],
+                size: None,
+                more: false,
+            }],
+            100,
+            1,
+        );
+        assert_eq!(
+            items.iter().map(|p| p.uuid.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "a"]
+        );
+    }
+
+    #[test]
+    fn status_merge_keeps_every_row_without_identity() {
+        for across_streams in [false, true] {
+            let mut streams = vec![StatusStream {
+                items: vec![status_pipeline(0, "")],
+                size: None,
+                more: false,
+            }];
+            if across_streams {
+                streams.push(StatusStream {
+                    items: vec![status_pipeline(0, "")],
+                    size: None,
+                    more: false,
+                });
+            } else {
+                streams[0].items.push(status_pipeline(0, ""));
+            }
+            let (items, _, more) = merge_status_streams(streams, 100, 1);
+            assert_eq!(items.len(), 2, "across_streams={across_streams}");
+            assert!(!more);
+        }
+    }
+
+    fn status_page(builds: &[u64], size: Option<u64>, next: bool) -> AppResult<BbPage<BbPipeline>> {
+        Ok(BbPage {
+            values: status_stream(builds, size, next).items,
+            size,
+            next: next.then(|| "https://untrusted.invalid/ignored".into()),
+        })
+    }
+
+    async fn scripted_status_stream(
+        need: usize,
+        pages: Vec<AppResult<BbPage<BbPipeline>>>,
+    ) -> (AppResult<StatusStream>, Vec<u32>) {
+        let mut pages = pages.into_iter();
+        let mut calls = Vec::new();
+        let result = collect_status_stream(need, |page| {
+            calls.push(page);
+            std::future::ready(pages.next().expect("fetch exceeded bounded page script"))
+        })
+        .await;
+        (result, calls)
+    }
+
+    #[tokio::test]
+    async fn status_collect_stops_at_need_and_exhaustion() {
+        let hundred: Vec<_> = (1..=100).rev().collect();
+        let (result, calls) =
+            scripted_status_stream(100, vec![status_page(&hundred, Some(102), true)]).await;
+        let stream = result.unwrap();
+        assert_eq!(calls, vec![1]);
+        assert_eq!(stream.items.len(), 100);
+        assert!(stream.more);
+        let (result, calls) = scripted_status_stream(
+            101,
+            vec![
+                status_page(&hundred, Some(102), true),
+                status_page(&[0], Some(999), false),
+            ],
+        )
+        .await;
+        let stream = result.unwrap();
+        assert_eq!(calls, vec![1, 2]);
+        assert_eq!(stream.items.len(), 101);
+        assert_eq!(stream.size, Some(102));
+        assert!(!stream.more);
+        let (result, calls) =
+            scripted_status_stream(101, vec![status_page(&[9], None, false)]).await;
+        assert_eq!(calls, vec![1]);
+        assert_eq!(result.unwrap().items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn status_collect_stops_on_empty_page_with_next() {
+        let (result, calls) = scripted_status_stream(
+            101,
+            vec![
+                status_page(&[9], Some(1), true),
+                status_page(&[], Some(99), true),
+            ],
+        )
+        .await;
+        let stream = result.unwrap();
+        assert_eq!(calls, vec![1, 2]);
+        assert_eq!(stream.items.len(), 1);
+        assert_eq!(stream.size, Some(1));
+        assert!(!stream.more);
+    }
+
+    #[tokio::test]
+    async fn status_collect_propagates_page_errors() {
+        let (result, calls) = scripted_status_stream(
+            101,
+            vec![
+                status_page(&[9], Some(2), true),
+                Err(AppError::InvalidArgument("scripted page error".into())),
+            ],
+        )
+        .await;
+        assert_eq!(calls, vec![1, 2]);
+        assert!(
+            matches!(result, Err(AppError::InvalidArgument(message)) if message == "scripted page error")
+        );
+    }
+
+    #[test]
     fn pipeline_status_matrix_including_error_and_missing_result() {
         assert_eq!(
             map_bb_pipeline_status("COMPLETED", "SUCCESSFUL"),
@@ -7388,6 +9036,67 @@ mod tests {
             run.url,
             "https://bitbucket.org/ws/repo/pipelines/results/17"
         );
+    }
+
+    #[test]
+    fn maps_bb_pipeline_creator_to_actor() {
+        let actor_of = |creator: &str| {
+            let json = format!(
+                r#"{{"uuid":"{{u1}}","build_number":7,"state":{{"name":"COMPLETED","result":{{"name":"SUCCESSFUL"}}}},"target":{{"ref_name":"main","commit":{{"hash":"abc"}}}},"trigger":{{"name":"PUSH"}},"created_on":"2026-01-01T00:00:00Z","creator":{creator}}}"#
+            );
+            let p: BbPipeline = serde_json::from_str(&json).unwrap();
+            from_bb_pipeline(p, "ws", "repo").actor
+        };
+        let actor = |name: &str| {
+            Some(RunActor {
+                name: name.into(),
+                id: "{u1}".into(),
+            })
+        };
+        assert_eq!(
+            actor_of(r#"{"uuid":"{u1}","display_name":"Casey","nickname":"casey"}"#),
+            actor("Casey")
+        );
+        assert_eq!(
+            actor_of(r#"{"uuid":"{u1}","nickname":"casey"}"#),
+            actor("casey")
+        );
+        assert_eq!(actor_of(r#"{"uuid":"{u1}"}"#), actor("{u1}"));
+        assert_eq!(
+            actor_of(r#"{"uuid":"{u1}","display_name":"","nickname":"casey"}"#),
+            actor("casey")
+        );
+        assert_eq!(actor_of("null"), None);
+        assert_eq!(
+            actor_of(r#"{"display_name":"Casey"}"#),
+            None,
+            "no uuid, no id"
+        );
+
+        // An absent creator key is the same as null.
+        let p: BbPipeline = serde_json::from_str(r#"{"build_number":1}"#).unwrap();
+        assert_eq!(from_bb_pipeline(p, "ws", "repo").actor, None);
+    }
+
+    #[test]
+    fn refuse_workflow_facet_refuses_only_a_workflow_id() {
+        let workflow = RunFilters {
+            workflow_id: Some(1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            refuse_workflow_facet(&workflow),
+            Err(AppError::InvalidArgument(_))
+        ));
+        let others = RunFilters {
+            branch: Some("main".into()),
+            event: Some("PUSH".into()),
+            status: Some("SUCCESSFUL".into()),
+            actor: Some("{u1}".into()),
+            ..Default::default()
+        };
+        assert!(refuse_workflow_facet(&others).is_ok());
+        assert!(refuse_workflow_facet(&RunFilters::default()).is_ok());
     }
 
     #[test]
@@ -7512,7 +9221,10 @@ mod tests {
         );
 
         let failed: AppResult<BbPage<String>> = Err(AppError::Bitbucket("HTTP 500".into()));
-        assert_eq!(best_effort_page_step(failed, &mut out, false).unwrap(), None);
+        assert_eq!(
+            best_effort_page_step(failed, &mut out, false).unwrap(),
+            None
+        );
         assert_eq!(out, vec!["alpha".to_string()]);
 
         let first_fails: AppResult<BbPage<String>> = Err(AppError::Bitbucket("HTTP 500".into()));
@@ -7681,6 +9393,414 @@ mod tests {
             map_merge_strategy("rebase"),
             Err(AppError::InvalidArgument(_))
         ));
+    }
+
+    fn bb_msg(title: &str, body: &str) -> crate::forge::MergeMessage {
+        crate::forge::MergeMessage {
+            title: title.into(),
+            body: body.into(),
+        }
+    }
+
+    #[test]
+    fn merge_payload_adds_only_the_message() {
+        assert_eq!(
+            merge_payload("squash", true, None),
+            serde_json::json!({"type":"pullrequest","merge_strategy":"squash","close_source_branch":true})
+        );
+        assert_eq!(
+            merge_payload("squash", true, Some("t\n\nb")),
+            serde_json::json!({"type":"pullrequest","merge_strategy":"squash","close_source_branch":true,"message":"t\n\nb"})
+        );
+    }
+
+    #[test]
+    fn bb_merge_guard_outcome_refuses_all_but_an_open_or_unknown_pull_request() {
+        let outcome = |body: &str| bb_merge_guard_outcome(Ok(body.as_bytes().to_vec()));
+        let refused = |body: &str| match outcome(body) {
+            Err(AppError::Bitbucket(t)) => t,
+            other => panic!("{body}: {other:?}"),
+        };
+        assert!(outcome(r#"{"state":"OPEN"}"#).is_ok());
+        assert_eq!(refused(r#"{"state":"DECLINED"}"#), BB_DECLINED_REFUSAL);
+        assert_eq!(refused(r#"{"state":"SUPERSEDED"}"#), BB_SUPERSEDED_REFUSAL);
+        assert_eq!(refused(r#"{"state":"MERGED"}"#), BB_MERGED_REFUSAL);
+        for body in [
+            r#"{"state":null}"#,
+            "{}",
+            r#"{"state":5}"#,
+            r#"{"state":"Open"}"#,
+            r#"{"state":"declined"}"#,
+        ] {
+            assert!(outcome(body).is_ok(), "{body}");
+        }
+        for body in ["[]", "\"x\"", "null", "not json", ""] {
+            let text = refused(body);
+            assert_eq!(text.lines().next(), Some(BB_UNCONFIRMED_LEAD), "{body}");
+            assert!(text.lines().nth(1).is_some_and(|l| !l.is_empty()), "{body}");
+        }
+    }
+
+    /// An invalid UTF-8 byte anywhere in the body, the state value included, is a failed
+    /// read, never an unknown state that proceeds.
+    #[test]
+    fn bb_merge_guard_outcome_refuses_a_body_that_is_not_utf8() {
+        for body in [
+            &b"{\"state\":\"DECLIN\xFFED\"}"[..],
+            b"{\"state\":\"OPEN\",\"title\":\"\xC3\"}",
+        ] {
+            match bb_merge_guard_outcome(Ok(body.to_vec())) {
+                Err(AppError::Bitbucket(t)) => {
+                    assert_eq!(t.lines().next(), Some(BB_UNCONFIRMED_LEAD), "{body:?}")
+                }
+                other => panic!("{body:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// The lead follows the failure's variant, never its text: an HTTP answer whose
+    /// message ends in a transport suffix still reads as unconfirmed.
+    #[test]
+    fn bb_merge_guard_outcome_splits_unreachable_from_unconfirmed() {
+        use http::BbGetFailure::{Other, Transport};
+        let refused = |f: http::BbGetFailure| match bb_merge_guard_outcome(Err(f)) {
+            Err(AppError::Bitbucket(t)) => t,
+            other => panic!("{other:?}"),
+        };
+        let sent = "Bitbucket request failed: error sending request: connection failed";
+        assert_eq!(
+            refused(Transport(AppError::Bitbucket(sent.into()))),
+            format!("{BB_UNREACHABLE_LEAD}\n{sent}")
+        );
+        assert_eq!(
+            refused(Other(AppError::Bitbucket(sent.into()))),
+            format!("{BB_UNCONFIRMED_LEAD}\n{sent}")
+        );
+        assert_eq!(
+            refused(Other(AppError::Command("spawn".into()))),
+            format!("{BB_UNCONFIRMED_LEAD}\nspawn")
+        );
+        for failure in [
+            Transport(AppError::BitbucketNotConfigured),
+            Other(AppError::BitbucketNotConfigured),
+        ] {
+            assert!(matches!(
+                bb_merge_guard_outcome(Err(failure)),
+                Err(AppError::BitbucketNotConfigured)
+            ));
+        }
+    }
+
+    /// One-shot local server: checks the complete request target is the state-only read of
+    /// pull request `number` in repository `w/r`, answers it with `response`, then closes.
+    async fn serve_once(number: u64, response: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/repositories/w/r", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            let line = String::from_utf8_lossy(&request);
+            let target = line.split(' ').nth(1).unwrap_or_default();
+            assert_eq!(
+                target,
+                format!("/repositories/w/r/pullrequests/{number}?fields=state"),
+                "request target"
+            );
+            stream.write_all(&response).await.unwrap();
+            stream.shutdown().await.ok();
+        });
+        (base, server)
+    }
+
+    fn http_reply(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(body);
+        reply
+    }
+
+    fn fixture_creds() -> BbCredentials {
+        BbCredentials {
+            email: "fixture".into(),
+            token: "fixture".into(),
+        }
+    }
+
+    /// Bounds every fixture wait, so a broken setup fails instead of hanging.
+    const FIXTURE_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// The guard over a state read from `base`, through a client that ignores proxy
+    /// settings so the read reaches the local fixture.
+    async fn guard_over(base: &str, number: u64) -> (AppResult<()>, std::time::Duration) {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let url = pr_merge_state_path(base, number);
+        let started = std::time::Instant::now();
+        let read = tokio::time::timeout(
+            FIXTURE_BOUND,
+            http::bb_get_json_bytes_with(&client, &fixture_creds(), &url, BbOpKind::Read),
+        )
+        .await
+        .expect("the state read hung");
+        (bb_merge_guard_outcome(read), started.elapsed())
+    }
+
+    async fn join_server(server: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(FIXTURE_BOUND, server)
+            .await
+            .expect("the fixture server hung")
+            .unwrap();
+    }
+
+    /// Over the wire: a 400 whose server text ends in the transport suffix is an HTTP
+    /// answer, and an invalid byte inside the state value refuses rather than proceeds.
+    #[tokio::test]
+    async fn bb_merge_guard_reads_answers_strictly_and_by_response() {
+        let body = br#"{"type":"error","error":{"message":"upstream: connection failed"}}"#;
+        let (base, server) = serve_once(1, http_reply("400 Bad Request", body)).await;
+        let (outcome, _) = guard_over(&base, 1).await;
+        join_server(server).await;
+        match outcome {
+            Err(AppError::Bitbucket(t)) => {
+                assert_eq!(t.lines().next(), Some(BB_UNCONFIRMED_LEAD), "{t}");
+                assert!(t.ends_with(": connection failed"), "{t}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let (base, server) =
+            serve_once(42, http_reply("200 OK", b"{\"state\":\"DECLIN\xFFED\"}")).await;
+        let (outcome, _) = guard_over(&base, 42).await;
+        join_server(server).await;
+        match outcome {
+            Err(AppError::Bitbucket(t)) => {
+                assert_eq!(t.lines().next(), Some(BB_UNCONFIRMED_LEAD), "{t}")
+            }
+            other => panic!("{other:?}"),
+        }
+
+        for number in [1, 42] {
+            let (base, server) =
+                serve_once(number, http_reply("200 OK", br#"{"state":"OPEN"}"#)).await;
+            let (outcome, _) = guard_over(&base, number).await;
+            join_server(server).await;
+            assert!(outcome.is_ok(), "{number}: {outcome:?}");
+        }
+    }
+
+    /// A refused connection is unreachable. Port zero cannot be claimed by another
+    /// listener between setup and connect.
+    #[tokio::test]
+    async fn bb_merge_guard_reads_no_response_as_unreachable() {
+        let (outcome, elapsed) = guard_over("http://127.0.0.1:0/repositories/w/r", 1).await;
+        match outcome {
+            Err(AppError::Bitbucket(t)) => {
+                assert_eq!(t.lines().next(), Some(BB_UNREACHABLE_LEAD), "{t}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(elapsed < FIXTURE_BOUND, "{elapsed:?}");
+    }
+
+    /// Pins the refusal copy; the help guide's merge paragraph paraphrases it.
+    #[test]
+    fn bb_merge_refusal_consts_keep_their_text() {
+        assert_eq!(
+            BB_DECLINED_REFUSAL,
+            "This pull request was declined on Bitbucket, so nothing was merged."
+        );
+        assert_eq!(
+            BB_SUPERSEDED_REFUSAL,
+            "This pull request was superseded on Bitbucket, so nothing was merged."
+        );
+        assert_eq!(BB_MERGED_REFUSAL, "This pull request was already merged on Bitbucket, so there was nothing left to merge.");
+        assert_eq!(BB_UNREACHABLE_LEAD, "Couldn't reach Bitbucket to confirm this pull request is still open, so nothing was merged. Try again.");
+        assert_eq!(BB_UNCONFIRMED_LEAD, "Couldn't confirm this pull request is still open on Bitbucket, so nothing was merged. Try again.");
+    }
+
+    const BB_GUARD: &str =
+        "bb_merge_guard_outcome(pr_merge_state_read(&creds, &base, number).await)?;";
+
+    /// Over a flattened merge body: the state guard follows the repo base and precedes
+    /// the payload and the POST.
+    fn merge_pr_guards_state_first(body: &str) -> bool {
+        let at = |needle: &str| body.find(needle);
+        let (Some(base), Some(guard), Some(payload), Some(send)) = (
+            at("repo_base("),
+            at(BB_GUARD),
+            at("merge_payload("),
+            at("bb_send_request_split("),
+        ) else {
+            return false;
+        };
+        body.matches(BB_GUARD).count() == 1 && base < guard && guard < payload && guard < send
+    }
+
+    #[test]
+    fn merge_pr_reads_state_before_the_merge_post() {
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = flat(&crate::github::repo_meta::tests::wiring_body(
+            include_str!("bitbucket.rs"),
+            "merge_pr",
+        ));
+        assert!(merge_pr_guards_state_first(&body), "{body}");
+        let removed = body.replacen(&format!("{BB_GUARD} "), "", 1);
+        let moved = {
+            let from = removed.find("bb_send_request_split(").unwrap();
+            let at = from + removed[from..].find(';').unwrap() + 1;
+            format!("{} {BB_GUARD}{}", &removed[..at], &removed[at..])
+        };
+        let mutants = [
+            ("removed", removed),
+            ("after the POST", moved),
+            (
+                "fail-open .ok()",
+                body.replacen(BB_GUARD, &BB_GUARD.replace(")?;", ").ok();"), 1),
+            ),
+            (
+                "fail-open let _",
+                body.replacen(
+                    BB_GUARD,
+                    &format!("let _ = {};", BB_GUARD.trim_end_matches("?;")),
+                    1,
+                ),
+            ),
+        ];
+        for (what, mutant) in mutants {
+            assert_ne!(mutant, body, "{what}");
+            assert!(!merge_pr_guards_state_first(&mutant), "{what}: {mutant}");
+        }
+    }
+
+    #[test]
+    fn bb_merge_message_refuses_over_128_kib() {
+        // "t\n\n" plus the body: 3 bytes of title and separator.
+        let at_cap = bb_msg("t", &"b".repeat(131_072 - 3));
+        assert_eq!(bb_merge_message(&at_cap).unwrap().len(), 131_072);
+        let over = bb_msg("t", &"b".repeat(131_073 - 3));
+        match bb_merge_message(&over) {
+            Err(AppError::InvalidArgument(t)) => assert_eq!(
+                t,
+                "Bitbucket limits a commit message to 128 KiB, and this one is 129 KiB."
+            ),
+            other => panic!("{other:?}"),
+        }
+        // The cap counts bytes: two-byte characters reach it at half the character count.
+        let two_byte = char::from_u32(0xE9).unwrap().to_string();
+        let at_cap = bb_msg("t", &format!("{}b", two_byte.repeat(65_534)));
+        assert_eq!(bb_merge_message(&at_cap).unwrap().len(), 131_072);
+        let over = bb_msg("t", &two_byte.repeat(65_535));
+        let chars = crate::forge::merge_message_text(&over).chars().count();
+        assert!(chars < 131_072, "{chars}");
+        match bb_merge_message(&over) {
+            Err(AppError::InvalidArgument(t)) => assert_eq!(
+                t,
+                "Bitbucket limits a commit message to 128 KiB, and this one is 129 KiB."
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn bb_default_merge_draft_composes_the_documented_layout() {
+        let merge = bb_default_merge_draft("feature/x", 7, " Add x ", None);
+        assert_eq!(
+            merge,
+            bb_msg("Merged in feature/x (pull request #7)", "Add x")
+        );
+        let commits = ["a".to_string(), "b".to_string()];
+        let squash = bb_default_merge_draft("feature/x", 7, "Add x", Some(&commits));
+        assert_eq!(squash.body, "Add x\n\n* a\n* b");
+        let none = bb_default_merge_draft("feature/x", 7, "Add x", Some(&[]));
+        assert_eq!(none.body, "Add x");
+    }
+
+    #[test]
+    fn squash_draft_commits_fails_on_error_and_is_unknown_when_truncated() {
+        let commits: Vec<BbCommit> = serde_json::from_str(
+            r#"[{"hash":"c3","message":"third\n\nbody"},{"hash":"c2","summary":{"raw":"second"}},{"hash":"c1","message":"first"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            squash_draft_commits(Ok((commits, false))).unwrap(),
+            Some(vec!["first".to_string(), "second".into(), "third".into()])
+        );
+        assert_eq!(
+            squash_draft_commits(Ok((Vec::new(), false))).unwrap(),
+            Some(Vec::new())
+        );
+        let page: Vec<BbCommit> = serde_json::from_str(r#"[{"hash":"c9","message":"x"}]"#).unwrap();
+        assert_eq!(squash_draft_commits(Ok((page, true))).unwrap(), None);
+        assert!(matches!(
+            squash_draft_commits(Err(AppError::Timeout(30))),
+            Err(AppError::Timeout(30))
+        ));
+        // A truncated squash list must reach the draft as an unknown message.
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("bitbucket.rs"),
+            "merge_message_defaults",
+        );
+        assert!(
+            body.contains("let list = squash_draft_commits(read)?;"),
+            "{body}"
+        );
+        assert!(body.contains("let known = list.is_some();"), "{body}");
+        assert!(body.contains("(list, known)"), "{body}");
+        assert!(
+            body.contains(".filter(|name| !name.is_empty() && known);"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_message_defaults_answers_fast_forward_without_a_request() {
+        let d = merge_message_defaults("C:/nonexistent", 1, "fast_forward")
+            .await
+            .unwrap();
+        assert!(d.commits.is_empty());
+        assert_eq!(
+            d.reason,
+            Some(crate::forge::NoMergeMessageReason::FastForward)
+        );
+        assert!(matches!(
+            merge_message_defaults("C:/nonexistent", 1, "rebase").await,
+            Err(AppError::InvalidArgument(_))
+        ));
+    }
+
+    /// Bitbucket's own unknown-strategy text answers ahead of the slot rows, and the
+    /// slot rows answer before credentials load.
+    #[tokio::test]
+    async fn merge_pr_refuses_strategy_then_slot_before_credentials() {
+        let with_merge = || crate::forge::MergeMessages {
+            squash: None,
+            merge: Some(bb_msg("m", "")),
+        };
+        match merge_pr("C:/nonexistent", 1, "rebase", false, with_merge()).await {
+            Err(AppError::InvalidArgument(t)) => {
+                assert_eq!(t, "unsupported Bitbucket merge strategy: rebase")
+            }
+            other => panic!("{other:?}"),
+        }
+        match merge_pr("C:/nonexistent", 1, "fast_forward", false, with_merge()).await {
+            Err(AppError::InvalidArgument(t)) => assert_eq!(
+                t,
+                "This merge method writes no commit of its own, so it can't take a commit message."
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     fn participants(json: &str) -> Vec<BbParticipant> {
@@ -8035,7 +10155,12 @@ mod tests {
 
     #[test]
     fn trigger_body_with_workflow_adds_custom_selector_inside_target() {
-        let body = build_trigger_body("main", "branch", "w4-smoke", &std::collections::HashMap::new());
+        let body = build_trigger_body(
+            "main",
+            "branch",
+            "w4-smoke",
+            &std::collections::HashMap::new(),
+        );
         assert_eq!(body["target"]["ref_name"], "main");
         assert_eq!(body["target"]["selector"]["type"], "custom");
         assert_eq!(body["target"]["selector"]["pattern"], "w4-smoke");
@@ -8272,6 +10397,55 @@ definitions:
         assert_eq!(t.url, "https://bitbucket.org/x/tasks/1");
     }
 
+    /// A created task is acted on by id, so an accepted reply without one is the hedge.
+    #[test]
+    fn a_created_task_without_an_id_may_already_exist() {
+        let raw: BbTask = serde_json::from_str("{}").unwrap();
+        let e = created_task(raw)
+            .err()
+            .expect("an id-less task is the hedge");
+        assert!(matches!(e, AppError::Bitbucket(_)), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "Bitbucket accepted the request but its reply couldn't be read, so the task may already exist. Check before creating it again."
+        );
+        let raw: BbTask = serde_json::from_str(r#"{"id": 9}"#).unwrap();
+        assert_eq!(created_task(raw).unwrap().id, "9");
+        let src = include_str!("bitbucket.rs");
+        let body = crate::github::repo_meta::tests::wiring_body(src, "pr_task_create");
+        assert!(body.contains("\"task\").await?;") && body.contains("created_task(created)"));
+    }
+
+    /// A fork is polled and opened by its `full_name`, so an accepted reply without
+    /// one (an empty body included) is the hedge.
+    #[test]
+    fn a_fork_reply_without_a_full_name_may_already_exist() {
+        let hedge = "Bitbucket accepted the request but its reply couldn't be read, so the fork may already exist. Check before creating it again.";
+        let full: serde_json::Value = http::bb_created_reply(
+            201,
+            r#"{"full_name":"me/app","links":{"clone":[{"name":"https","href":"https://bitbucket.org/me/app.git"}],"html":{"href":"https://bitbucket.org/me/app"}}}"#,
+            "fork",
+        )
+        .unwrap();
+        let fork = forked_repo(&full).unwrap();
+        assert_eq!(fork.full_name, "me/app");
+        assert_eq!(fork.clone_url, "https://bitbucket.org/me/app.git");
+        assert_eq!(
+            fork.web_url.as_deref(),
+            Some("https://bitbucket.org/me/app")
+        );
+        assert!(!fork.ready);
+        for body in ["", r#"{"links":{}}"#, r#"{"full_name":""}"#] {
+            let reply: serde_json::Value = http::bb_created_reply(201, body, "fork").unwrap();
+            let e = forked_repo(&reply).err().expect(body);
+            assert!(matches!(e, AppError::Bitbucket(_)), "{body}: {e:?}");
+            assert_eq!(e.to_string(), hedge, "{body}");
+        }
+        let src = include_str!("bitbucket.rs");
+        let body = crate::github::repo_meta::tests::wiring_body(src, "fork_repo");
+        assert!(body.contains("\"fork\").await?;") && body.contains("forked_repo(&reply)?"));
+    }
+
     #[test]
     fn from_bb_task_tolerates_missing_optional_fields() {
         let raw: BbTask = serde_json::from_str(r#"{"id": 5, "state": "UNRESOLVED"}"#).unwrap();
@@ -8366,12 +10540,116 @@ definitions:
             ]"#,
         )
         .unwrap();
-        let out = reviewer_candidates_from(members, "{author}");
+        let out = reviewer_candidates_from(members, "{author}", false).users;
         // Author + uuid-less dropped; case-insensitive label sort; label falls back
         // to nickname when display_name is absent.
         let labels: Vec<&str> = out.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, vec!["amy", "bob", "Zed"]);
         assert_eq!(out[0].id, "{amy}");
+    }
+
+    #[test]
+    fn forge_user_list_workspace_members_url_carries_pagelen_and_next() {
+        let url = workspace_members_url("ws");
+        assert!(url.starts_with("workspaces/ws/members?"));
+        assert!(url.contains(&format!("pagelen={BB_MEMBER_PAGE_SIZE}&")));
+        assert!(url.contains("pagelen=100&"));
+        let fields = url.split("fields=").nth(1).expect("fields selector");
+        assert!(fields.split(',').any(|f| f == "next"), "{fields}");
+    }
+
+    #[test]
+    fn forge_user_list_bitbucket_candidates_carry_the_walk_flag_and_ceiling() {
+        let members = || -> Vec<BbUser> {
+            serde_json::from_str(r#"[{"uuid":"{amy}","display_name":"amy"}]"#).unwrap()
+        };
+        let cut = reviewer_candidates_from(members(), "", true);
+        assert!(cut.truncated);
+        assert_eq!(cut.ceiling, BB_MAX_PAGES * BB_MEMBER_PAGE_SIZE);
+        assert_eq!(cut.ceiling, 500);
+        let whole = reviewer_candidates_from(members(), "", false);
+        assert!(!whole.truncated);
+        assert_eq!(whole.ceiling, 500);
+    }
+
+    /// Walks canned member pages of `sizes[n]` users, each page but the last linking the
+    /// next, on a fake clock that each fetch moves `step` seconds. Returns the walk and
+    /// how many pages it asked for.
+    async fn walk_canned_workspace(
+        sizes: &[usize],
+        step: u64,
+    ) -> (AppResult<(Vec<BbUser>, bool)>, usize) {
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(0u64);
+        let requested = std::cell::Cell::new(0usize);
+        let out = walk_workspace_members(
+            format!("{BB_API_BASE}m?page=1"),
+            || base + std::time::Duration::from_secs(elapsed.get()),
+            |url: String| {
+                let page: usize = url
+                    .rsplit('=')
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .expect("page");
+                requested.set(requested.get() + 1);
+                elapsed.set(elapsed.get() + step);
+                let rows = sizes.get(page - 1).copied().unwrap_or(0);
+                let next =
+                    (page < sizes.len()).then(|| format!("{BB_API_BASE}m?page={}", page + 1));
+                async move {
+                    let values = (0..rows)
+                        .map(|i| BbMembership {
+                            user: serde_json::from_value(
+                                serde_json::json!({ "uuid": format!("p{page}u{i}") }),
+                            )
+                            .ok(),
+                        })
+                        .collect();
+                    Ok(BbPage {
+                        values,
+                        next,
+                        size: None,
+                    })
+                }
+            },
+        )
+        .await;
+        (out, requested.get())
+    }
+
+    #[tokio::test]
+    async fn forge_user_list_bitbucket_walk_carries_its_flag_to_the_members() {
+        // A next link left unread at the page bound reads cut.
+        let (out, requested) = walk_canned_workspace(&[100; 6], 0).await;
+        let (users, truncated) = out.expect("walks");
+        assert_eq!(
+            (users.len(), truncated, requested),
+            (500, true, BB_MAX_PAGES)
+        );
+
+        let (out, requested) = walk_canned_workspace(&[100, 3], 0).await;
+        let (users, truncated) = out.expect("walks");
+        assert_eq!((users.len(), truncated, requested), (103, false, 2));
+    }
+
+    #[tokio::test]
+    async fn forge_user_list_bitbucket_walk_fails_once_its_budget_is_spent() {
+        // Pages start at 0s and 70s inside the 120s budget; the third would start at 140s.
+        let (out, requested) = walk_canned_workspace(&[100; 6], 70).await;
+        let Err(error) = out else {
+            panic!("a spent budget fails the read");
+        };
+        let message = error.to_string();
+        assert!(
+            message.ends_with(crate::forge::http::TRANSPORT_TIMED_OUT),
+            "{message}"
+        );
+        assert_eq!(requested, 2, "no page starts after the budget is spent");
+
+        // The first page always runs, however long it takes.
+        let (out, requested) = walk_canned_workspace(&[3], 500).await;
+        assert_eq!(out.expect("walks").0.len(), 3);
+        assert_eq!(requested, 1);
     }
 
     #[test]
@@ -8510,6 +10788,106 @@ definitions:
     }
 
     #[test]
+    fn created_repo_push_error_discloses_refusals_without_retry_advice() {
+        let url = "https://bitbucket.org/acme/demo";
+        let lead = format!(
+            "Publishing didn't finish, but the repository WAS created at {url} and origin points at it."
+        );
+        for refusal in [
+            AppError::BranchKeptLocal {
+                branch: "feat/x".into(),
+            },
+            AppError::BranchIsAgentSession {
+                branch: "gd/session/x".into(),
+            },
+            AppError::PushRemoteIsMirror {
+                remote: "origin".into(),
+            },
+        ] {
+            let own = refusal.to_string();
+            let AppError::Bitbucket(message) = created_repo_push_error(url, refusal) else {
+                panic!("{own}: a refusal after the create is disclosed as bitbucket");
+            };
+            let lines: Vec<&str> = message.lines().collect();
+            assert_eq!(lines, [lead.as_str(), own.as_str()], "{own}");
+            assert!(lines[0].contains("WAS created"));
+            for absent in ["push manually", "retry", "\u{2014}"] {
+                assert!(!lines[0].contains(absent), "{absent}: {message}");
+            }
+        }
+    }
+
+    /// `publish_repo`'s local guards precede its first network or keyring call, pinned
+    /// by source: no test may run it (the credential read and the create POST follow the
+    /// origin check). The mutation controls run on the carved text.
+    #[test]
+    fn bitbucket_publish_guards_precede_the_network_existing_origin() {
+        fn guards_precede(body: &str) -> bool {
+            let network = [
+                "load_credentials(",
+                "bb_send_request",
+                "seed_git_credential(",
+                "run_git_mutating_with_creds_for_branch(",
+            ]
+            .iter()
+            .filter_map(|marker| body.find(marker))
+            .min();
+            let origin = body.find("refuse_existing_origin(repo_path).await?;");
+            let fail_open = body.lines().any(|line| {
+                line.contains("refuse_existing_origin(")
+                    && (line.contains("unwrap_or(") || line.contains(".ok()"))
+            });
+            match (body.find("publish_branch("), origin, network) {
+                (Some(branch), Some(origin), Some(network)) => {
+                    branch < network && origin < network && !fail_open
+                }
+                _ => false,
+            }
+        }
+        fn without(body: &str, needle: &str) -> String {
+            body.lines()
+                .filter(|line| !line.contains(needle))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        fn moved_after(body: &str, needle: &str, anchor: &str) -> String {
+            let moved = body.lines().find(|line| line.contains(needle)).unwrap();
+            let mut out = Vec::new();
+            for line in body.lines().filter(|line| !line.contains(needle)) {
+                out.push(line);
+                if line.contains(anchor) {
+                    out.push(moved);
+                }
+            }
+            out.join("\n")
+        }
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("bitbucket.rs"),
+            "publish_repo",
+        );
+        assert!(guards_precede(&body), "{body}");
+        assert!(
+            !body.contains("\"get-url\""),
+            "the inline origin read is gone"
+        );
+        let mutants = [
+            (
+                "origin check deleted",
+                without(&body, "refuse_existing_origin("),
+            ),
+            (
+                "origin check after load_credentials",
+                moved_after(&body, "refuse_existing_origin(", "load_credentials("),
+            ),
+            ("publish_branch deleted", without(&body, "publish_branch(")),
+        ];
+        for (what, mutant) in mutants {
+            assert_ne!(mutant, body, "{what}: the mutation changed nothing");
+            assert!(!guards_precede(&mutant), "{what}");
+        }
+    }
+
+    #[test]
     fn created_repo_response_parses_readable_bodies_as_before() {
         let url = "https://bitbucket.org/acme/demo";
         let body = r#"{"slug":"demo","links":{"html":{"href":"https://bitbucket.org/acme/demo"}}}"#;
@@ -8523,6 +10901,655 @@ definitions:
                 .err()
                 .unwrap();
             assert_eq!(actual.to_string(), expected.to_string());
+        }
+    }
+
+    #[test]
+    fn created_pr_ref_reads_a_reply_or_gives_number_unknown() {
+        let link = "https://bitbucket.org/w/r/pull-requests/12";
+        let full = format!(r#"{{"id":12,"links":{{"html":{{"href":"{link}"}}}}}}"#);
+        let got = created_pr_ref(&full).unwrap();
+        assert_eq!((got.number, got.url.as_str()), (12, link));
+        for body in ["{}", "", "null", "[]", "\"x\"", r#"{"id":"12"}"#] {
+            let got = created_pr_ref(body).unwrap();
+            assert_eq!((got.number, got.url.as_str()), (0, ""), "{body:?}");
+        }
+        let hedge = "The branch was pushed. Bitbucket accepted the request but its reply couldn't be read, so the pull request may already exist. Check before creating it again.";
+        for body in ["<html>", "{\"id\":12,\"links\":{\"ht"] {
+            let got = created_pr_ref(body).map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(got, Err(hedge.to_string()), "{body:?}");
+        }
+        // The reader classifies through the one rule and parses nothing itself.
+        let reader = crate::github::repo_meta::tests::wiring_body(
+            include_str!("bitbucket.rs"),
+            "created_pr_ref",
+        );
+        // Converting the classified value (`from_value`) is not a parse of the reply.
+        let one_rule = |body: &str| {
+            let rest = body.replace("serde_json::from_value", "");
+            body.matches("created_reply(").count() == 1
+                && ![
+                    "from_str",
+                    "from_slice",
+                    "from_reader(",
+                    ".parse::<",
+                    "serde_json::from_",
+                ]
+                .iter()
+                .any(|token| rest.contains(token))
+        };
+        assert!(one_rule(&reader), "{reader}");
+        assert!(reader.contains("serde_json::from_value"), "{reader}");
+        assert!(!one_rule(&format!("{reader}\nserde_json::from_str(x)")));
+        assert!(!one_rule(&format!("{reader}\nfrom_slice(x)")));
+        assert!(!one_rule(&format!("{reader}\nserde_json::from_reader(x)")));
+        assert!(!one_rule(&format!("{reader}\nfrom_reader(x)")));
+        assert!(!one_rule(&format!("{reader}\nx.parse::<Value>()")));
+        assert!(!one_rule(&reader.replace("from_value", "from_slice")));
+        assert!(!one_rule(&reader.replace("created_reply(", "own_parse(")));
+    }
+
+    /// A received 2xx establishes the create; its body is then classified (an unread body is
+    /// created, number unknown; a non-JSON one is the hedge). A non-2xx keeps its error.
+    #[test]
+    fn a_created_pull_request_classifies_its_reply_after_the_status() {
+        let link = "https://bitbucket.org/w/r/pull-requests/12";
+        let full = format!(r#"{{"id":12,"links":{{"html":{{"href":"{link}"}}}}}}"#);
+        let read_error = || AppError::Bitbucket("could not read the response body".into());
+        let envelope = r#"{"type":"error","error":{"message":"source branch not found"}}"#;
+        let hedge =
+            crate::forge::created_reply_unreadable(Provider::Bitbucket, "pull request", true)
+                .to_string();
+        let bad_gateway = "<html>Bad Gateway</html>";
+        type Expected = Result<(u64, String), String>;
+        let created = |number: u64, url: &str| Ok((number, url.to_string()));
+        let rows: Vec<(u16, AppResult<String>, Expected)> = vec![
+            (201, Ok(full.clone()), created(12, link)),
+            (201, Ok("{}".into()), created(0, "")),
+            (200, Ok(String::new()), created(0, "")),
+            (201, Ok("null".into()), created(0, "")),
+            (201, Ok(r#"{"id":"12"}"#.into()), created(0, "")),
+            (201, Err(read_error()), created(0, "")),
+            (201, Ok("<html>".into()), Err(hedge.clone())),
+            (201, Ok("{\"id\":12,\"links\":{".into()), Err(hedge.clone())),
+            (
+                400,
+                Ok(envelope.into()),
+                Err(http::http_error(400, envelope).to_string()),
+            ),
+            (
+                502,
+                Ok(bad_gateway.into()),
+                Err(http::http_error(502, bad_gateway).to_string()),
+            ),
+            (502, Err(read_error()), Err(read_error().to_string())),
+        ];
+        let outcome = |got: AppResult<PrRef>| -> Expected {
+            got.map(|pr| (pr.number, pr.url)).map_err(|e| e.to_string())
+        };
+        for (i, (status, body, expected)) in rows.into_iter().enumerate() {
+            // Control: classifying before the status reads the 502 page as the hedge.
+            let early = outcome(clone_body(&body).and_then(|b| created_pr_ref(&b)));
+            let got = outcome(created_pr_response(status, body).and_then(|r| created_pr_ref(&r)));
+            assert_eq!(got, expected, "row {i}");
+            if i == 9 {
+                assert_eq!(early, Err(hedge.clone()), "the control must flip");
+                assert_ne!(early, got);
+            }
+        }
+        let source = include_str!("bitbucket.rs");
+        let body = crate::github::repo_meta::tests::wiring_body(source, "create_pr");
+        let mapper = crate::github::repo_meta::tests::wiring_body(source, "pr_post_error");
+        // The mapper is passed by name, so the token is its `map_err` call.
+        let map = "map_err(pr_post_error)";
+        let wrap = "The branch was pushed, but creating the pull request failed";
+        let split = |body: &str, mapper: &str| {
+            body.contains("bb_send_request_split(")
+                && body.contains("created_pr_response(")
+                && !body.contains("bb_post_json(")
+                && !body.contains("bb_send(")
+                && body.contains(map)
+                && mapper.contains(wrap)
+        };
+        assert!(split(&body, &mapper), "{body}\n{mapper}");
+        assert!(
+            !split(&format!("{body}\nbb_post_json(x)"), &mapper),
+            "bb_post_json control"
+        );
+        let plain = body.replace("bb_send_request_split(", "bb_send(");
+        assert!(!split(&plain, &mapper), "bb_send control");
+        assert!(
+            !split(&format!("{body}\nbb_send(x)"), &mapper),
+            "a bb_send beside the split send must flip"
+        );
+        let unmapped = body.replace(map, "plain(");
+        assert!(!split(&unmapped, &mapper), "an unmapped wrap must flip");
+        let reworded = mapper.replace(wrap, "The pull request failed");
+        assert!(!split(&body, &reworded), "a reworded wrap must flip");
+        // The reply is classified outside the wrap, so the hedge never says the create failed.
+        let outside = |body: &str| {
+            body.find(map)
+                .zip(body.find("created_pr_ref("))
+                .is_some_and(|(w, r)| w < r)
+        };
+        assert!(outside(&body), "{body}");
+        let inside = body.replacen("created_pr_ref(&reply)", "", 1).replacen(
+            map,
+            &format!("created_pr_ref(x); {map}"),
+            1,
+        );
+        assert_ne!(inside, body);
+        assert!(!outside(&inside), "a reader inside the wrap must flip");
+    }
+
+    /// A 200 merged and a 202 queues its task whether or not the body read; any other status
+    /// reports its body, or the body read's own error.
+    #[test]
+    fn merge_answer_reads_only_the_status_on_success() {
+        let read_failed = || {
+            Err(AppError::Bitbucket(
+                "could not read Bitbucket response".into(),
+            ))
+        };
+        let task =
+            "https://api.bitbucket.org/2.0/repositories/ws/repo/pullrequests/7/merge/task-status/t";
+        assert_eq!(merge_answer(200, None, read_failed()).unwrap(), None);
+        assert_eq!(
+            merge_answer(202, Some(task.into()), read_failed()).unwrap(),
+            Some(task.to_string())
+        );
+        let no_task = "Bitbucket accepted the merge but returned no task-status URL to poll.";
+        for (location, body) in [
+            (None, read_failed()),
+            (Some(String::new()), Ok("{}".into())),
+        ] {
+            match merge_answer(202, location, body) {
+                Err(AppError::Bitbucket(m)) => assert_eq!(m, no_task),
+                other => panic!("{other:?}"),
+            }
+        }
+        let envelope = r#"{"type":"error","error":{"message":"Pull request already merged"}}"#;
+        for status in [400, 201] {
+            assert_eq!(
+                merge_answer(status, None, Ok(envelope.into()))
+                    .unwrap_err()
+                    .to_string(),
+                http::http_error(status, envelope).to_string(),
+            );
+        }
+        match merge_answer(400, None, read_failed()) {
+            Err(AppError::Bitbucket(m)) => assert_eq!(m, "could not read Bitbucket response"),
+            other => panic!("{other:?}"),
+        }
+        let body =
+            crate::github::repo_meta::tests::wiring_body(include_str!("bitbucket.rs"), "merge_pr");
+        let split = |b: &str| {
+            b.contains("bb_send_request_split(")
+                && b.contains("merge_answer(")
+                && !b.contains("bb_send(")
+        };
+        assert!(split(&body), "{body}");
+        assert!(
+            !split(&body.replace("bb_send_request_split(", "bb_send(")),
+            "bb_send control"
+        );
+        assert!(
+            !split(&format!("{body}\nbb_send(x)")),
+            "a bb_send beside the split send must flip"
+        );
+
+        // The payload carries the composed message, built and capped before credentials load.
+        let message = |b: &str| {
+            let built = b.find(".map(bb_merge_message).transpose()?");
+            let creds = b.find("load_credentials(");
+            b.contains("merge_payload(merge_strategy, delete_branch, text.as_deref())")
+                && matches!((built, creds), (Some(m), Some(c)) if m < c)
+        };
+        assert!(message(&body), "{body}");
+        for mutant in [
+            body.replacen("text.as_deref())", "None)", 1),
+            body.replacen(".map(bb_merge_message).transpose()?", "", 1),
+            body.replacen("let creds = http::load_credentials().await?;", "", 1)
+                .replacen(
+                    "let merge_strategy",
+                    "let creds = http::load_credentials().await?; let merge_strategy",
+                    1,
+                ),
+        ] {
+            assert_ne!(mutant, body);
+            assert!(!message(&mutant), "{mutant}");
+        }
+    }
+
+    #[test]
+    fn merge_message_defaults_maps_each_strategy_to_its_own_commit() {
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("bitbucket.rs"),
+            "merge_message_defaults",
+        );
+        let kinds = |b: &str| {
+            b.contains("\"squash\" => MergeCommitKind::Squash,")
+                && b.contains("_ => MergeCommitKind::Merge,")
+                && b.contains("if kind == MergeCommitKind::Squash {")
+        };
+        assert!(kinds(&body), "{body}");
+        let swapped = body
+            .replacen(
+                "\"squash\" => MergeCommitKind::Squash,",
+                "\"squash\" => MergeCommitKind::Merge,",
+                1,
+            )
+            .replacen(
+                "_ => MergeCommitKind::Merge,",
+                "_ => MergeCommitKind::Squash,",
+                1,
+            );
+        assert!(!kinds(&swapped));
+    }
+
+    /// Each compound wrap embeds the step's error, an unread-reply hedge included (a timed-out
+    /// one is caught by the guard ahead of the wrap), with no `?` and no return ahead of it
+    /// but a sentence inside that guard's block: the wrap carries the partial-state line (what
+    /// already posted, do not resubmit) that a retry needs. The roster is every `{e}` wrap in
+    /// the four wrap fns, each taking the step's error as its parameter, and their two callers
+    /// hand each step's error straight to its fn; the parenthesised two embed it through
+    /// `paren_parts`.
+    #[test]
+    fn compound_wraps_embed_every_error() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let source = include_str!("bitbucket.rs");
+        let roster = [
+            (
+                "change_request_comment_error",
+                "Changes were requested, but posting the comment failed",
+            ),
+            (
+                "review_summary_error",
+                "The review summary couldn't be posted",
+            ),
+            ("review_comment_error", "review comments before the failure"),
+            (
+                "verdict_step_error",
+                "The review was posted, but the {action} step failed",
+            ),
+        ];
+        let paren = [
+            "review comments before the failure",
+            "The review was posted, but the {action} step failed",
+        ];
+        let token_of = |wrap: &str| {
+            if paren.contains(&wrap) {
+                "({first}){rest}"
+            } else {
+                "{e}"
+            }
+        };
+        const SPLIT: &str = "let (first, rest) = paren_parts(&e);";
+        let start_of = |body: &str, at: usize| {
+            let before = &body[..at];
+            [
+                before.rfind("if let Err(e)"),
+                before.rfind("map_err(|e|"),
+                before.rfind("(e: AppError"),
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+        };
+        // From the error's binding to the wrap: no `?`, and every `return` is this wrap's or a
+        // bare sentence still inside the timed-out arm's block (brace depth from its guard's
+        // `{` never back to zero; braces in its strings balance).
+        const GUARD: &str = "if matches!(e, AppError::WriteTimedOut(_)) {";
+        let in_guard = |before: &str| {
+            before.rfind(GUARD).is_some_and(|g| {
+                let mut depth = 1i32;
+                before[g + GUARD.len()..].chars().all(|c| {
+                    depth += i32::from(c == '{') - i32::from(c == '}');
+                    depth > 0
+                })
+            })
+        };
+        let embeds = |body: &str, wrap: &str| {
+            body.find(wrap).is_some_and(|at| {
+                let Some(s) = start_of(body, at) else {
+                    return false;
+                };
+                let seg = &body[s..at];
+                let direct = seg.match_indices("return").all(|(r, _)| {
+                    let rest = &seg[r..];
+                    (rest.starts_with("return AppError::Bitbucket(format!(") && in_guard(&seg[..r]))
+                        || (rest.starts_with("return Err(AppError::Bitbucket(format!(")
+                            && !rest.contains(';'))
+                });
+                let tail = &body[at..];
+                let end = tail.find("))").unwrap_or(tail.len());
+                let token = token_of(wrap);
+                let split = token == "{e}" || seg.contains(SPLIT);
+                direct && split && !seg.contains('?') && tail[..end].contains(token)
+            })
+        };
+        for (name, wrap) in roster {
+            let body = wiring_body(source, name);
+            assert!(embeds(&body, wrap), "{name}: {wrap}");
+            let at = body.find(wrap).unwrap();
+            let s = start_of(&body, at).unwrap();
+            let open = s + body[s..].find('{').unwrap() + 1;
+            let early = format!("{} return Err(e);{}", &body[..open], &body[open..]);
+            assert!(!embeds(&early, wrap), "{name}: an early return must flip");
+            // A conditional bare return that drops `e`, ahead of the guard and after its block.
+            let bare =
+                "if e.to_string().is_empty() { return AppError::Bitbucket(format!(\"x\")); } ";
+            let ctor = body[..at].rfind("AppError::Bitbucket(format!(").unwrap();
+            for cut in [open, ctor] {
+                let mutant = format!("{}{bare}{}", &body[..cut], &body[cut..]);
+                assert!(
+                    !embeds(&mutant, wrap),
+                    "{name}: a dropping return must flip"
+                );
+            }
+            let token = token_of(wrap);
+            let tail_end = at + body[at..].find("))").unwrap();
+            let dropped = format!("{}{}", &body[..at], body[at..].replacen(token, "", 1));
+            assert!(
+                body[at..tail_end].contains(token) && !embeds(&dropped, wrap),
+                "{name}: a wrap without its error must flip"
+            );
+            if token != "{e}" {
+                let call = s + body[s..at].find(SPLIT).unwrap();
+                let unsplit = format!(
+                    "{}let (first, rest) = (e.to_string(), String::new());{}",
+                    &body[..call],
+                    &body[call + SPLIT.len()..]
+                );
+                assert!(
+                    !embeds(&unsplit, wrap),
+                    "{name}: an unsplit error must flip"
+                );
+            }
+        }
+        let callers = ["request_changes_pr", "review_submit"];
+        for name in callers.into_iter().chain(roster.map(|(n, _)| n)) {
+            let body = wiring_body(source, name);
+            let wraps = body.matches("{e}").count() + body.matches("({first}){rest}").count();
+            let listed = roster.iter().filter(|(n, _)| *n == name).count();
+            assert_eq!(wraps, listed, "{name}: an unlisted {{e}} wrap");
+        }
+        // Each caller hands the step's error to its wrap fn with nothing in between (read
+        // whitespace-free), and a verdict error reaches its fn past no `return`, `?` or rebind.
+        let flat = |name: &str| wiring_body(source, name).replace(char::is_whitespace, "");
+        let handoffs = [
+            (
+                "request_changes_pr",
+                "ifletErr(e)=comment_pr(repo_path,number,body).await{\
+                 returnErr(change_request_comment_error(e));}",
+            ),
+            (
+                "review_submit",
+                "\"reviewsummary\").await.map_err(review_summary_error)?;",
+            ),
+            (
+                "review_submit",
+                "ifletErr(e)=http::bb_post_json::<serde_json::Value>(&creds,&endpoint,&payload,\
+                 \"reviewcomment\").await{returnErr(review_comment_error(e,i,total));}",
+            ),
+        ];
+        for (name, handoff) in handoffs {
+            assert!(flat(name).contains(handoff), "{name}: {handoff}");
+        }
+        // No statement in the span may rebind `e` (a shadowing `let e =` / `let mut e =`).
+        let rebinds = |span: &str| {
+            ["{", ";", "}"].iter().any(|b| {
+                span.contains(&format!("{b}lete=")) || span.contains(&format!("{b}letmute="))
+            })
+        };
+        let verdict_reaches = |body: &str| {
+            let from = body.find("ifletErr(e)=verdict_result{");
+            let to = body.find("returnErr(verdict_step_error(e,action,&landed));}");
+            from.zip(to).is_some_and(|(f, t)| {
+                f < t && {
+                    let span = &body[f..t];
+                    !span.contains("return") && !span.contains('?') && !rebinds(span)
+                }
+            })
+        };
+        let submit = flat("review_submit");
+        assert!(verdict_reaches(&submit), "{submit}");
+        let early = submit.replacen(
+            "ifletErr(e)=verdict_result{",
+            "ifletErr(e)=verdict_result{returnErr(e);",
+            1,
+        );
+        assert!(
+            !verdict_reaches(&early),
+            "an early verdict return must flip"
+        );
+        for rebind in ["lete=AppError::Bitbucket(e.to_string());", "letmute=e;"] {
+            let shadowed = submit.replacen(
+                "ifletErr(e)=verdict_result{",
+                &format!("ifletErr(e)=verdict_result{{{rebind}"),
+                1,
+            );
+            assert!(
+                shadowed != submit && !verdict_reaches(&shadowed),
+                "a rebind of the verdict error must flip: {rebind}"
+            );
+        }
+        let publish = wiring_body(source, "publish_repo");
+        assert!(
+            publish.contains("LandedWrite::Created(\"repository\")"),
+            "{publish}"
+        );
+        assert!(publish
+            .contains(".map_err(|e| crate::forge::timed_out_write(e, \"Bitbucket\", landed))?;"));
+    }
+
+    /// A timed-out review step gets its own may-or-may-not sentence under kind `bitbucket`,
+    /// the request's transport line in its parentheses (none when it carried none) and its
+    /// hedge never repeated; any other failure keeps the old sentence.
+    #[test]
+    fn timed_out_review_steps_say_they_may_have_landed() {
+        const CAUSE: &str = "Bitbucket request failed: error sending request for url \
+                             (https://api.bitbucket.org/2.0/x): request timed out";
+        let timed_out =
+            || crate::forge::request_timed_out("Bitbucket", LandedWrite::Changed, CAUSE);
+        let hedge = timed_out().to_string();
+        let hedge = hedge.split('\n').next().unwrap().to_string();
+        let one_line = || AppError::WriteTimedOut(hedge.clone());
+        let plain = || AppError::Bitbucket("Bitbucket API error (500): boom".into());
+        let text = |out: AppError| {
+            assert!(matches!(out, AppError::Bitbucket(_)), "{out:?}");
+            let text = out.to_string();
+            assert!(!text.contains(&hedge) && !text.contains('\n'), "{text}");
+            text
+        };
+        let tail = format!(" ({CAUSE})");
+
+        let comment =
+            "Changes were requested, but Bitbucket didn't answer in time on the comment, \
+                       so it may or may not have been posted. Check the pull request on Bitbucket \
+                       before posting it again.";
+        assert_eq!(
+            text(change_request_comment_error(timed_out())),
+            format!("{comment}{tail}")
+        );
+        assert_eq!(text(change_request_comment_error(one_line())), comment);
+        assert_eq!(
+            text(change_request_comment_error(plain())),
+            "Changes were requested, but posting the comment failed: Bitbucket API error (500): \
+             boom"
+        );
+
+        let summary = "Bitbucket didn't answer in time on the review summary, so it may or may \
+                       not have been posted. No review comment and no verdict was sent. Check \
+                       the pull request on Bitbucket before retrying.";
+        assert_eq!(
+            text(review_summary_error(timed_out())),
+            format!("{summary}{tail}")
+        );
+        assert_eq!(text(review_summary_error(one_line())), summary);
+        assert_eq!(
+            text(review_summary_error(plain())),
+            "The review summary couldn't be posted, so the review was not submitted: Bitbucket \
+             API error (500): boom"
+        );
+
+        let next = "Posted 2 of 5 review comments, then Bitbucket didn't answer in time on the \
+                    next one, so it may or may not have been posted. Nothing after it was \
+                    sent. Check the pull request on Bitbucket before retrying.";
+        assert_eq!(
+            text(review_comment_error(timed_out(), 2, 5)),
+            format!("{next}{tail}")
+        );
+        assert_eq!(text(review_comment_error(one_line(), 2, 5)), next);
+        assert_eq!(
+            text(review_comment_error(plain(), 2, 5)),
+            "Posted 2 of 5 review comments before the failure; the review was not submitted. \
+             Check the pull request on Bitbucket before retrying. (Bitbucket API error (500): \
+             boom)"
+        );
+
+        let landed =
+            "the 3 review comment(s) were already posted successfully — do NOT resubmit them; ";
+        assert_eq!(
+            text(verdict_step_error(timed_out(), "approve", landed)),
+            format!(
+                "The review was posted, but Bitbucket didn't answer in time on the approve step, \
+                 so it may or may not have gone through: {landed}check the pull request on \
+                 Bitbucket before running the approve action again.{tail}"
+            )
+        );
+        // A verdict-only review posted nothing, so its sentence starts at the forge.
+        assert_eq!(
+            text(verdict_step_error(one_line(), "request changes", "")),
+            "Bitbucket didn't answer in time on the request changes step, so it may or may not \
+             have gone through: check the pull request on Bitbucket before running the request \
+             changes action again."
+        );
+        assert_eq!(
+            text(verdict_step_error(timed_out(), "approve", "")),
+            format!(
+                "Bitbucket didn't answer in time on the approve step, so it may or may not have \
+                 gone through: check the pull request on Bitbucket before running the approve \
+                 action again.{tail}"
+            )
+        );
+        assert_eq!(
+            text(verdict_step_error(plain(), "approve", landed)),
+            format!(
+                "The review was posted, but the approve step failed: {landed}only re-run the \
+                 approve action on Bitbucket. (Bitbucket API error (500): boom)"
+            )
+        );
+        assert!(
+            text(verdict_step_error(AppError::Timeout(30), "approve", ""))
+                .contains(" step failed: ")
+        );
+    }
+
+    /// A pull request create's Err after the push leads with the push fact under kind
+    /// `bitbucket`; a timed-out write keeps its may-have-landed sentence.
+    #[test]
+    fn a_failed_pr_post_says_the_branch_was_pushed() {
+        let wrap = |detail: &str| {
+            format!("The branch was pushed, but creating the pull request failed: {detail}")
+        };
+        let wrapped = |e: AppError| match pr_post_error(e) {
+            AppError::Bitbucket(m) => m,
+            other => panic!("expected kind bitbucket, got {other:?}"),
+        };
+        let git = AppError::Git {
+            code: 128,
+            stderr: "fatal: No such remote 'origin'".into(),
+        };
+        let not_configured = AppError::BitbucketNotConfigured.to_string();
+        let rows = [
+            (
+                http::http_error(400, "source branch not found"),
+                wrap(&http::http_error(400, "source branch not found").to_string()),
+            ),
+            (git, wrap("fatal: No such remote 'origin'")),
+            (AppError::BitbucketNotConfigured, wrap(&not_configured)),
+            (
+                AppError::InvalidArgument("not a Bitbucket remote".into()),
+                wrap("not a Bitbucket remote"),
+            ),
+            // A bare timeout came from a git read before the send, so it is no hedge.
+            (
+                AppError::Timeout(120),
+                wrap("git operation timed out after 120s"),
+            ),
+        ];
+        for (e, want) in rows {
+            assert_eq!(wrapped(e), want);
+        }
+        let timed_out = || {
+            crate::forge::write_timed_out(
+                "Bitbucket",
+                crate::forge::LandedWrite::CreatedAfterPush("pull request"),
+                150,
+            )
+        };
+        let kept = pr_post_error(timed_out());
+        assert_eq!(format!("{kept:?}"), format!("{:?}", timed_out()));
+        // The send's generic hedge takes the after-push sentence, line 2 kept.
+        let generic =
+            crate::forge::write_timed_out("Bitbucket", crate::forge::LandedWrite::Changed, 150);
+        assert_eq!(
+            format!("{:?}", pr_post_error(generic)),
+            format!("{:?}", timed_out())
+        );
+        // Every other variant keeps the released text: the cause's own Display.
+        for e in [
+            AppError::Bitbucket("Bitbucket API error (400): x".into()),
+            AppError::Io(std::io::Error::other("disk")),
+            AppError::Keyring("locked".into()),
+        ] {
+            let display = e.to_string();
+            assert_eq!(wrapped(e), wrap(&display));
+        }
+    }
+
+    /// After its push, `create_pr` returns an Err only from the wrapped block and from its
+    /// reply reader (a `bitbucket` hedge), so no `git`-kind error leaves once the branch is
+    /// pushed: the credential and remote reads sit inside the wrap.
+    #[test]
+    fn create_pr_returns_nothing_unled_after_the_push() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let flat = |body: &str| body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let pr = flat(&wiring_body(include_str!("bitbucket.rs"), "create_pr"));
+        let after_push = |body: &str| -> Option<String> {
+            let push = body.find("run_git_mutating_with_creds_for_branch(")?;
+            let start = body[push..].find(".await?;")? + push + ".await?;".len();
+            Some(body[start..].to_string())
+        };
+        // Everything up to the wrap's close, then the reader, the section's only `?`s.
+        let led = |body: &str| {
+            after_push(body).is_some_and(|s| {
+                let Some((block, rest)) = s.split_once("} .await .map_err(pr_post_error)?;") else {
+                    return false;
+                };
+                block.trim_start().starts_with("let reply = async {")
+                    && !rest.contains('?')
+                    && rest.contains("created_pr_ref(&reply)")
+            })
+        };
+        assert!(led(&pr), "{pr}");
+        let push = pr.find("run_git_mutating_with_creds_for_branch(").unwrap();
+        let at = pr[push..].find(".await?;").unwrap() + push + ".await?;".len();
+        let read = format!("{} repo_base(repo_path).await?;{}", &pr[..at], &pr[at..]);
+        assert!(!led(&read), "a read after the push must flip");
+        let late = pr.replacen(
+            "created_pr_ref(&reply)",
+            "repo_base(repo_path).await?; created_pr_ref(&reply)",
+            1,
+        );
+        assert!(!led(&late), "a read after the wrap must flip");
+    }
+
+    fn clone_body(body: &AppResult<String>) -> AppResult<String> {
+        match body {
+            Ok(text) => Ok(text.clone()),
+            Err(e) => Err(AppError::Bitbucket(e.to_string())),
         }
     }
 
@@ -8640,18 +11667,15 @@ definitions:
     #[test]
     fn visibility_probe_reads_is_private_and_errors_when_undeterminable() {
         // Present → decodes to the boolean.
-        let private: BbRepoVisibility =
-            serde_json::from_str(r#"{"is_private":true}"#).unwrap();
+        let private: BbRepoVisibility = serde_json::from_str(r#"{"is_private":true}"#).unwrap();
         assert_eq!(private.is_private, Some(true));
-        let public: BbRepoVisibility =
-            serde_json::from_str(r#"{"is_private":false}"#).unwrap();
+        let public: BbRepoVisibility = serde_json::from_str(r#"{"is_private":false}"#).unwrap();
         assert_eq!(public.is_private, Some(false));
         // Missing OR explicit null → None, so the command errors rather than
         // guessing "public" for a repo whose visibility we can't read.
         let missing: BbRepoVisibility = serde_json::from_str(r#"{}"#).unwrap();
         assert_eq!(missing.is_private, None);
-        let null: BbRepoVisibility =
-            serde_json::from_str(r#"{"is_private":null}"#).unwrap();
+        let null: BbRepoVisibility = serde_json::from_str(r#"{"is_private":null}"#).unwrap();
         assert_eq!(null.is_private, None);
     }
 
@@ -8697,10 +11721,8 @@ definitions:
         assert!(!v.secured);
 
         // A secured variable forces value to None even if the JSON carried one.
-        let raw: BbPipelineVariableRaw = serde_json::from_str(
-            r#"{"uuid":"{v2}","key":"SECRET","secured":true}"#,
-        )
-        .unwrap();
+        let raw: BbPipelineVariableRaw =
+            serde_json::from_str(r#"{"uuid":"{v2}","key":"SECRET","secured":true}"#).unwrap();
         let v = from_bb_pipeline_variable(raw);
         assert_eq!(v.value, None);
         assert!(v.secured);
@@ -8709,8 +11731,12 @@ definitions:
     #[test]
     fn repo_admin_matches_slug_exactly_and_case_insensitively() {
         let repos = vec![
-            BbRepoSlug { slug: "other".into() },
-            BbRepoSlug { slug: "My-Repo".into() },
+            BbRepoSlug {
+                slug: "other".into(),
+            },
+            BbRepoSlug {
+                slug: "My-Repo".into(),
+            },
         ];
         // Exact.
         assert!(repo_admin_matches(&repos, "My-Repo"));
@@ -8820,7 +11846,10 @@ definitions:
             None
         );
         let link = "https://api.bitbucket.org/2.0/user/workspaces?page=2";
-        assert_eq!(next_page_url(Some(link.to_string())), Some(link.to_string()));
+        assert_eq!(
+            next_page_url(Some(link.to_string())),
+            Some(link.to_string())
+        );
     }
 
     #[test]
@@ -8859,8 +11888,11 @@ definitions:
         )
         .expect("a fork page with one malformed value still parses");
         assert_eq!(page.size, Some(37));
-        let forks: Vec<ForgeForkEntry> =
-            page.values.iter().filter_map(fork_entry_from_repo).collect();
+        let forks: Vec<ForgeForkEntry> = page
+            .values
+            .iter()
+            .filter_map(fork_entry_from_repo)
+            .collect();
         // The nameless value is skipped, not fatal.
         assert_eq!(forks.len(), 2);
         let first = &forks[0];
@@ -8886,5 +11918,173 @@ definitions:
             serde_json::from_str(r#"{"values":[{"full_name":"team-b/hello"}]}"#).unwrap();
         assert_eq!(sizeless.size, None);
         assert_eq!(sizeless.values.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod checkout_source_tests {
+    use super::*;
+    use crate::git::pr_checkout::{FetchFrom, SourceRef};
+
+    /// Both arms fetch the head branch itself: from origin same-repo, from the fork's URL.
+    #[test]
+    fn bb_checkout_source_fetches_the_head_branch() {
+        let branch = |r: &SourceRef| matches!(r, SourceRef::Branch(b) if b == "feat");
+        let same = bb_checkout_source("feat".into(), None);
+        assert!(branch(&same.source_ref));
+        assert!(matches!(same.from, FetchFrom::Remote("origin")));
+        assert!(!same.fork && same.same_repo && same.owner.is_none());
+        let url = "https://bitbucket.org/alice/repo.git".to_string();
+        let fork = bb_checkout_source("feat".into(), Some(("alice".into(), url.clone())));
+        assert!(branch(&fork.source_ref));
+        assert!(matches!(&fork.from, FetchFrom::BitbucketUrl(u) if *u == url));
+        assert!(fork.fork && !fork.same_repo);
+        assert_eq!(fork.owner.as_deref(), Some("alice"));
+        // The pin rejects the other namespaces.
+        assert!(!branch(&SourceRef::PullHead(7)));
+        assert!(!branch(&SourceRef::MergeRequestHead(7)));
+    }
+
+    fn pr(source_repo: Option<&str>, dest_repo: Option<&str>, branch: &str) -> BbCheckoutPr {
+        let repo = |r: Option<&str>| match r {
+            Some(name) => serde_json::json!({ "full_name": name }),
+            None => serde_json::Value::Null,
+        };
+        serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "source": { "branch": { "name": branch }, "repository": repo(source_repo) },
+            "destination": { "branch": { "name": "main" }, "repository": repo(dest_repo) },
+        }))
+        .expect("the fixture deserializes")
+    }
+
+    #[test]
+    fn checkout_fields_refuse_a_missing_source_repository() {
+        let fork = checkout_fields(&pr(Some("alice/repo"), Some("ws/repo"), "feat")).unwrap();
+        assert_eq!(fork, ("feat".into(), "alice/repo".into(), "ws/repo".into()));
+        let same = checkout_fields(&pr(Some("ws/repo"), Some("ws/repo"), " feat ")).unwrap();
+        assert_eq!(same, ("feat".into(), "ws/repo".into(), "ws/repo".into()));
+
+        let gone = checkout_fields(&pr(None, Some("ws/repo"), "feat")).unwrap_err();
+        assert!(matches!(gone, AppError::InvalidArgument(_)));
+        assert_eq!(
+            gone.to_string(),
+            "invalid argument: The pull request's source repository is no longer available on Bitbucket, so its branch can't be checked out."
+        );
+        let no_dst = checkout_fields(&pr(Some("ws/repo"), None, "feat")).unwrap_err();
+        assert!(matches!(no_dst, AppError::Bitbucket(_)), "{no_dst:?}");
+        let blank = checkout_fields(&pr(Some("ws/repo"), Some("ws/repo"), "  ")).unwrap_err();
+        assert!(matches!(blank, AppError::Bitbucket(_)), "{blank:?}");
+    }
+
+    #[test]
+    fn bb_pr_reads_null_reviewers_and_strings_as_defaults() {
+        let read = |fields: &[&str]| {
+            let mut body = serde_json::json!({ "id": 7 });
+            for f in fields {
+                body[*f] = serde_json::Value::Null;
+            }
+            serde_json::from_value::<BbPr>(body).unwrap_or_else(|e| panic!("{fields:?}: {e}"))
+        };
+        assert!(read(&["reviewers"]).reviewers.is_empty());
+        assert_eq!(read(&["title"]).title, "");
+        assert_eq!(read(&["state"]).state, "");
+        assert_eq!(read(&["created_on"]).created_on, "");
+        let all = read(&["reviewers", "title", "state", "created_on"]);
+        assert_eq!(all.id, 7);
+        assert!(all.reviewers.is_empty());
+        assert_eq!(
+            (all.title, all.state, all.created_on),
+            (String::new(), String::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn checkout_fields_ignore_nulls_in_fields_the_checkout_never_reads() {
+        let body = serde_json::json!({
+            "id": 7,
+            "reviewers": null,
+            "participants": null,
+            "title": null,
+            "source": {
+                "branch": { "name": "feat" },
+                "commit": null,
+                "repository": { "full_name": "alice/repo" },
+            },
+            "destination": {
+                "branch": null,
+                "commit": { "hash": null },
+                "repository": { "full_name": "ws/repo" },
+            },
+        });
+        // The full PR shape still refuses this body for its null
+        // `destination.commit.hash`, a field the checkout never reads; without that
+        // nested commit it reads, so the top-level nulls pass.
+        assert!(serde_json::from_value::<BbPr>(body.clone()).is_err());
+        let mut no_commit = body.clone();
+        no_commit["destination"]
+            .as_object_mut()
+            .unwrap()
+            .remove("commit");
+        assert!(serde_json::from_value::<BbPr>(no_commit).is_ok());
+        let pr: BbCheckoutPr =
+            serde_json::from_value(body).expect("nulls outside the checkout's fields deserialize");
+        assert_eq!(
+            checkout_fields(&pr).unwrap(),
+            ("feat".into(), "alice/repo".into(), "ws/repo".into())
+        );
+        let null_name: BbCheckoutPr = serde_json::from_value(serde_json::json!({
+            "source": { "branch": { "name": null }, "repository": null },
+            "destination": null,
+        }))
+        .unwrap();
+        assert!(matches!(
+            checkout_fields(&null_name).unwrap_err(),
+            AppError::Bitbucket(_)
+        ));
+    }
+
+    #[test]
+    fn fork_clone_url_requires_https_on_bitbucket_org() {
+        let body = |links: serde_json::Value| serde_json::json!({ "links": links }).to_string();
+        let ok = body(serde_json::json!({ "clone": [
+            { "name": "ssh", "href": "git@bitbucket.org:alice/repo.git" },
+            { "name": "https", "href": "https://alice@bitbucket.org/alice/repo.git" },
+        ]}));
+        assert_eq!(
+            fork_clone_url(&ok).unwrap(),
+            "https://bitbucket.org/alice/repo.git"
+        );
+        let upper = body(serde_json::json!({ "clone": [
+            { "name": "https", "href": "HTTPS://bitbucket.org/alice/repo.git" },
+        ]}));
+        assert_eq!(
+            fork_clone_url(&upper).unwrap(),
+            "https://bitbucket.org/alice/repo.git"
+        );
+        let mixed = body(serde_json::json!({ "clone": [
+            { "name": "https", "href": "HttpS://bitbucket.org/alice/repo.git" },
+        ]}));
+        assert_eq!(
+            fork_clone_url(&mixed).unwrap(),
+            "https://bitbucket.org/alice/repo.git"
+        );
+        for bad in [
+            body(serde_json::json!({ "clone": [
+                { "name": "ssh", "href": "git@bitbucket.org:alice/repo.git" },
+            ]})),
+            body(serde_json::json!({ "clone": [
+                { "name": "https", "href": "https://evil.example/alice/repo.git" },
+            ]})),
+            body(serde_json::json!({ "clone": [
+                { "name": "https", "href": "-uhttps://bitbucket.org/alice/repo.git" },
+            ]})),
+            body(serde_json::json!({})),
+            "{}".to_string(),
+            "not json".to_string(),
+        ] {
+            let err = fork_clone_url(&bad).expect_err(&bad);
+            assert!(matches!(err, AppError::Bitbucket(_)), "{bad}: {err:?}");
+        }
     }
 }

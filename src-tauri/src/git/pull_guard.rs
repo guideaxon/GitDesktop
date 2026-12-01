@@ -670,9 +670,7 @@ pub(crate) async fn pin_plain_pull(
     let Some(target) = resolve(repo).await? else {
         return Ok(None);
     };
-    if target.remote == "."
-        || plain_pull_config_stands_down(repo, &target.remote, !ff_only).await
-    {
+    if target.remote == "." || plain_pull_config_stands_down(repo, &target.remote, !ff_only).await {
         return Ok(None);
     }
     // Shells out to git and the forge CLI — resolved before any lock, as the
@@ -786,7 +784,12 @@ async fn fetch_and_pin(
     let out = run_git_with_creds_once(
         repo,
         cred,
-        &["fetch", "--prune", "--no-prune-tags", target.remote.as_str()],
+        &[
+            "fetch",
+            "--prune",
+            "--no-prune-tags",
+            target.remote.as_str(),
+        ],
         NETWORK_TIMEOUT,
     )
     .await?;
@@ -1448,9 +1451,10 @@ async fn decided_autostash_run(repo: &str, decided: &Decided) -> AppResult<Autos
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::runner::TEST_GIT_HANG_GUARD;
 
     async fn git(repo: &str, args: &[&str]) -> String {
-        run_git(Some(repo), args, DEFAULT_TIMEOUT)
+        run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy()
@@ -2318,7 +2322,10 @@ mod tests {
         assert!(crate::git::ops::op_state(&clone).await.unwrap().rebasing);
 
         let entry = drop_entry(&clone).await;
-        assert_eq!(entry.status, "paused", "not a failure — it is waiting on the user");
+        assert_eq!(
+            entry.status, "paused",
+            "not a failure — it is waiting on the user"
+        );
         assert!(entry.finished_at.is_none(), "a paused op has not ended");
         assert!(entry.error.is_none());
         assert_eq!(entry.original_sha, shas.expected_tip);
@@ -2570,8 +2577,16 @@ mod tests {
         merge_pinned(&state, &clone, &plain)
             .await
             .expect("a commit made during the transfer must not refuse the pull");
-        assert_eq!(rev(&clone, "HEAD^1").await, mine, "the user's commit is kept");
-        assert_eq!(rev(&clone, "HEAD^2").await, pinned_tip, "and the pinned tip merged");
+        assert_eq!(
+            rev(&clone, "HEAD^1").await,
+            mine,
+            "the user's commit is kept"
+        );
+        assert_eq!(
+            rev(&clone, "HEAD^2").await,
+            pinned_tip,
+            "and the pinned tip merged"
+        );
     }
 
     /// Branch identity is the one thing the plain half cannot proceed without: the
@@ -2627,19 +2642,13 @@ mod tests {
             .expect("the fixture tracks a real remote branch");
 
         assert!(
-            probe(&state, &clone, &target, &[])
-                .await
-                .unwrap()
-                .is_some(),
+            probe(&state, &clone, &target, &[]).await.unwrap().is_some(),
             "the branch resolve saw is still checked out"
         );
 
         git(&clone, &["switch", "-q", "-c", "elsewhere"]).await;
         assert!(
-            probe(&state, &clone, &target, &[])
-                .await
-                .unwrap()
-                .is_none(),
+            probe(&state, &clone, &target, &[]).await.unwrap().is_none(),
             "a plan for a branch that is no longer HEAD must never be built"
         );
     }
@@ -2663,19 +2672,11 @@ mod tests {
             .join("hooks")
             .join("reference-transaction");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(
+        crate::test_exec::write_executable(
             &hook,
             "#!/bin/sh\nif [ \"$1\" = \"committed\" ]; then\n  \
              printf 'ref: refs/heads/elsewhere\\n' > \"${GIT_DIR:-.git}/HEAD\"\nfi\n",
-        )
-        .unwrap();
-        // git IGNORES a hook without the executable bit on POSIX, which would leave the
-        // branch unswitched and this test asserting nothing.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
         let state = AppState::default();
         let target = resolve(&clone)
@@ -2779,7 +2780,10 @@ mod tests {
         // (`fetch.prune` / `remote.<name>.prune`) and deliberately diverging from it, in
         // the user's favor, once one is. Either way there is no difference left for a
         // stand-down to protect.
-        for (key, value) in [("fetch.pruneTags", "true"), ("remote.origin.pruneTags", "yes")] {
+        for (key, value) in [
+            ("fetch.pruneTags", "true"),
+            ("remote.origin.pruneTags", "yes"),
+        ] {
             git(&clone, &["config", key, value]).await;
             assert!(
                 !plain_pull_config_stands_down(&clone, "origin", true).await,
@@ -2884,14 +2888,19 @@ mod tests {
                 .await
                 .unwrap()
                 .expect("the fixture tracks a real remote branch");
-            assert_eq!(plain.pinned.new_tip, tip, "the phase pinned the fetched tip");
+            assert_eq!(
+                plain.pinned.new_tip, tip,
+                "the phase pinned the fetched tip"
+            );
             assert_eq!(
                 git(&clone, &["tag"]).await.trim(),
                 "keep-me",
                 "and {key} never costs the user their tags"
             );
             assert!(
-                rev_parse(&clone, "refs/remotes/origin/doomed").await.is_none(),
+                rev_parse(&clone, "refs/remotes/origin/doomed")
+                    .await
+                    .is_none(),
                 "while the branch half of the prune still ran"
             );
         }
@@ -2962,13 +2971,17 @@ mod tests {
         git(&clone, &["config", "--unset-all", "remote.origin.fetch"]).await;
         git(
             &clone,
-            &["config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"],
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/heads/*",
+            ],
         )
         .await;
         let refused = run_git_raw(
             Some(&clone),
             &["fetch", "--prune", "--no-prune-tags", "origin"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .expect("git ran");
@@ -2998,11 +3011,14 @@ mod tests {
         let pruned = run_git_raw(
             Some(&clone),
             &["fetch", "--prune", "--no-prune-tags", "origin"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .expect("git ran");
-        assert_eq!(pruned.code, 0, "this fetch succeeds — it just takes the tag");
+        assert_eq!(
+            pruned.code, 0,
+            "this fetch succeeds — it just takes the tag"
+        );
         assert!(
             git(&clone, &["tag"]).await.trim().is_empty(),
             "the control: an explicit tag refspec is pruned despite --no-prune-tags"
@@ -3029,7 +3045,10 @@ mod tests {
 
         let state = AppState::default();
         assert!(
-            pin_plain_pull(&state, &clone, true).await.unwrap().is_some(),
+            pin_plain_pull(&state, &clone, true)
+                .await
+                .unwrap()
+                .is_some(),
             "one upstream is the ordinary case"
         );
 
@@ -3045,7 +3064,10 @@ mod tests {
         .await;
 
         assert!(
-            pin_plain_pull(&state, &clone, true).await.unwrap().is_none(),
+            pin_plain_pull(&state, &clone, true)
+                .await
+                .unwrap()
+                .is_none(),
             "two upstreams is an octopus merge the pinned record cannot spell"
         );
     }
@@ -3078,7 +3100,9 @@ mod tests {
             if key == "none" {
                 let err = result.expect_err("with neither key set git must refuse");
                 assert!(
-                    err.to_string().to_lowercase().contains("would be overwritten"),
+                    err.to_string()
+                        .to_lowercase()
+                        .contains("would be overwritten"),
                     "git's own refusal must reach the user: {err}"
                 );
                 assert_ne!(rev(&clone, "HEAD").await, tip, "and nothing moved");
@@ -3360,8 +3384,7 @@ mod tests {
     #[tokio::test]
     async fn a_submodule_failure_after_a_landed_rebase_journals_the_failure() {
         let (dir, clone, shas) = decided_fixture("submodule-step-fails").await;
-        let expected_tip =
-            commit_a_broken_submodule(&clone, &dir.path().join("clone")).await;
+        let expected_tip = commit_a_broken_submodule(&clone, &dir.path().join("clone")).await;
 
         let state = AppState::default();
         let err = git_pull_rebase_decided_core(

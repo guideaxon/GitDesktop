@@ -9,6 +9,7 @@ import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
+import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import {
   MarkdownEditor,
   type MarkdownEditorHandle,
@@ -63,6 +64,7 @@ import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import { ScopeRefreshHint } from "@/features/repo-settings/ScopeRefreshHint";
 import { copyText } from "@/lib/clipboard";
 import { presentError } from "@/lib/error-summary";
+import { focusIsLost } from "@/lib/focus-lost";
 import type {
   DiscussionCloseReason,
   DiscussionLockReason,
@@ -93,7 +95,7 @@ import {
   useUpdateDiscussionComment,
 } from "@/lib/git/queries";
 import type { PrThreadOut } from "@/lib/git/types";
-import { SUBMIT_HINT } from "@/lib/hotkeys/binding";
+import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import {
   ACT_PENDING_REASON,
@@ -350,6 +352,11 @@ export function DiscussionView({
     if (document.activeElement === document.body)
       focusHost.current?.focus({ preventScroll: true });
   }, [viewFrame]);
+  // A landing (mount, or an `<Activity>` show, which replays this setup) takes
+  // focus that was lost: a reveal leaves it on the hidden tab's control.
+  useLayoutEffect(() => {
+    if (focusIsLost()) focusHost.current?.focus({ preventScroll: true });
+  }, []);
   // The scope hint docks on the composer, so toasts clear its copy button too.
   // Every arm without data returns early below, so data is its mount condition.
   const scopeHintRef = useRef<HTMLDivElement>(null);
@@ -604,15 +611,20 @@ export function DiscussionView({
   // Every comment id below comes off the rendered discussion, which mid-switch is
   // the previous one — so each write would land on the discussion the viewer just
   // left. The affordances withhold or disable too; these arms back them up.
-  async function saveCommentEdit(commentId: string, body: string) {
-    if (detailsStale) return;
+  // Resolves whether the edit saved: Thread keeps its editor open on `false`.
+  async function saveCommentEdit(
+    commentId: string,
+    body: string,
+  ): Promise<boolean> {
+    if (detailsStale) return false;
     try {
       await updateComment.mutateAsync({ commentId, body });
     } catch (e) {
       onError(e);
-      return;
+      return false;
     }
     toast.success("Comment updated");
+    return true;
   }
 
   async function hideComment(commentId: string, classifier: MinimizeReason) {
@@ -1097,7 +1109,15 @@ export function DiscussionView({
               </DropdownMenu>
             </p>
             {hasVisibleBody(d.body) ? (
-              <Markdown refs={mentions.refs}>{d.body}</Markdown>
+              <Markdown
+                refs={mentions.refs}
+                hostedImages={hostedImagesFor(
+                  mentions.refs?.repoPath,
+                  mentions.ghHost,
+                )}
+              >
+                {d.body}
+              </Markdown>
             ) : (
               <p className="text-xs text-muted-foreground italic">
                 No description provided.
@@ -1137,11 +1157,11 @@ export function DiscussionView({
                   onQuote={detailsStale ? undefined : () => quoteReply(c.body)}
                   onSaveEdit={
                     c.viewerDidAuthor && !detailsStale
-                      ? (body) => void saveCommentEdit(c.id, body)
+                      ? (body) => saveCommentEdit(c.id, body)
                       : undefined
                   }
-                  // Withholding the handler only drops the menu entry; an editor
-                  // already open when the switch began needs its Save held too.
+                  // The same stale arm that withholds the saver holds an editor
+                  // already open, so its Save holds silently.
                   editHeld={detailsStale}
                   onDelete={
                     c.viewerDidAuthor && !detailsStale
@@ -1215,7 +1235,7 @@ export function DiscussionView({
                       }
                       onSaveEdit={
                         r.viewerDidAuthor && !detailsStale
-                          ? (body) => void saveCommentEdit(r.id, body)
+                          ? (body) => saveCommentEdit(r.id, body)
                           : undefined
                       }
                       editHeld={detailsStale}
@@ -1255,7 +1275,7 @@ export function DiscussionView({
                           reply.set((prev) => ({ ...prev, body: v }))
                         }
                         onKeyDown={(e) => {
-                          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                          if (eventToBinding(e) === "mod+enter") {
                             // preventDefault unconditionally: `commit` is bound to
                             // mod+enter and fires inside editable targets, so a chord
                             // this handler declines to submit would otherwise reach
@@ -1268,6 +1288,10 @@ export function DiscussionView({
                         rows={2}
                         textareaClassName="max-h-32 min-h-12 resize-y"
                         mentions={mentions}
+                        hostedImages={hostedImagesFor(
+                          mentions.refs?.repoPath,
+                          mentions.ghHost,
+                        )}
                       />
                       <div className="flex items-center gap-2">
                         <DisabledReasonButton
@@ -1324,6 +1348,7 @@ export function DiscussionView({
         ariaLabel="Add to the discussion"
         placeholder="Add to the discussion…"
         mentions={mentions}
+        hostedImages={hostedImagesFor(mentions.refs?.repoPath, mentions.ghHost)}
         busy={busy}
         reason={busyReason}
       />

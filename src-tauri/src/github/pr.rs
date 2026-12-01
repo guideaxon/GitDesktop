@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::attachments::{
+    attach_timeout, AttachForge, AttachmentRefs, CommentOutcome, EditOutcome, PrCreateOutcome,
+    StagedRefs,
+};
 use crate::error::{AppError, AppResult};
 use crate::forge::gitlab::null_to_default;
 use crate::forge::model::{ForgeTimelineEventOut, ForgeUserRef};
@@ -13,17 +17,20 @@ use crate::forge::session::{classify_gh_failure, GhFailure};
 use crate::forge::{c_quote_label, c_quote_path, validate_compare_branch};
 use crate::git::runner::{run_git_raw, run_git_raw_input, DEFAULT_TIMEOUT, NETWORK_TIMEOUT};
 use crate::github::issue::{map_reaction_groups, repo_owner_name, IssueReactions};
-use crate::github::pr_search::viewer_login_core;
+use crate::github::pr_search::{viewer_login_core, RawSearchAuthor};
+use crate::github::project_item_edits::{graphql_input, GRAPHQL_INPUT_ARGS};
 use crate::github::repo_meta::{
     invalidate_all_repo_meta_after, invalidate_repo_meta_after, write_was_attempted,
 };
 use crate::github::runner::{
-    gh_auth_epoch_counter, run_gh, run_gh_input, run_gh_raw, GH_NETWORK_TIMEOUT, GH_TIMEOUT,
+    gh_auth_epoch_counter, gh_output_ok, run_gh, run_gh_input, run_gh_input_raw_on_host,
+    run_gh_on_host, run_gh_raw, run_gh_raw_in_dir, run_gh_raw_on_host, GhOutput,
+    GH_NETWORK_TIMEOUT, GH_TIMEOUT,
 };
 use crate::github::{gh_failure_reason, gh_unreadable};
 use crate::state::AppState;
 
-fn validate_branch(name: &str) -> AppResult<()> {
+pub(crate) fn validate_branch(name: &str) -> AppResult<()> {
     // The shared ref validator (empty / leading `-` / refspec metacharacters);
     // remapped so this surface keeps its own wording.
     crate::git::branches::validate_ref_name(name)
@@ -417,6 +424,17 @@ pub struct GhAccounts {
     pub accounts: Vec<GhAccount>,
 }
 
+/// gh's version from `gh --version`'s first line ("gh version 2.18.1 (2022-10-20)"
+/// gives "2.18.1"), or "" when that line has no third token.
+fn parse_gh_version(stdout: &str) -> String {
+    stdout
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(2))
+        .unwrap_or("")
+        .to_string()
+}
+
 /// The gh CLI's signed-in accounts and version (account switching needs
 /// gh ≥ 2.40).
 #[tauri::command]
@@ -429,14 +447,7 @@ pub async fn gh_accounts() -> AppResult<GhAccounts> {
             });
         }
         Err(e) => return Err(e),
-        // "gh version 2.18.1 (2022-10-20)" → "2.18.1"
-        Ok(out) => out
-            .stdout_lossy()
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(2))
-            .unwrap_or("")
-            .to_string(),
+        Ok(out) => parse_gh_version(&out.stdout_lossy()),
     };
     let accounts = match run_gh_raw(None, &["auth", "status"], GH_TIMEOUT).await {
         Ok(out) => {
@@ -460,11 +471,7 @@ pub async fn gh_accounts() -> AppResult<GhAccounts> {
 /// switching works on Enterprise servers, not just github.com.
 #[tauri::command]
 pub async fn gh_switch_account(host: String, login: String) -> AppResult<()> {
-    if login.is_empty()
-        || !login
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
+    if login.is_empty() || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(AppError::InvalidArgument(format!("invalid login: {login}")));
     }
     // A hostname: letters, digits, dots, hyphens (no slashes, spaces, or flags).
@@ -603,10 +610,85 @@ fn gh_publish_url_error(name: &str, error: AppError) -> AppError {
     ))
 }
 
+// The push ran after the create, so every variant (Busy and Timeout included) must
+// lead with the repository left behind, with no retry advice on a publishing refusal
+// since a retry is refused again; the original error's Display follows.
+fn gh_publish_push_error(name: &str, error: AppError) -> AppError {
+    if crate::git::remote::is_publishing_refusal(&error) {
+        return AppError::Gh(format!(
+            "Publishing didn't finish, but the GitHub repository {name} WAS created and origin points at it.\n{error}"
+        ));
+    }
+    AppError::Gh(format!(
+        "The GitHub repository {name} WAS created and origin points at it — retry the push.\n{error}"
+    ))
+}
+
+/// The local preconditions of a GitHub publish, all checked before `gh repo create`:
+/// the branch the push will name (HEAD born, not detached, publishable), then no
+/// existing `origin`, which gh would only discover after creating the repository.
+async fn gh_publish_preflight(repo_path: &str) -> AppResult<String> {
+    let branch = crate::git::remote::publish_branch(repo_path).await?;
+    crate::git::remote::refuse_existing_origin(repo_path).await?;
+    Ok(branch)
+}
+
+/// `gh repo create` WITHOUT `--push`: the push runs separately under the git network
+/// bound, since a large first push outlasts gh's.
+fn gh_publish_create_args<'a>(
+    name: &'a str,
+    private: bool,
+    description: &'a str,
+    homepage: &'a str,
+) -> Vec<&'a str> {
+    let visibility = if private { "--private" } else { "--public" };
+    let mut args = vec![
+        "repo", "create", name, "--source", ".", "--remote", "origin", visibility,
+    ];
+    if !description.is_empty() {
+        args.push("--description");
+        args.push(description);
+    }
+    if !homepage.is_empty() {
+        args.push("--homepage");
+        args.push(homepage);
+    }
+    args
+}
+
+/// Pushes the published branch to the origin `gh repo create` just added, through the
+/// app's network-locked push under the long git bound. A publishing refusal at spawn lands
+/// after the create, so it leads with the created repository and drops the retry advice.
+async fn gh_publish_push(
+    state: &AppState,
+    repo_path: &str,
+    branch: &str,
+    name: &str,
+) -> AppResult<()> {
+    let pushed = async {
+        let cred = crate::forge::credential_config_for_remote(repo_path, "origin").await?;
+        let spec = crate::git::remote::publish_refspec(branch);
+        crate::git::remote::run_git_mutating_with_creds_for_branch(
+            state,
+            repo_path,
+            &cred,
+            &["push", "-u", "origin", &spec],
+            NETWORK_TIMEOUT,
+            branch,
+        )
+        .await
+    };
+    pushed
+        .await
+        .map(|_| ())
+        .map_err(|e| gh_publish_push_error(name, e))
+}
+
 /// Creates a GitHub repository from the local one, wires up `origin`, and
 /// pushes the current branch — GitHub Desktop's "Publish repository". `name`
 /// may be `repo` (under your account) or `owner/repo` (under an org).
 pub async fn gh_publish_repo(
+    state: &AppState,
     repo_path: String,
     name: String,
     private: bool,
@@ -620,23 +702,12 @@ pub async fn gh_publish_repo(
             "a repository name is required".into(),
         ));
     }
-    let visibility = if private { "--private" } else { "--public" };
-    let description = description.trim();
-    let homepage = homepage.trim();
-    let mut args: Vec<&str> = vec![
-        "repo", "create", name, "--source", ".", "--remote", "origin", "--push", visibility,
-    ];
-    if !description.is_empty() {
-        args.push("--description");
-        args.push(description);
-    }
-    if !homepage.is_empty() {
-        args.push("--homepage");
-        args.push(homepage);
-    }
+    let branch = gh_publish_preflight(&repo_path).await?;
+    let args = gh_publish_create_args(name, private, description.trim(), homepage.trim());
     run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT)
         .await
         .map_err(|e| gh_publish_create_error(name, e))?;
+    gh_publish_push(state, &repo_path, &branch, name).await?;
 
     // `gh repo create` can't set topics — apply them with a follow-up edit on origin.
     // Best-effort: the repo + push already landed, so a topic failure can't fail it.
@@ -865,6 +936,9 @@ pub async fn gh_repo_set_star(repo_path: String, starred: bool) -> AppResult<()>
     )
     .await;
     invalidate_repo_meta_after(&slug, &result);
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+    });
     result?;
     Ok(())
 }
@@ -936,10 +1010,13 @@ pub struct PrInfo {
     /// `created_at`, Bitbucket `created_on`) so the list row can show its age.
     #[serde(default)]
     pub created_at: String,
-    /// The PR head commit's SHA. Populated ONLY by the Bitbucket list arm, to feed
-    /// its per-commit CI probe (Bitbucket has no batch pipeline endpoint). GitHub
-    /// and GitLab query by number/iid and leave this "".
-    #[serde(default)]
+    /// The PR head commit's SHA; "" when the source didn't supply it. The full list
+    /// arms fill it (GitHub from gh's `headRefOid`, hence the alias; GitLab `sha`;
+    /// Bitbucket a short `source.commit.hash`, which also feeds its per-commit CI
+    /// probe). Other GitHub reads leave "": the filtered search leg (`pr_search`),
+    /// `gh_prs_for_branch`, and `rest_pull_to_pr_info`. Branch cleanup reads it as a
+    /// merged PR's head hint.
+    #[serde(default, alias = "headRefOid")]
     pub head_sha: String,
     /// Stack membership, when the PR is in one. No provider's list payload carries
     /// it (`gh pr list --json` has no stack field), so it defaults to `None` and is
@@ -986,13 +1063,12 @@ pub async fn gh_pr_review(
         }
     };
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
-    let body = body.trim();
-    let mut args = vec!["pr", "review", &n, flag, "--repo", &slug];
-    if !body.is_empty() {
-        args.push("--body");
-        args.push(body);
-    }
-    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT).await?;
+    let args = ["pr", "review", &n, flag, "--repo", &slug];
+    run_gh_text_write(&repo_path, &args, "--body-file", body.trim())
+        .await
+        .map_err(|e| {
+            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+        })?;
     Ok(())
 }
 
@@ -1002,20 +1078,36 @@ pub async fn gh_pr_comment(
     number: u64,
     body: String,
     lens: Option<String>,
-) -> AppResult<()> {
+    staged: Option<StagedRefs>,
+) -> AppResult<CommentOutcome> {
     if body.trim().is_empty() {
         return Err(AppError::InvalidArgument("a comment is required".into()));
     }
     let n = number.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
-    run_gh(
-        Some(&repo_path),
-        &["pr", "comment", &n, "--body", &body, "--repo", &slug],
-        GH_NETWORK_TIMEOUT,
+    let mut args = vec!["pr", "comment", &n, "--repo", &slug];
+    if let Some(s) = &staged {
+        args.extend(attach_tail(&s.names));
+    }
+    let out = run_gh_maybe_attached(
+        &repo_path,
+        &slug,
+        &args,
+        &body,
+        staged.as_ref(),
+        AttachedWrite::Post,
     )
     .await
     .map_err(classify_gh_comment_refusal)?;
-    Ok(())
+    let Some(s) = &staged else {
+        return Ok(CommentOutcome::default());
+    };
+    let url = last_url_line(&out.stdout_lossy()).to_string();
+    let failed = attach_failed_after(&repo_path, &slug, &out, s, Readback::Comment(&url)).await;
+    crate::attachments::release_posted(s, &failed).await;
+    Ok(CommentOutcome {
+        failed_attachments: failed,
+    })
 }
 
 /// The app's copy for GitHub refusing a comment on an ARCHIVED pull request. The
@@ -1037,13 +1129,1707 @@ fn classify_gh_comment_refusal(e: AppError) -> AppError {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Image attachments (`gh --attach`), shared by issue comments, PR comments and create
+// ---------------------------------------------------------------------------
+
+/// `gh --version` read as the health probe reads it, or `None` when the probe fails
+/// for any reason.
+async fn gh_version_line() -> Option<String> {
+    let out = run_gh_raw(None, &["--version"], GH_TIMEOUT).await.ok()?;
+    if out.code != 0 {
+        return None;
+    }
+    crate::attachments::version_line(&out.stdout_lossy(), &out.stderr)
+}
+
+/// Every attachment check for a GitHub post. `None` (or no names) skips them all. The
+/// host is the one gh is pinned to for this repo, so an SSH alias gh serves on
+/// github.com passes; gh's own GHES refusal stays the backstop.
+pub(crate) async fn gh_attach_checks(
+    repo_path: &str,
+    body: &str,
+    refs: Option<AttachmentRefs>,
+    as_bot: bool,
+) -> AppResult<Option<StagedRefs>> {
+    let Some(refs) = crate::attachments::normalize(refs) else {
+        return Ok(None);
+    };
+    let host = crate::github::runner::gh_host_for_repo(repo_path).await;
+    let version = gh_version_line().await;
+    crate::attachments::attach_gate_verdict(
+        AttachForge::GitHub,
+        host.as_deref(),
+        version.as_deref(),
+        as_bot,
+    )?;
+    crate::attachments::checked_refs(body, refs).await
+}
+
+/// `--attach NAME` pairs, in `names` order.
+pub(crate) fn attach_tail(names: &[String]) -> Vec<&str> {
+    names
+        .iter()
+        .flat_map(|n| ["--attach", n.as_str()])
+        .collect()
+}
+
+/// A text write's argv: `args` then `--body-file -`, so gh reads the text from stdin.
+/// The choke point adds it on both arms, so no route can put the text on argv.
+pub(crate) fn gh_write_argv<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut argv = args.to_vec();
+    argv.extend(["--body-file", "-"]);
+    argv
+}
+
+/// A porcelain text write's argv: `args` then `<flag> -` (gh reads the text from
+/// stdin), or `args` alone for an empty text. One place decides both, since a file
+/// flag over a null stdin saves EMPTY text and a piped text with no flag is ignored.
+pub(crate) fn text_flag_argv<'a>(args: &[&'a str], flag: &'a str, text: &str) -> Vec<&'a str> {
+    let mut argv = args.to_vec();
+    if !text.is_empty() {
+        argv.extend([flag, "-"]);
+    }
+    argv
+}
+
+/// Runs a porcelain write whose text rides stdin behind `flag` (`--body-file`,
+/// `--notes-file`). An empty text sends neither flag nor stdin, so gh keeps its
+/// omitted-flag meaning (`gh pr review` posts no body, `gh release create` sets no notes).
+pub(crate) async fn run_gh_text_write(
+    repo_path: &str,
+    args: &[&str],
+    flag: &str,
+    text: &str,
+) -> AppResult<GhOutput> {
+    if text.is_empty() {
+        return run_gh(Some(repo_path), args, GH_NETWORK_TIMEOUT).await;
+    }
+    let argv = text_flag_argv(args, flag, text);
+    run_gh_input(Some(repo_path), &argv, text, GH_NETWORK_TIMEOUT).await
+}
+
+/// The last stdout line that starts with `http` (gh prints the created item's URL
+/// last), or "".
+pub(crate) fn last_url_line(stdout: &str) -> &str {
+    stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("http"))
+        .unwrap_or_default()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GhAttachRun {
+    Posted,
+    Partial,
+    Failed,
+}
+
+/// gh stops at the first failed upload but still posts, so for a comment or a create a
+/// non-zero exit with the item's URL on stdout is a partial success, never a failure.
+/// gh uploads first, returns before printing when the write fails, and prints the URL
+/// only once the comment or PR exists (v2.99.0, v2.103.3: pkg/cmd/pr/shared/commentable.go
+/// `createComment`, pkg/cmd/pr/create/create.go `submitPR`). Issue create relies on it
+/// too, which holds only while no `--assignee` or `--type` rides `gh issue create`. An
+/// edit also prints the URL after dropping the body, so edits classify through
+/// [`classify_gh_edit_run`].
+pub(crate) fn classify_gh_attach_run(code: i32, stdout: &str) -> GhAttachRun {
+    if code == 0 {
+        GhAttachRun::Posted
+    } else if !last_url_line(stdout).is_empty() {
+        GhAttachRun::Partial
+    } else {
+        GhAttachRun::Failed
+    }
+}
+
+/// What a gh write run writes: it picks the failure sentence of an attached run that left
+/// nothing, and the may-have-landed sentence of a timed-out run on either arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttachedWrite {
+    /// An issue create.
+    Create,
+    /// A pull request create, whose head branch is pushed before the run.
+    PrCreate,
+    /// A comment.
+    Post,
+    /// A pull request edit keeps gh's own error: gh may already have saved the title or
+    /// base.
+    PrEdit,
+    /// An issue edit, kept like `PrEdit`.
+    IssueEdit,
+}
+
+/// A write run's Err as the user should read it: a timeout says the write may have
+/// landed, whatever the folder's state; a spawn that failed because the session folder
+/// is gone says the file is no longer attached. Anything else is unchanged.
+pub(crate) fn gh_write_error(
+    e: AppError,
+    write: AttachedWrite,
+    staged_first: Option<&str>,
+    dir_exists: bool,
+) -> AppError {
+    use crate::forge::LandedWrite;
+    match (e, staged_first) {
+        (AppError::Timeout(seconds), _) => {
+            let landed = match write {
+                AttachedWrite::Create => LandedWrite::Created("issue"),
+                AttachedWrite::PrCreate => LandedWrite::CreatedAfterPush("pull request"),
+                AttachedWrite::Post => LandedWrite::Posted,
+                AttachedWrite::PrEdit => LandedWrite::Saved("pull request"),
+                AttachedWrite::IssueEdit => LandedWrite::Saved("issue"),
+            };
+            crate::forge::write_timed_out("GitHub", landed, seconds)
+        }
+        // A session folder removed after the pre-run check fails the spawn: unix reports
+        // it as a missing gh (NotFound), Windows as an Io error (ERROR_DIRECTORY).
+        (AppError::GhNotFound | AppError::Io(_), Some(name)) if !dir_exists => {
+            crate::attachments::no_longer_attached(name)
+        }
+        (other, _) => other,
+    }
+}
+
+/// `body` travels on stdin (`--body-file -`) on both arms; `staged` None runs gh in the
+/// repository, a non-zero exit being gh's stderr. With attachments gh runs in the
+/// session folder (the body's relative names resolve there); Ok means gh exited and
+/// either printed the item URL or exited 0, with stdout kept. An Err from a failed
+/// process run can follow a post that landed. A run that timed out may still have
+/// landed, so its Err says so (`gh_write_error`); it is never read as no longer attached.
+pub(crate) async fn run_gh_maybe_attached(
+    repo_path: &str,
+    slug: &str,
+    args: &[&str],
+    body: &str,
+    staged: Option<&StagedRefs>,
+    write: AttachedWrite,
+) -> AppResult<GhOutput> {
+    // Every Err leaves this block, so `after_push_error` sees each exit exactly once.
+    async {
+        let Some(s) = staged else {
+            let cwd = std::path::Path::new(repo_path);
+            let run = run_gh_raw_in_dir(
+                repo_path,
+                cwd,
+                &gh_write_argv(args),
+                body,
+                GH_NETWORK_TIMEOUT,
+            )
+            .await;
+            let out = run.map_err(|e| gh_write_error(e, write, None, true))?;
+            return gh_output_ok(out);
+        };
+        if !s.dir.is_dir() {
+            return Err(crate::attachments::no_longer_attached(&s.names[0]));
+        }
+        let timeout = attach_timeout(s.names.len());
+        let run = run_gh_raw_in_dir(repo_path, &s.dir, &gh_write_argv(args), body, timeout).await;
+        let out = run.map_err(|e| gh_write_error(e, write, Some(&s.names[0]), s.dir.is_dir()))?;
+        match classify_gh_attach_run(out.code, &out.stdout_lossy()) {
+            GhAttachRun::Failed => Err(attached_run_failure(out, slug, &s.names, write)),
+            GhAttachRun::Posted | GhAttachRun::Partial => Ok(out),
+        }
+    }
+    .await
+    .map_err(|e| after_push_error(e, write))
+}
+
+/// A pull request create's Err after its push, led by the push fact so a retry needn't
+/// re-push. A timeout keeps its may-have-landed sentence, the first-image refusal its own
+/// lead, and a missing gh its install guidance; every other write kind is unchanged.
+/// The frontend keys on the lead (`BRANCH_PUSHED_FAILED_LEAD`); keep in step.
+fn after_push_error(e: AppError, write: AttachedWrite) -> AppError {
+    if write != AttachedWrite::PrCreate {
+        return e;
+    }
+    let detail = match e {
+        AppError::WriteTimedOut(_) | AppError::GhNotFound => return e,
+        AppError::Gh(m) if m.starts_with("The branch was pushed") => return AppError::Gh(m),
+        other => crate::forge::error_detail(other),
+    };
+    AppError::Gh(format!(
+        "The branch was pushed, but creating the pull request failed: {detail}"
+    ))
+}
+
+/// Where a partial post's body is read back from.
+pub(crate) enum Readback<'a> {
+    /// A conversation comment, by the URL gh printed.
+    Comment(&'a str),
+    /// A pull request, by number.
+    Pull(u64),
+    /// An issue, by number.
+    Issue(u64),
+}
+
+/// The digits after `#issuecomment-` to the end of the URL.
+pub(crate) fn comment_id_from_url(url: &str) -> Option<&str> {
+    let (_, id) = url.split_once("#issuecomment-")?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+/// `None` for an empty slug, one gh would expand as a `{}` placeholder, an unreadable
+/// comment URL, or item number 0.
+pub(crate) fn readback_endpoint(slug: &str, readback: Readback) -> Option<String> {
+    if slug.is_empty() || slug.contains(['{', '}']) {
+        return None;
+    }
+    match readback {
+        Readback::Comment(url) => {
+            comment_id_from_url(url).map(|id| format!("repos/{slug}/issues/comments/{id}"))
+        }
+        Readback::Pull(0) | Readback::Issue(0) => None,
+        Readback::Pull(number) => Some(format!("repos/{slug}/pulls/{number}")),
+        Readback::Issue(number) => Some(format!("repos/{slug}/issues/{number}")),
+    }
+}
+
+/// The names whose reference is still in the posted body, in order.
+fn failed_from_body(body: &str, names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| crate::attachments::references(body, n))
+        .cloned()
+        .collect()
+}
+
+/// The position of the attached name gh's stderr reports as the failed upload. The path
+/// sits after the first `upload ` up to the first `: ` or the end of that line (gh's
+/// bare `could not upload <path>` has no colon); its last path segment must equal a
+/// name exactly. `None` when there is no marker or no name matches.
+fn failed_upload_index(stderr: &str, names: &[String]) -> Option<usize> {
+    let at = stderr.find("upload ")?;
+    let line = stderr[at + "upload ".len()..]
+        .lines()
+        .next()
+        .unwrap_or_default();
+    let path = line.split_once(": ").map_or(line, |(p, _)| p).trim();
+    let last = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    names.iter().position(|n| n == last)
+}
+
+/// gh stops at the first failed upload, so the name its stderr reports and every
+/// later one failed; an unreadable report counts every name as failed.
+fn failed_from_stderr(stderr: &str, names: &[String]) -> Vec<String> {
+    match failed_upload_index(stderr, names) {
+        Some(i) => names[i..].to_vec(),
+        None => names.to_vec(),
+    }
+}
+
+/// The posted body when the read-back answered, else gh's stderr.
+pub(crate) fn partial_failed(
+    readback_body: Option<&str>,
+    stderr: &str,
+    names: &[String],
+) -> Vec<String> {
+    match readback_body {
+        Some(body) => failed_from_body(body, names),
+        None => failed_from_stderr(stderr, names),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReadbackBody {
+    body: Option<String>,
+}
+
+/// The failed names of an attached run that returned Ok: none on exit 0, else read
+/// back from the forge. An empty list comes only from exit 0 or a read-back that
+/// answered; a failed read-back falls back to stderr, never to "all posted".
+pub(crate) async fn attach_failed_after(
+    repo_path: &str,
+    slug: &str,
+    out: &GhOutput,
+    staged: &StagedRefs,
+    readback: Readback<'_>,
+) -> Vec<String> {
+    if out.code == 0 {
+        return Vec::new();
+    }
+    let body = read_back_body(repo_path, slug, readback).await;
+    partial_failed(body.as_deref(), &out.stderr, &staged.names)
+}
+
+/// The item's stored body by a direct GET (a list can lag a fresh write), or `None`
+/// when there is no endpoint, the read fails, or the reply has no body.
+async fn read_back_body(repo_path: &str, slug: &str, readback: Readback<'_>) -> Option<String> {
+    let endpoint = readback_endpoint(slug, readback)?;
+    let read = run_gh(Some(repo_path), &["api", &endpoint], GH_TIMEOUT)
+        .await
+        .ok()?;
+    serde_json::from_slice::<ReadbackBody>(&read.stdout)
+        .ok()
+        .and_then(|b| b.body)
+}
+
+/// gh's refusals the app maps to its own sentences, by the stderr text gh prints.
+const GH_WRITE_ACCESS_MARKER: &str = "attaching files requires write access";
+const GH_AUTH_TYPE_MARKER: &str = "unsupported authentication type";
+const GH_GHES_MARKER: &str = "not supported on GitHub Enterprise Server";
+
+/// Whether stderr holds one of the refusals mapped above.
+fn gh_refused(stderr: &str) -> bool {
+    [GH_WRITE_ACCESS_MARKER, GH_AUTH_TYPE_MARKER, GH_GHES_MARKER]
+        .iter()
+        .any(|m| stderr.contains(m))
+}
+
+/// A failed attached run's error: gh's write-access, token-type and GHES refusals map
+/// to the app's sentences; any other stderr gives `gh_output_ok`'s error, or "gh exited
+/// with code N" when that is empty. The GHES one is reached only when the host gate had
+/// no host to read, so its sentence names no host.
+pub(crate) fn gh_attach_failure(out: GhOutput, slug: &str) -> AppError {
+    if out.stderr.contains(GH_WRITE_ACCESS_MARKER) {
+        return AppError::Gh(crate::attachments::write_access_refusal(slug));
+    }
+    if out.stderr.contains(GH_AUTH_TYPE_MARKER) {
+        return AppError::Gh(crate::attachments::GH_AUTH_TYPE_REFUSAL.to_string());
+    }
+    if out.stderr.contains(GH_GHES_MARKER) {
+        return AppError::Gh(crate::attachments::GHES_UNKNOWN_HOST_REFUSAL.to_string());
+    }
+    let code = out.code;
+    gh_output_ok(out)
+        .err()
+        .unwrap_or_else(|| AppError::Gh(format!("gh exited with code {code}")))
+}
+
+/// How an attached `gh issue edit` / `gh pr edit` run ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GhEditRun {
+    Saved,
+    /// Nothing to read as saved: no URL on stdout, or a mapped refusal that names no
+    /// file after the first one.
+    Failed,
+    /// The first upload failed (or the report is unreadable), so gh dropped the typed
+    /// body; the title and base may still have been saved. Holds the named file.
+    BodyDropped(Option<String>),
+    /// A later upload failed: these names, in order, are missing from the saved body.
+    Partial(Vec<String>),
+}
+
+/// An edit prints the URL even after dropping the body, so the URL alone proves nothing
+/// about the body: only stderr naming a file after the first one reads as partial.
+/// Every ambiguous report is `BodyDropped`, which keeps the user's form untouched.
+pub(crate) fn classify_gh_edit_run(
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+    names: &[String],
+) -> GhEditRun {
+    if code == 0 {
+        return GhEditRun::Saved;
+    }
+    if last_url_line(stdout).is_empty() {
+        return GhEditRun::Failed;
+    }
+    // A refusal naming a LATER file still saved the body with the earlier images (gh
+    // writes once any upload succeeded), so the named file outranks the marker.
+    let index = failed_upload_index(stderr, names);
+    if let Some(k @ 1..) = index {
+        return GhEditRun::Partial(names[k..].to_vec());
+    }
+    if gh_refused(stderr) {
+        return GhEditRun::Failed;
+    }
+    match index {
+        Some(_) => GhEditRun::BodyDropped(Some(names[0].clone())),
+        None => GhEditRun::BodyDropped(None),
+    }
+}
+
+/// The error for an edit whose body gh dropped. The frontend keys on the first line's
+/// "other changes were saved" clause, so that clause lives only here.
+pub(crate) fn edit_body_dropped_text(name: Option<&str>, stderr: &str) -> String {
+    let what = name.unwrap_or("an image");
+    let mut text = format!(
+        "The description wasn't saved because {what} didn't upload. Your other changes were saved. Save again to retry."
+    );
+    let detail = stderr.trim();
+    if !detail.is_empty() {
+        text.push('\n');
+        text.push_str(detail);
+    }
+    text
+}
+
+/// The app's sentence only when the FIRST upload failed, since gh stops before the write
+/// only then; any other run, and any edit, gets `gh_attach_failure`'s error. A pull
+/// request create says its branch was pushed, since the push precedes the run. The
+/// frontend keys on these leads (`NOTHING_EXISTS_DISCLOSURES`,
+/// `BRANCH_PUSHED_DISCLOSURE`); keep in step.
+fn attached_run_failure(
+    out: GhOutput,
+    slug: &str,
+    names: &[String],
+    write: AttachedWrite,
+) -> AppError {
+    let lead = match write {
+        AttachedWrite::Create => "Nothing was created because",
+        AttachedWrite::PrCreate => {
+            "The branch was pushed, but the pull request wasn't created because"
+        }
+        AttachedWrite::Post => "Nothing was posted because",
+        AttachedWrite::PrEdit | AttachedWrite::IssueEdit => return gh_attach_failure(out, slug),
+    };
+    if gh_refused(&out.stderr) || failed_upload_index(&out.stderr, names) != Some(0) {
+        return gh_attach_failure(out, slug);
+    }
+    let mut text = format!("{lead} {} didn't upload. Try again.", names[0]);
+    let detail = out.stderr.trim();
+    if !detail.is_empty() {
+        text.push('\n');
+        text.push_str(detail);
+    }
+    AppError::Gh(text)
+}
+
+/// The read-back body of a partial edit, only when the names it still references are
+/// exactly `failed`: a stale or contradicting read-back seeded into the form would
+/// replace the user's text.
+pub(crate) fn edit_partial_body(
+    readback: Option<&str>,
+    names: &[String],
+    failed: &[String],
+) -> Option<String> {
+    readback
+        .filter(|body| failed_from_body(body, names) == failed)
+        .map(str::to_string)
+}
+
+/// An attached edit's outcome. Posted files are released only on an Ok; every Err
+/// keeps them all for the next save.
+pub(crate) async fn settle_attached_edit(
+    repo_path: &str,
+    slug: &str,
+    out: GhOutput,
+    staged: &StagedRefs,
+    readback: Readback<'_>,
+) -> AppResult<EditOutcome> {
+    let run = classify_gh_edit_run(out.code, &out.stdout_lossy(), &out.stderr, &staged.names);
+    let settled = match &run {
+        GhEditRun::Saved => Ok(EditOutcome::default()),
+        GhEditRun::Failed => Err(gh_attach_failure(out, slug)),
+        GhEditRun::BodyDropped(name) => Err(AppError::Gh(edit_body_dropped_text(
+            name.as_deref(),
+            &out.stderr,
+        ))),
+        GhEditRun::Partial(failed) => {
+            let read = read_back_body(repo_path, slug, readback).await;
+            let body = edit_partial_body(read.as_deref(), &staged.names, failed);
+            Ok(EditOutcome {
+                failed_attachments: failed.clone(),
+                body,
+            })
+        }
+    };
+    release_settled_edit(staged, &run).await;
+    settled
+}
+
+/// Releases what a classified edit posted: every file on `Saved`, all but the failed
+/// ones on `Partial`, and nothing on the arms that settle as an Err.
+async fn release_settled_edit(staged: &StagedRefs, run: &GhEditRun) {
+    match run {
+        GhEditRun::Saved => crate::attachments::release_posted(staged, &[]).await,
+        GhEditRun::Partial(failed) => crate::attachments::release_posted(staged, failed).await,
+        GhEditRun::Failed | GhEditRun::BodyDropped(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+
+    fn names() -> Vec<String> {
+        (1..=3).map(|i| format!("image-{i}.png")).collect()
+    }
+
+    fn out(code: i32, stdout: &str, stderr: &str) -> GhOutput {
+        GhOutput {
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.to_string(),
+            code,
+        }
+    }
+
+    // A session folder gone before the spawn gives the attach sentence, not an OS error.
+    #[tokio::test]
+    async fn a_missing_session_folder_refuses_before_gh_runs() {
+        let base = tempfile::tempdir().unwrap();
+        let staged = StagedRefs {
+            names: names(),
+            dir: base.path().join("gone"),
+        };
+        let repo = base.path().to_string_lossy().into_owned();
+        let r = run_gh_maybe_attached(
+            &repo,
+            "o/r",
+            &["--version"],
+            "text",
+            Some(&staged),
+            AttachedWrite::Post,
+        )
+        .await;
+        let m = match r {
+            Err(AppError::InvalidArgument(m)) => m,
+            Err(e) => panic!("expected the attach sentence, got {e:?}"),
+            Ok(_) => panic!("gh ran in a missing folder"),
+        };
+        assert_eq!(m, "image-1.png is no longer attached. Attach it again.");
+    }
+
+    #[test]
+    fn a_text_write_reads_its_body_from_stdin_last() {
+        let args = ["issue", "comment", "1", "--repo", "o/r"];
+        assert_eq!(
+            gh_write_argv(&args),
+            ["issue", "comment", "1", "--repo", "o/r", "--body-file", "-"]
+        );
+        let names = names();
+        let mut attached = args.to_vec();
+        attached.extend(attach_tail(&names[..1]));
+        let argv = gh_write_argv(&attached);
+        assert_eq!(
+            argv[argv.len() - 4..],
+            ["--attach", "image-1.png", "--body-file", "-"]
+        );
+        assert_eq!(argv.iter().filter(|a| **a == "--body-file").count(), 1);
+    }
+
+    fn flat(body: &str) -> String {
+        body.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// A route hands the text to the choke point, never argv: no `"--body"` literal, and
+    /// `calls` writes through `run_gh_maybe_attached(`.
+    fn route_keeps_text_off_argv(body: &str, calls: usize) -> bool {
+        let flat = flat(body);
+        !flat.contains("\"--body\"") && flat.matches("run_gh_maybe_attached(").count() == calls
+    }
+
+    #[test]
+    fn every_github_text_route_writes_through_the_stdin_choke_point() {
+        let pr = include_str!("pr.rs");
+        let issue = include_str!("issue.rs");
+        let routes = [
+            (pr, "gh_pr_comment", 1),
+            (pr, "gh_pr_edit_attached", 1),
+            (pr, "gh_pr_create_core", 2),
+            (issue, "gh_issue_comment", 1),
+            (issue, "gh_issue_create_attached", 1),
+            (issue, "gh_issue_edit_attached", 1),
+        ];
+        for (source, name, calls) in routes {
+            let body = crate::github::repo_meta::tests::wiring_body(source, name);
+            assert!(route_keeps_text_off_argv(&body, calls), "{name}: {body}");
+            let at = body.find("run_gh_maybe_attached(").unwrap();
+            let leaked = format!("{}\"--body\", &body, {}", &body[..at], &body[at..]);
+            assert!(!route_keeps_text_off_argv(&leaked, calls), "{name}");
+        }
+    }
+
+    /// The create's attach checks and the upstream metadata refusal precede both pushes,
+    /// and each arm writes after its own push.
+    fn create_orders_checks_pushes_and_writes(body: &str) -> bool {
+        let flat = flat(body);
+        let pushes: Vec<usize> = flat.match_indices("&[\"push\", ").map(|(i, _)| i).collect();
+        let writes: Vec<usize> = flat
+            .match_indices("run_gh_maybe_attached(")
+            .map(|(i, _)| i)
+            .collect();
+        let before_first_push = |token: &str| flat.find(token).is_some_and(|i| i < pushes[0]);
+        pushes.len() == 2
+            && writes.len() == 2
+            && before_first_push("gh_attach_checks(")
+            && before_first_push("reject_upstream_create_metadata(")
+            && pushes[0] < writes[0]
+            && writes[0] < pushes[1]
+            && pushes[1] < writes[1]
+    }
+
+    #[test]
+    fn pr_create_checks_before_either_push_and_writes_after_each() {
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("pr.rs"),
+            "gh_pr_create_core",
+        );
+        assert!(create_orders_checks_pushes_and_writes(&body), "{body}");
+        let flat = flat(&body);
+        let check = "gh_attach_checks(";
+        assert_eq!(flat.matches(check).count(), 1, "{flat}");
+        let without = flat.replacen(check, "checks_were_here(", 1);
+        let push = without.find("&[\"push\", ").unwrap() + "&[\"push\", ".len();
+        let moved = format!("{}{check} {}", &without[..push], &without[push..]);
+        assert!(!create_orders_checks_pushes_and_writes(&moved));
+    }
+
+    /// Both arms of the choke point pipe the text through `run_gh_raw_in_dir`, and the
+    /// no-image arm no longer goes through `run_gh(`.
+    fn choke_point_pipes_both_arms(body: &str) -> bool {
+        let flat = flat(body);
+        flat.matches("run_gh_raw_in_dir(").count() == 2
+            && flat.matches("&gh_write_argv(args), body,").count() == 2
+            && !flat.contains("run_gh(")
+    }
+
+    #[test]
+    fn the_choke_point_pipes_the_text_on_both_arms() {
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("pr.rs"),
+            "run_gh_maybe_attached",
+        );
+        assert!(choke_point_pipes_both_arms(&body), "{body}");
+        let plain = "return run_gh(Some(repo_path), args, GH_NETWORK_TIMEOUT).await;";
+        let at = body.find("let Some(s) = staged else {").unwrap();
+        let reverted = format!("{}{plain}{}", &body[..at], &body[at..]);
+        assert!(!choke_point_pipes_both_arms(&reverted));
+    }
+
+    #[test]
+    fn attach_tail_pairs_each_name_in_order() {
+        assert!(attach_tail(&[]).is_empty());
+        let ns = vec!["image-1.png".to_string(), "image-2.png".to_string()];
+        assert_eq!(
+            attach_tail(&ns),
+            ["--attach", "image-1.png", "--attach", "image-2.png"]
+        );
+    }
+
+    // The measured gh 2.103.3 fixtures.
+    #[test]
+    fn classify_reads_the_measured_runs() {
+        let url = "https://github.com/o/r/issues/2#issuecomment-123";
+        let stdout = format!("{url}\n");
+        assert_eq!(last_url_line(&stdout), url);
+        assert_eq!(classify_gh_attach_run(0, &stdout), GhAttachRun::Posted);
+        // stderr for this run: `failed to upload image-2.png: open image-2.png: ...`
+        assert_eq!(classify_gh_attach_run(1, &stdout), GhAttachRun::Partial);
+        // stderr for this run ends `no comment was posted`.
+        assert_eq!(classify_gh_attach_run(1, ""), GhAttachRun::Failed);
+        assert_eq!(classify_gh_attach_run(0, ""), GhAttachRun::Posted);
+    }
+
+    #[test]
+    fn stderr_names_the_first_failed_upload() {
+        let ns = names();
+        assert_eq!(
+            failed_from_stderr(
+                "failed to upload image-2.png: open image-2.png: The system cannot find the file specified.",
+                &ns
+            ),
+            ["image-2.png", "image-3.png"]
+        );
+        assert_eq!(
+            failed_from_stderr(
+                "could not upload C:\\t\\image-2.png: open C:\\t\\image-2.png: x",
+                &ns
+            ),
+            ["image-2.png", "image-3.png"]
+        );
+        assert_eq!(
+            failed_from_stderr("failed to upload other.png: nope", &ns),
+            ns
+        );
+        assert_eq!(failed_from_stderr("something else broke", &ns), ns);
+    }
+
+    #[test]
+    fn body_keeps_only_the_failed_reference() {
+        let body = "![a](https://github.com/user-attachments/assets/x) ![bad alt](image-2.png)";
+        let ns = vec!["image-1.png".to_string(), "image-2.png".to_string()];
+        assert_eq!(failed_from_body(body, &ns), ["image-2.png"]);
+    }
+
+    #[test]
+    fn readback_endpoints() {
+        assert_eq!(
+            comment_id_from_url("https://github.com/o/r/issues/2#issuecomment-123"),
+            Some("123")
+        );
+        assert_eq!(
+            comment_id_from_url("https://github.com/o/r/pull/5#issuecomment-77"),
+            Some("77")
+        );
+        assert_eq!(comment_id_from_url("https://github.com/o/r/issues/2"), None);
+        assert_eq!(
+            readback_endpoint(
+                "o/r",
+                Readback::Comment("https://x/o/r/pull/5#issuecomment-77")
+            ),
+            Some("repos/o/r/issues/comments/77".to_string())
+        );
+        assert_eq!(
+            readback_endpoint("o/r", Readback::Pull(87)),
+            Some("repos/o/r/pulls/87".to_string())
+        );
+        assert_eq!(readback_endpoint("{owner}/x", Readback::Pull(87)), None);
+        assert_eq!(readback_endpoint("", Readback::Pull(87)), None);
+        assert_eq!(readback_endpoint("o/r", Readback::Pull(0)), None);
+    }
+
+    #[test]
+    fn attach_failures_map_to_the_app_sentences() {
+        let e = gh_attach_failure(
+            out(
+                1,
+                "",
+                "attaching files requires write access to the repository",
+            ),
+            "parent/repo",
+        );
+        assert!(matches!(e, AppError::Gh(ref m)
+            if m == "GitHub CLI only attaches images where you have write access, and you don't on parent/repo."));
+        let e = gh_attach_failure(out(1, "", "unsupported authentication type"), "o/r");
+        assert!(matches!(e, AppError::Gh(ref m) if m == crate::attachments::GH_AUTH_TYPE_REFUSAL));
+        let e = gh_attach_failure(
+            out(
+                1,
+                "",
+                "attaching files is not supported on GitHub Enterprise Server\n",
+            ),
+            "o/r",
+        );
+        assert!(matches!(e, AppError::Gh(ref m)
+            if m == "Image attachments need GitHub.com or GitHub Enterprise Cloud."));
+        let e = gh_attach_failure(out(1, "", "  some other error \n"), "o/r");
+        assert!(matches!(e, AppError::Gh(ref m) if m == "some other error"));
+        let e = gh_attach_failure(out(1, "", ""), "o/r");
+        assert!(matches!(e, AppError::Gh(ref m) if m == "gh exited with code 1"));
+    }
+
+    fn gh_message(e: AppError) -> String {
+        match e {
+            AppError::Gh(m) => m,
+            other => panic!("expected a Gh error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_named_failed_upload_on_a_create_leads_with_the_app_sentence() {
+        let stderr = format!("failed to upload image-1.png: {}\r\n", lock(1));
+        let m = gh_message(attached_run_failure(
+            out(1, "", &stderr),
+            "o/r",
+            &names(),
+            AttachedWrite::Create,
+        ));
+        assert_eq!(
+            m,
+            format!(
+                "Nothing was created because image-1.png didn't upload. Try again.\n{}",
+                stderr.trim()
+            )
+        );
+    }
+
+    #[test]
+    fn a_named_failed_upload_on_a_post_says_posted() {
+        let stderr = "could not upload image-1.png: boom\n";
+        let m = gh_message(attached_run_failure(
+            out(1, "", stderr),
+            "o/r",
+            &names(),
+            AttachedWrite::Post,
+        ));
+        assert_eq!(
+            m,
+            "Nothing was posted because image-1.png didn't upload. Try again.\ncould not upload image-1.png: boom"
+        );
+    }
+
+    /// New pull request pushes its branch before gh runs, so its first-image failure
+    /// says the branch was pushed instead of "Nothing was created".
+    #[test]
+    fn a_named_failed_upload_on_a_pr_create_says_the_branch_was_pushed() {
+        let stderr = format!("failed to upload image-1.png: {}\r\n", lock(1));
+        let m = gh_message(attached_run_failure(
+            out(1, "", &stderr),
+            "o/r",
+            &names(),
+            AttachedWrite::PrCreate,
+        ));
+        assert_eq!(
+            m,
+            format!(
+                "The branch was pushed, but the pull request wasn't created because image-1.png didn't upload. Try again.\n{}",
+                stderr.trim()
+            )
+        );
+    }
+
+    #[test]
+    fn a_later_failed_upload_keeps_the_gh_attach_failure_error() {
+        let stderr = format!("failed to upload image-2.png: {}\n", lock(2));
+        for write in [
+            AttachedWrite::Create,
+            AttachedWrite::PrCreate,
+            AttachedWrite::Post,
+        ] {
+            let got = gh_message(attached_run_failure(
+                out(1, "", &stderr),
+                "o/r",
+                &names(),
+                write,
+            ));
+            let want = gh_message(gh_attach_failure(out(1, "", &stderr), "o/r"));
+            assert_eq!(got, want, "{write:?}");
+            assert!(!got.starts_with("Nothing was"), "{got}");
+            assert!(!got.starts_with("The branch was pushed"), "{got}");
+        }
+    }
+
+    /// How often a body passes `AttachedWrite::{kind}`, and any write kind at all.
+    fn write_kind_counts(body: &str, kind: &str) -> (usize, usize) {
+        let all = body.matches("AttachedWrite::").count();
+        let own = body.matches(&format!("AttachedWrite::{kind}")).count();
+        (own, all)
+    }
+
+    /// `name` passes `AttachedWrite::{kind}` exactly `count` times and no other write
+    /// kind, so a swapped variant goes red.
+    fn assert_write_kind(source: &str, name: &str, kind: &str, count: usize) {
+        let body = crate::github::repo_meta::tests::wiring_body(source, name);
+        assert_eq!(
+            write_kind_counts(&body, kind),
+            (count, count),
+            "{name}: {body}"
+        );
+    }
+
+    /// The prefix count tells `PrCreate` from `Create`, so one arm passing the issue
+    /// kind goes red.
+    #[test]
+    fn pr_create_passes_the_pr_create_kind_on_both_arms() {
+        let source = include_str!("pr.rs");
+        assert_write_kind(source, "gh_pr_create_core", "PrCreate", 2);
+        let body = crate::github::repo_meta::tests::wiring_body(source, "gh_pr_create_core");
+        let one_arm = body.replacen("AttachedWrite::PrCreate", "AttachedWrite::Create", 1);
+        assert_ne!(
+            write_kind_counts(&one_arm, "PrCreate"),
+            (2, 2),
+            "the control must flip"
+        );
+    }
+
+    #[test]
+    fn pr_comment_passes_the_post_kind() {
+        assert_write_kind(include_str!("pr.rs"), "gh_pr_comment", "Post", 1);
+    }
+
+    #[test]
+    fn pr_edit_passes_the_edit_kind() {
+        assert_write_kind(include_str!("pr.rs"), "gh_pr_edit_attached", "PrEdit", 1);
+    }
+
+    #[test]
+    fn issue_create_passes_the_create_kind() {
+        let source = include_str!("issue.rs");
+        assert_write_kind(source, "gh_issue_create_attached", "Create", 1);
+    }
+
+    #[test]
+    fn issue_comment_passes_the_post_kind() {
+        assert_write_kind(include_str!("issue.rs"), "gh_issue_comment", "Post", 1);
+    }
+
+    #[test]
+    fn issue_edit_passes_the_edit_kind() {
+        let source = include_str!("issue.rs");
+        assert_write_kind(source, "gh_issue_edit_attached", "IssueEdit", 1);
+    }
+
+    #[test]
+    fn unnamed_or_refused_runs_keep_the_gh_attach_failure_error() {
+        let refused =
+            "attaching files requires write access to the repository\nfailed to upload image-1.png: x\n";
+        let inputs = [
+            (refused, "parent/repo"),
+            ("  some other error \n", "o/r"),
+            ("", "o/r"),
+            ("failed to upload elsewhere.png: x\n", "o/r"),
+        ];
+        for write in [
+            AttachedWrite::Create,
+            AttachedWrite::PrCreate,
+            AttachedWrite::Post,
+        ] {
+            for (stderr, slug) in inputs {
+                let got = gh_message(attached_run_failure(
+                    out(1, "", stderr),
+                    slug,
+                    &names(),
+                    write,
+                ));
+                let want = gh_message(gh_attach_failure(out(1, "", stderr), slug));
+                assert_eq!(got, want, "{write:?} {stderr:?}");
+            }
+        }
+        let got = gh_message(attached_run_failure(
+            out(1, "", refused),
+            "parent/repo",
+            &names(),
+            AttachedWrite::Create,
+        ));
+        assert_eq!(
+            got,
+            "GitHub CLI only attaches images where you have write access, and you don't on parent/repo."
+        );
+    }
+
+    #[test]
+    fn an_edit_keeps_gh_attach_failure_even_for_a_named_upload() {
+        let stderr = format!("failed to upload image-1.png: {}\n", lock(1));
+        for write in [AttachedWrite::PrEdit, AttachedWrite::IssueEdit] {
+            let got = gh_message(attached_run_failure(
+                out(1, "", &stderr),
+                "o/r",
+                &names(),
+                write,
+            ));
+            let want = gh_message(gh_attach_failure(out(1, "", &stderr), "o/r"));
+            assert_eq!(got, want, "{write:?}");
+            assert!(!got.starts_with("Nothing was"), "{got}");
+        }
+    }
+
+    /// Every write kind's timeout says it may have landed, whatever the staging state;
+    /// only a spawn failure with the session folder gone reads as no longer attached.
+    #[test]
+    fn a_write_error_hedges_a_timeout_and_names_a_vanished_folder() {
+        use crate::forge::{write_timed_out, LandedWrite};
+        let kinds = [
+            (AttachedWrite::Create, LandedWrite::Created("issue")),
+            (
+                AttachedWrite::PrCreate,
+                LandedWrite::CreatedAfterPush("pull request"),
+            ),
+            (AttachedWrite::Post, LandedWrite::Posted),
+            (AttachedWrite::PrEdit, LandedWrite::Saved("pull request")),
+            (AttachedWrite::IssueEdit, LandedWrite::Saved("issue")),
+        ];
+        let message = |e: AppError| match e {
+            AppError::WriteTimedOut(m) => m,
+            other => panic!("expected WriteTimedOut, got {other:?}"),
+        };
+        type WriteMap = dyn Fn(AppError, AttachedWrite, Option<&str>, bool) -> AppError;
+        // Whether `map` turns every kind's timeout into its may-have-landed sentence.
+        let hedges = |map: &WriteMap| {
+            kinds.iter().all(|&(write, landed)| {
+                let want = write_timed_out("GitHub", landed, 150).to_string();
+                [Some("image-1.png"), None].into_iter().all(|staged| {
+                    [true, false].into_iter().all(|dir| {
+                        let got = map(AppError::Timeout(150), write, staged, dir);
+                        matches!(&got, AppError::WriteTimedOut(m) if *m == want)
+                    })
+                })
+            })
+        };
+        assert!(hedges(&gh_write_error));
+        // Control: an identity mapper fails the timeout rows.
+        assert!(!hedges(&|e, _, _, _| e), "the control must flip");
+        let created = gh_write_error(AppError::Timeout(150), AttachedWrite::PrCreate, None, true);
+        assert_eq!(
+            message(created),
+            message(write_timed_out(
+                "GitHub",
+                LandedWrite::CreatedAfterPush("pull request"),
+                150
+            ))
+        );
+        let gone = "image-1.png is no longer attached. Attach it again.";
+        for e in [
+            AppError::GhNotFound,
+            AppError::Io(std::io::Error::other("x")),
+        ] {
+            let got = gh_write_error(e, AttachedWrite::Post, Some("image-1.png"), false);
+            assert_eq!(got.to_string(), format!("invalid argument: {gone}"));
+        }
+        let unchanged = [
+            (AppError::GhNotFound, None, false),
+            (AppError::Io(std::io::Error::other("x")), None, false),
+            (AppError::GhNotFound, Some("image-1.png"), true),
+            (AppError::Gh("x".to_string()), Some("image-1.png"), false),
+        ];
+        for (e, staged, dir) in unchanged {
+            let before = format!("{e:?}");
+            let got = gh_write_error(e, AttachedWrite::Create, staged, dir);
+            assert_eq!(format!("{got:?}"), before);
+        }
+    }
+
+    /// Neither arm's run reaches a `?` before `gh_write_error` maps it.
+    #[test]
+    fn the_choke_point_maps_both_arms_run_errors() {
+        let source = include_str!("pr.rs");
+        let body = crate::github::repo_meta::tests::wiring_body(source, "run_gh_maybe_attached");
+        let mapped = |body: &str| {
+            let runs: Vec<usize> = body
+                .match_indices("run_gh_raw_in_dir(")
+                .map(|(i, _)| i)
+                .collect();
+            runs.len() == 2
+                && runs.iter().all(|&at| {
+                    body[at..]
+                        .find("gh_write_error(")
+                        .is_some_and(|map| !body[at..at + map].contains('?'))
+                })
+        };
+        assert!(mapped(&body), "{body}");
+        let bare = body.replacen(".await;", ".await?;", 1);
+        assert_ne!(bare, body);
+        assert!(!mapped(&bare), "the control must flip");
+    }
+
+    /// A pull request create's Err after the push leads with the push fact under kind
+    /// `gh`; a timeout, the first-image refusal and a missing gh keep their own error, and
+    /// every other write kind is unchanged.
+    #[test]
+    fn a_pr_create_error_after_the_push_says_the_branch_was_pushed() {
+        use crate::forge::{write_timed_out, LandedWrite};
+        let wrap = |detail: &str| {
+            format!("The branch was pushed, but creating the pull request failed: {detail}")
+        };
+        let wrapped = |e: AppError| match after_push_error(e, AttachedWrite::PrCreate) {
+            AppError::Gh(m) => m,
+            other => panic!("expected kind gh, got {other:?}"),
+        };
+        assert_eq!(
+            wrapped(AppError::Gh("gh: denied".into())),
+            wrap("gh: denied")
+        );
+        assert_eq!(
+            wrapped(crate::attachments::no_longer_attached("image-1.png")),
+            "The branch was pushed, but creating the pull request failed: image-1.png is no longer attached. Attach it again."
+        );
+        let refusal = crate::attachments::write_access_refusal("o/r");
+        assert_eq!(wrapped(AppError::Gh(refusal.clone())), wrap(&refusal));
+        assert_eq!(
+            wrapped(AppError::Io(std::io::Error::other("x"))),
+            wrap("io error: x")
+        );
+        let git = AppError::Git {
+            code: 128,
+            stderr: "fatal: unable to access".into(),
+        };
+        assert_eq!(wrapped(git), wrap("fatal: unable to access"));
+        // A bare timeout here never came from the create request, so it is no hedge.
+        assert_eq!(
+            wrapped(AppError::Timeout(120)),
+            wrap("git operation timed out after 120s")
+        );
+
+        let first_image = "The branch was pushed, but the pull request wasn't created because image-1.png didn't upload. Try again.\nx";
+        let kept = after_push_error(AppError::Gh(first_image.into()), AttachedWrite::PrCreate);
+        assert!(
+            matches!(&kept, AppError::Gh(m) if m == first_image),
+            "{kept:?}"
+        );
+        let timed_out =
+            || write_timed_out("GitHub", LandedWrite::CreatedAfterPush("pull request"), 150);
+        let kept = after_push_error(timed_out(), AttachedWrite::PrCreate);
+        assert_eq!(format!("{kept:?}"), format!("{:?}", timed_out()));
+        let kept = after_push_error(AppError::GhNotFound, AttachedWrite::PrCreate);
+        assert!(matches!(kept, AppError::GhNotFound), "{kept:?}");
+
+        let others = [
+            AttachedWrite::Create,
+            AttachedWrite::Post,
+            AttachedWrite::PrEdit,
+            AttachedWrite::IssueEdit,
+        ];
+        for write in others {
+            let rows = [
+                AppError::Gh("gh: denied".into()),
+                crate::attachments::no_longer_attached("image-1.png"),
+                AppError::Io(std::io::Error::other("x")),
+                AppError::Git {
+                    code: 128,
+                    stderr: "x".into(),
+                },
+                AppError::Timeout(120),
+                timed_out(),
+            ];
+            for e in rows {
+                let before = format!("{e:?}");
+                assert_eq!(
+                    format!("{:?}", after_push_error(e, write)),
+                    before,
+                    "{write:?}"
+                );
+            }
+        }
+    }
+
+    /// Every Err `run_gh_maybe_attached` returns leaves one block that `after_push_error`
+    /// maps once, so no exit skips the push lead.
+    #[test]
+    fn the_choke_point_maps_every_exit_after_the_push() {
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("pr.rs"),
+            "run_gh_maybe_attached",
+        );
+        let flat = flat(&body);
+        let mapped = |flat: &str| {
+            let Some(map) = flat.find(".await .map_err(|e| after_push_error(e, write))") else {
+                return false;
+            };
+            flat.matches("after_push_error(").count() == 1
+                && flat.find("async {").is_some_and(|block| block < map)
+                && flat[map..]
+                    .trim_end()
+                    .ends_with("after_push_error(e, write))")
+        };
+        assert!(mapped(&flat), "{flat}");
+        let unmapped = flat.replacen(" .map_err(|e| after_push_error(e, write))", "", 1);
+        assert!(!mapped(&unmapped), "the control must flip");
+        let bypass = format!("{flat} fn x() {{ after_push_error(e, write) }}");
+        assert!(!mapped(&bypass), "a second mapper must flip");
+    }
+
+    const PUSH_ARGV: &str = "&[\"push\", \"-u\", \"origin\", &spec],";
+
+    /// Where the push call starting at `push` ends: just past its own `.await?;`.
+    fn after_push_call(flat: &str, push: usize) -> Option<usize> {
+        Some(flat[push..].find(".await?;")? + push + ".await?;".len())
+    }
+
+    /// The two post-push sections of `gh_pr_create_core`: the upstream arm from its push
+    /// call to its `return Ok(PrCreateOutcome`, and the origin arm from its push call to
+    /// the end. The origin arm's pre-push reads sit between the two and are not in either.
+    /// Each section's only `?` is the create's own `result?`, which `run_gh_maybe_attached`
+    /// has already led with the push fact; this guards a future fallible step there, which
+    /// would return its own kind, a `git` one included, without the lead.
+    fn post_push_returns_only_the_create(flat: &str) -> bool {
+        let pushes: Vec<usize> = flat.match_indices(PUSH_ARGV).map(|(i, _)| i).collect();
+        let [upstream, origin] = pushes[..] else {
+            return false;
+        };
+        let sections = after_push_call(flat, upstream).and_then(|start| {
+            let end = flat[start..].find("return Ok(PrCreateOutcome")? + start;
+            let rest = after_push_call(flat, origin)?;
+            (end < origin).then(|| [&flat[start..end], &flat[rest..]])
+        });
+        sections.is_some_and(|sections| {
+            sections
+                .iter()
+                .all(|s| s.matches('?').count() == 1 && s.contains("let out = result?;"))
+        })
+    }
+
+    #[test]
+    fn a_pr_create_returns_nothing_unled_after_either_push() {
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("pr.rs"),
+            "gh_pr_create_core",
+        );
+        let flat = flat(&body);
+        assert!(post_push_returns_only_the_create(&flat), "{flat}");
+        for nth in [0, 1] {
+            let push = flat.match_indices(PUSH_ARGV).nth(nth).unwrap().0;
+            let at = after_push_call(&flat, push).unwrap();
+            let read = format!(
+                "{} repo_base(repo_path).await?;{}",
+                &flat[..at],
+                &flat[at..]
+            );
+            assert!(
+                !post_push_returns_only_the_create(&read),
+                "a read after push {nth} must flip"
+            );
+        }
+    }
+
+    /// Both `gh api` write helpers map their run's timeout to the generic hedge before the
+    /// exit check, once each; deleting either map must flip.
+    #[test]
+    fn the_gh_api_write_helpers_hedge_a_timeout() {
+        let source = include_str!("pr.rs");
+        let map =
+            "crate::forge::timed_out_write(e, \"GitHub\", crate::forge::LandedWrite::Changed)";
+        let holds = |body: &str, run: &str| {
+            body.matches("timed_out_write(").count() == 1
+                && body
+                    .find(run)
+                    .zip(body.find(map))
+                    .is_some_and(|(r, m)| r < m)
+                && body
+                    .find(map)
+                    .zip(body.find("gh_api_write_result("))
+                    .is_some_and(|(m, x)| m < x)
+        };
+        for (name, run) in [
+            ("run_gh_api_write", "run_gh_raw("),
+            ("run_gh_api_write_json", "run_gh_api_json("),
+        ] {
+            let body = crate::github::repo_meta::tests::wiring_body(source, name);
+            assert!(holds(&body, run), "{name}: {body}");
+            assert!(
+                !holds(&body.replace(map, "mapped(e)"), run),
+                "{name}: control"
+            );
+        }
+    }
+
+    /// The REST pull request edit re-leads its timeout with its noun once, after the write
+    /// and after the eviction. Its write helper already maps the timeout under `Changed`,
+    /// and the eviction skips only `GhNotFound`, so it reads either form alike.
+    #[test]
+    fn the_rest_pr_edit_hedges_its_timeout_after_the_eviction() {
+        let body =
+            crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), "gh_pr_edit");
+        let holds = |body: &str| {
+            let Some(map) = body.find("timed_out_write(") else {
+                return false;
+            };
+            body.matches("timed_out_write(").count() == 1
+                && body.find("run_gh_api_write_json(").is_some_and(|w| w < map)
+                && body.find("invalidate_").is_some_and(|e| e < map)
+        };
+        assert!(holds(&body), "{body}");
+        assert!(
+            body.contains("LandedWrite::Saved(\"pull request\")"),
+            "{body}"
+        );
+        let moved = body.replacen("timed_out_write(", "mapped(", 1).replacen(
+            "invalidate_",
+            "timed_out_write(); invalidate_",
+            1,
+        );
+        let deleted = body.replacen("timed_out_write(", "mapped(", 1);
+        assert!(!holds(&moved) && !holds(&deleted), "the controls must flip");
+    }
+
+    #[test]
+    fn partial_failed_prefers_the_readback() {
+        let ns = names();
+        assert_eq!(
+            partial_failed(
+                Some("![x](image-3.png)"),
+                "failed to upload image-1.png: x",
+                &ns
+            ),
+            ["image-3.png"]
+        );
+        assert_eq!(
+            partial_failed(
+                None,
+                "failed to upload image-2.png: open image-2.png: x",
+                &ns
+            ),
+            ["image-2.png", "image-3.png"]
+        );
+        assert_eq!(
+            partial_failed(None, "failed to upload C:/elsewhere/unknown.png: x", &ns),
+            ns
+        );
+    }
+
+    /// The created PR's follow-up result reaches `created_outcome` as it came back: no
+    /// `?`, wrapper or early return, so a failed follow-up is Ok with its cause. Read with
+    /// whitespace removed; the bare `followup` (not `followup_error`) may appear only at
+    /// its binding, its one assignment and as `created_outcome`'s last argument.
+    fn followup_reaches_the_outcome(body: &str) -> bool {
+        let flat: String = body.split_whitespace().collect();
+        let Some(at) = flat.find("followup=run_gh(") else {
+            return false;
+        };
+        let call = &flat[at..];
+        let call = &call[..call.find(';').unwrap_or(call.len())];
+        let outcome = "crate::attachments::created_outcome(PrRef{number,url},staged.as_ref(),\
+                       failed,followup";
+        let passed = [",)", ")"]
+            .iter()
+            .any(|end| flat.contains(&format!("{outcome}{end}")));
+        call.ends_with(".map(drop)")
+            && flat.contains("letmutfollowup=Ok(());")
+            && passed
+            && flat.matches("followup").count() - flat.matches("followup_").count() == 3
+    }
+
+    #[test]
+    fn pr_create_followup_failure_is_a_created_outcome() {
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("pr.rs"),
+            "gh_pr_create_core",
+        );
+        assert!(followup_reaches_the_outcome(&body), "{body}");
+        let outcome = "    Ok(crate::attachments::created_outcome(";
+        for mutated in [
+            body.replacen(".map(drop);", ".map(drop)\n            .map_err(wrap);", 1),
+            body.replacen("        followup,\n    )", "        followup?,\n    )", 1),
+            body.replacen(
+                outcome,
+                &format!("    if followup.is_err() {{\n        return Err(e);\n    }}\n{outcome}"),
+                1,
+            ),
+        ] {
+            assert_ne!(mutated, body);
+            assert!(!followup_reaches_the_outcome(&mutated));
+        }
+    }
+
+    // Clean releases every posted file, partial keeps only the failed ones, and either
+    // Err arm keeps them all for the next save.
+    #[tokio::test]
+    async fn settled_edits_release_exactly_the_posted_files() {
+        use crate::attachments::tests::{entries, fill, private_root, SID};
+        let all = ["image-1.png", "image-2.png", "image-3.png"];
+        let failed = names()[1..].to_vec();
+        let rows = [
+            ("saved", GhEditRun::Saved, &[][..]),
+            ("partial", GhEditRun::Partial(failed), &all[1..]),
+            ("refused", GhEditRun::Failed, &all[..]),
+            ("body dropped", GhEditRun::BodyDropped(None), &all[..]),
+        ];
+        for (label, run, kept) in rows {
+            let root = private_root();
+            let dir = root.path().join(SID);
+            fill(&dir, 3);
+            let staged = StagedRefs {
+                names: names(),
+                dir: dir.clone(),
+            };
+            release_settled_edit(&staged, &run).await;
+            assert_eq!(entries(&dir), kept, "{label}");
+        }
+    }
+
+    /// gh's file-lock stderr detail for `image-N.png`, as measured on Windows.
+    fn lock(n: u8) -> String {
+        format!(
+            "open image-{n}.png: The process cannot access the file because it is being used by another process."
+        )
+    }
+
+    // An edit prints the URL even after dropping the body: only stderr decides.
+    #[test]
+    fn edit_runs_classify_by_stderr_never_by_the_url() {
+        use GhEditRun::{BodyDropped, Failed, Partial, Saved};
+        let ns = names();
+        let from = |k: usize| Partial(ns[k..].to_vec());
+        let first = || BodyDropped(Some("image-1.png".to_string()));
+        let url = "https://github.com/o/r/issues/91\n";
+        let warned = format!("Warning: x\r\n{url}");
+        let row3 = format!("failed to upload image-1.png: {}\r\n", lock(1));
+        let row4 = format!("failed to upload image-2.png: {}\r\n", lock(2));
+        let [refused_1, refused_2, refused_3, refused_path] = [
+            "image-1.png",
+            "image-2.png",
+            "image-3.png",
+            "C:\\t\\image-2.png",
+        ]
+        .map(refused);
+        let rows = [
+            (1, 0, url, "", Saved),
+            (2, 0, "", "", Saved),
+            (3, 1, url, row3.as_str(), first()),
+            (4, 1, url, row4.as_str(), from(1)),
+            (5, 1, url, "failed to upload image-3.png: x", from(2)),
+            (
+                6,
+                1,
+                url,
+                "could not upload C:\\t\\image-2.png: open C:\\t\\image-2.png: x",
+                from(1),
+            ),
+            (
+                7,
+                1,
+                url,
+                "could not upload C:\\t\\image-1.png: rate limited; wait and try again",
+                first(),
+            ),
+            (8, 1, url, "could not upload image-2.png\n", from(1)),
+            (9, 1, url, "failed to upload /tmp/x/image-2.png: x", from(1)),
+            (10, 1, url, "failed to upload other.png: nope", BodyDropped(None)),
+            (11, 1, url, "failed to upload IMAGE-2.PNG: x", BodyDropped(None)),
+            (12, 1, url, "something else broke", BodyDropped(None)),
+            (13, 1, url, "", BodyDropped(None)),
+            (14, 1, warned.as_str(), row4.as_str(), from(1)),
+            (15, 1, "", row3.as_str(), Failed),
+            (
+                16,
+                1,
+                "",
+                "failed to update https://github.com/o/r/issues/91: HTTP 422",
+                Failed,
+            ),
+            // A refusal on a LATER image: gh saved the body with the earlier ones.
+            (
+                17,
+                1,
+                url,
+                "could not upload image-2.png: attaching files requires write access to the repository",
+                from(1),
+            ),
+            (18, 1, url, "unsupported authentication type", Failed),
+            (
+                19,
+                1,
+                url,
+                "attaching files is not supported on GitHub Enterprise Server",
+                Failed,
+            ),
+            // gh's bare form ends at its line, CRLF or not, whatever follows it.
+            (20, 1, url, "could not upload image-2.png\r\nnext: line\r\n", from(1)),
+            (21, 1, url, refused_3.as_str(), from(2)),
+            (22, 1, url, refused_path.as_str(), from(1)),
+            // The first image refused keeps the mapped sentence: the body was dropped.
+            (23, 1, url, refused_1.as_str(), Failed),
+            (24, 1, "", refused_2.as_str(), Failed),
+        ];
+        for (row, code, stdout, stderr, want) in &rows {
+            assert_eq!(
+                &classify_gh_edit_run(*code, stdout, stderr, &ns),
+                want,
+                "T1 row {row}"
+            );
+        }
+        // Control: the refusal marker checked before the named file reads row 17 as
+        // Failed, so the order above is what turns it partial.
+        let marker_first = |code: i32, stdout: &str, stderr: &str| {
+            if code != 0 && gh_refused(stderr) {
+                Failed
+            } else {
+                classify_gh_edit_run(code, stdout, stderr, &ns)
+            }
+        };
+        let (row, code, stdout, stderr, want) = &rows[16];
+        assert_eq!(*row, 17);
+        assert_ne!(&marker_first(*code, stdout, stderr), want, "row 17 control");
+    }
+
+    /// gh's per-upload write-access refusal for `path`.
+    fn refused(path: &str) -> String {
+        format!("could not upload {path}: attaching files requires write access to the repository")
+    }
+
+    #[test]
+    fn body_dropped_text_leads_with_the_contract_sentence() {
+        let row3 = format!("failed to upload image-1.png: {}", lock(1));
+        assert_eq!(
+            edit_body_dropped_text(Some("image-1.png"), &format!("{row3}\n")),
+            format!(
+                "The description wasn't saved because image-1.png didn't upload. Your other changes were saved. Save again to retry.\n{row3}"
+            )
+        );
+        let generic = "The description wasn't saved because an image didn't upload. Your other changes were saved. Save again to retry.";
+        assert_eq!(
+            edit_body_dropped_text(None, "something else broke\n"),
+            format!("{generic}\nsomething else broke")
+        );
+        for blank in ["", " \r\n "] {
+            assert_eq!(edit_body_dropped_text(None, blank), generic);
+        }
+    }
+
+    #[test]
+    fn partial_body_is_kept_only_when_it_agrees_with_stderr() {
+        let ns = names();
+        let failed = &ns[1..];
+        let agreeing =
+            "![a](https://github.com/user-attachments/assets/x) ![b](image-2.png) ![c](image-3.png)";
+        assert_eq!(edit_partial_body(None, &ns, failed), None);
+        assert_eq!(
+            edit_partial_body(Some(agreeing), &ns, failed),
+            Some(agreeing.to_string())
+        );
+        for disagreeing in [
+            "the old description",
+            "![a](image-1.png) ![b](image-2.png) ![c](image-3.png)",
+            "![a](https://github.com/user-attachments/assets/x) ![b](image-2.png)",
+        ] {
+            assert_eq!(
+                edit_partial_body(Some(disagreeing), &ns, failed),
+                None,
+                "{disagreeing}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_upload_index_reads_the_path_up_to_its_line_end() {
+        let ns = names();
+        let row3 = format!("failed to upload image-1.png: {}\r\n", lock(1));
+        let row4 = format!("failed to upload image-2.png: {}\r\n", lock(2));
+        assert_eq!(failed_upload_index(&row3, &ns), Some(0));
+        assert_eq!(failed_upload_index(&row4, &ns), Some(1));
+        assert_eq!(failed_upload_index("something else broke", &ns), None);
+        // The comment and PR-create fallback reads gh's bare form, which has no colon.
+        for bare in [
+            "could not upload image-2.png\n",
+            "could not upload image-2.png\r\nnext: line\r\n",
+        ] {
+            assert_eq!(
+                failed_from_stderr(bare, &ns),
+                ["image-2.png", "image-3.png"],
+                "{bare:?}"
+            );
+            assert_eq!(
+                partial_failed(None, bare, &ns),
+                ["image-2.png", "image-3.png"],
+                "{bare:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_readback_endpoints() {
+        assert_eq!(
+            readback_endpoint("o/r", Readback::Issue(91)),
+            Some("repos/o/r/issues/91".to_string())
+        );
+        assert_eq!(readback_endpoint("o/r", Readback::Issue(0)), None);
+        assert_eq!(readback_endpoint("{owner}/x", Readback::Issue(91)), None);
+    }
+
+    /// An issue create classifies like the other creates: a printed URL means it exists.
+    #[test]
+    fn issue_create_runs_classify_and_scrape_like_other_creates() {
+        let url = "https://github.com/o/r/issues/91\n";
+        assert_eq!(classify_gh_attach_run(0, url), GhAttachRun::Posted);
+        assert_eq!(classify_gh_attach_run(1, url), GhAttachRun::Partial);
+        assert_eq!(classify_gh_attach_run(1, ""), GhAttachRun::Failed);
+        assert_eq!(
+            scrape_pr_ref(url),
+            (91, "https://github.com/o/r/issues/91".to_string())
+        );
+    }
+
+    #[test]
+    fn pr_edit_attach_argv_sends_the_trimmed_title_and_base_only_when_given() {
+        let ns = vec!["image-1.png".to_string()];
+        let tail = ["--attach", "image-1.png"];
+        let lead = |title| ["pr", "edit", "5", "--repo", "o/r", "--title", title];
+        let args = pr_edit_attach_args("5", "o/r", "  Title \n", None, &ns);
+        assert_eq!(args, [&lead("Title")[..], &tail[..]].concat());
+        let no_base = args;
+        let args = pr_edit_attach_args("5", "o/r", "Title", Some("main"), &ns);
+        assert_eq!(
+            args,
+            [&lead("Title")[..], &["--base", "main"][..], &tail[..]].concat()
+        );
+        for flag in [
+            "--assignee",
+            "--milestone",
+            "--type",
+            "--add-label",
+            "--body",
+            "--body-file",
+        ] {
+            assert!(!args.contains(&flag), "{flag}");
+            assert!(!no_base.contains(&flag), "{flag}");
+        }
+    }
+
+    /// The stack memo is evicted after the attempt and before its error propagates.
+    fn evicts_after_the_attempt(body: &str) -> bool {
+        let marker = "invalidate_stack_memo_after(&slug, &result);";
+        body.contains("let result = run_gh_maybe_attached(")
+            && body.find(marker).is_some_and(|at| {
+                body[..at].trim_end().ends_with(".await;")
+                    && body[at..].contains("let out = result?;")
+            })
+    }
+
+    #[test]
+    fn pr_edit_attached_evicts_the_stack_memo_after_the_attempt() {
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("pr.rs"),
+            "gh_pr_edit_attached",
+        );
+        assert!(evicts_after_the_attempt(&body), "{body}");
+        let mutated = body.replacen("    invalidate_stack_memo_after(&slug, &result);\n", "", 1);
+        assert_ne!(mutated, body);
+        assert!(!evicts_after_the_attempt(&mutated));
+    }
+
+    /// The edit routes never reach the create-side read-back-first heuristics, which
+    /// would read a dropped body's old description as "everything posted".
+    fn avoids_create_heuristics(body: &str) -> bool {
+        !body.contains("attach_failed_after(") && !body.contains("partial_failed(")
+    }
+
+    #[test]
+    fn attached_pr_edits_settle_through_the_edit_classifier() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let source = include_str!("pr.rs");
+        let settle = wiring_body(source, "settle_attached_edit");
+        assert!(settle.contains("classify_gh_edit_run("), "{settle}");
+        let edit = wiring_body(source, "gh_pr_edit_attached");
+        assert!(edit.contains("settle_attached_edit("), "{edit}");
+        for body in [settle, edit] {
+            assert!(avoids_create_heuristics(&body), "{body}");
+            let mutated = format!("{body}\n    attach_failed_after(x);");
+            assert!(!avoids_create_heuristics(&mutated));
+        }
+    }
+
+    const DROPPED_MARKER: &str = "Your other changes were saved";
+
+    /// The files holding the body-dropped marker anywhere but its one builder and this
+    /// test module; the frontend reads the marker as "the title and base were saved".
+    fn stray_marker_files(files: &[(String, String)]) -> Vec<String> {
+        use crate::github::repo_meta::tests::wiring_body;
+        let stray = |path: &str, text: &str| {
+            let text = text.replace("\r\n", "\n");
+            if !path.ends_with("github/pr.rs") {
+                return text.contains(DROPPED_MARKER);
+            }
+            let start = text.find("mod attach_tests {").unwrap_or(text.len());
+            let end = text[start..]
+                .find("\n}\n")
+                .map_or(text.len(), |e| start + e);
+            let outside = text[..start].matches(DROPPED_MARKER).count()
+                + text[end..].matches(DROPPED_MARKER).count();
+            let builder = wiring_body(&text, "edit_body_dropped_text");
+            outside != 1 || builder.matches(DROPPED_MARKER).count() != 1
+        };
+        files
+            .iter()
+            .filter(|(path, text)| stray(path, text))
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_body_dropped_marker_lives_only_in_its_builder() {
+        use crate::github::repo_meta::tests::rust_sources;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_sources(&root, &mut files);
+        assert!(files.iter().any(|(p, _)| p.ends_with("github/pr.rs")));
+        assert!(files.iter().any(|(p, _)| p.ends_with("forge/mod.rs")));
+        assert!(
+            stray_marker_files(&files).is_empty(),
+            "{:?}",
+            stray_marker_files(&files)
+        );
+        let copy = format!("const T: &str = \"{DROPPED_MARKER}\";\n");
+        let mut elsewhere = files.clone();
+        elsewhere.push(("src/x.rs".to_string(), copy.clone()));
+        assert_eq!(stray_marker_files(&elsewhere), ["src/x.rs"]);
+        let mut twice = files.clone();
+        let pr = twice
+            .iter_mut()
+            .find(|(p, _)| p.ends_with("github/pr.rs"))
+            .unwrap();
+        pr.1 = format!("{copy}{}", pr.1);
+        assert_eq!(stray_marker_files(&twice).len(), 1);
+    }
+}
+
 /// The outcome of a successful merge — the merge was accepted; `cleanup_warning`
 /// carries a human-readable caveat about what did NOT happen afterwards. Two
 /// causes, both GitHub-only by construction (GitLab and Bitbucket fold deletion
 /// into the atomic merge server-side): the post-merge remote head-branch cleanup
-/// failed, or a stacked merge was handed to a merge QUEUE, where the PR hasn't
-/// landed yet and cleanup is deliberately skipped. A merge *failure* is still an
-/// `Err`, never an outcome with a warning.
+/// failed, or the merge was handed to a merge QUEUE (or, with cleanup asked for, GitHub
+/// didn't report it merged in time), where cleanup is deliberately skipped. A merge
+/// *failure* is still an `Err`, never an outcome with a warning.
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PrMergeOutcome {
@@ -1051,11 +2837,15 @@ pub struct PrMergeOutcome {
     /// or the merge is queued and the branch was left alone); `msg` always states
     /// what did happen. `None` — merged and cleaned up cleanly.
     pub cleanup_warning: Option<String>,
-    /// The merge was handed to a merge QUEUE and has not landed yet. State, not
+    /// The merge was handed to a merge QUEUE, or GitHub hadn't reported it merged
+    /// when the head-branch cleanup gave up waiting, so it can't count as landed. State, not
     /// prose: `cleanup_warning` carries the human detail, but a programmatic caller
     /// (the MCP merge tool, the frontend) must branch on this rather than parse a
     /// message — and must not treat the PR as merged or its branch as deleted.
     pub queued: bool,
+    /// The merge went through GitHub's stack path (merge-async), which merges or queues
+    /// the layers below it too; false on every other path and forge.
+    pub stacked: bool,
 }
 
 /// Drops the trailing ` (<path>)` go-gh appends to a GraphQL error message — the
@@ -1104,6 +2894,11 @@ fn classify_gh_merge_refusal(stderr: &str) -> Option<String> {
     const GRAPHQL: &str = "GraphQL: ";
     for line in stderr.lines() {
         let line = line.trim();
+        // pflag's refusal of the one flag that sets the floor for an edited merge; the
+        // whole line must match, so cobra's usage echo can't.
+        if line == "unknown flag: --match-head-commit" {
+            return Some(GH_TOO_OLD_FOR_MESSAGE.to_string());
+        }
         if line.contains("is not mergeable: the base branch policy prohibits the merge") {
             return Some(
                 "GitHub is blocking this merge — branch protections aren't satisfied yet."
@@ -1120,6 +2915,11 @@ fn classify_gh_merge_refusal(stderr: &str) -> Option<String> {
                 "The branch has conflicts with its base — resolve them, then merge.".to_string(),
             );
         }
+        // GitHub's refusal of a `--match-head-commit` that no longer names the head.
+        // `Base branch was modified` is a different refusal and keeps GitHub's words.
+        if line.contains("Head branch was modified") {
+            return Some(HEAD_MOVED_REFUSAL.to_string());
+        }
         if let Some(idx) = line.find(GRAPHQL) {
             let msg = strip_graphql_path(&line[idx + GRAPHQL.len()..]);
             if !msg.is_empty() {
@@ -1130,9 +2930,86 @@ fn classify_gh_merge_refusal(stderr: &str) -> Option<String> {
     None
 }
 
+/// A stack member merges through merge-async, which can land several PRs, so a custom
+/// message is refused there rather than dropped.
+fn stacked_message_refusal(
+    stacked: bool,
+    message: Option<&crate::forge::MergeMessage>,
+) -> AppResult<()> {
+    if stacked && message.is_some() {
+        return Err(AppError::InvalidArgument(
+            "A stacked pull request merges through its stack and can land several pull requests, so it can't take a custom commit message. Merge it without one."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The body gh reads from stdin (`--body-file -`); empty without a message.
+fn gh_merge_stdin(message: Option<&crate::forge::MergeMessage>) -> String {
+    message
+        .map(|m| crate::forge::normalize_merge_body(&m.body))
+        .unwrap_or_default()
+}
+
+const HEAD_MOVED_REFUSAL: &str = "This pull request got new commits after its commit message was loaded, so nothing was merged. Check the message and merge again.";
+const ALREADY_MERGED_REFUSAL: &str =
+    "This pull request was already merged, so your edited message wasn't used.";
+const GH_TOO_OLD_FOR_MESSAGE: &str = "Merging with an edited message needs GitHub CLI 2.13 or newer, so nothing was merged. Update gh, then merge again.";
+
+/// Whether an exit-0 `gh pr merge` that sent a message reported the pull request as
+/// merged before this call, which then used no message: a stderr line whose text before
+/// its first `Pull request ` holds nothing alphanumeric (gh's icon, never an echoed
+/// `--subject` argument) and that ends with `#<number> was already merged`.
+/// The number alone identifies it: gh prints the slug as it resolved it, which need not
+/// match ours letter for letter.
+fn merged_before_with_message(message_sent: bool, number: u64, stderr: &str) -> bool {
+    let tail = format!("#{number} was already merged");
+    let bare_lead = |lead: &str| !lead.chars().any(char::is_alphanumeric);
+    message_sent
+        && stderr.lines().any(|line| {
+            let line = line.trim_end();
+            let lead = line.split_once("Pull request ").map(|(lead, _)| lead);
+            lead.is_some_and(bare_lead) && line.ends_with(&tail)
+        })
+}
+
+/// A full GitHub commit id. GitHub refuses a shorter `expectedHeadOid` even when it
+/// names the head, so nothing else may be sent as one.
+pub(crate) fn is_github_head_oid(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The whole `gh pr merge` request: argv and stdin. The title rides argv as ONE
+/// `--subject=` element (gh has no file flag for it, and the `=` form keeps a leading
+/// `-` from parsing as a flag); the body always rides stdin, a blank one included.
+/// A message always binds to its head through `--match-head-commit`, so one without a
+/// full head id is refused; without a message the argv is exactly `base`.
+fn gh_merge_request(
+    base: &[&str],
+    message: Option<&crate::forge::MergeMessage>,
+    sha: Option<&str>,
+) -> AppResult<(Vec<String>, String)> {
+    let mut argv: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+    if let Some(m) = message {
+        let Some(sha) = sha.filter(|s| is_github_head_oid(s)) else {
+            return Err(crate::forge::unbound_message_refusal("pull request"));
+        };
+        argv.push("--match-head-commit".to_string());
+        argv.push(sha.to_string());
+        argv.push(format!("--subject={}", m.title.trim()));
+        argv.push("--body-file".to_string());
+        argv.push("-".to_string());
+    }
+    Ok((argv, gh_merge_stdin(message)))
+}
+
 /// Merges the PR with the given strategy ("merge"/"squash"/"rebase"). With
 /// `delete_branch`, only the *remote* head branch is removed — local branch and
-/// HEAD are untouched.
+/// HEAD are untouched. Each message in `messages` already passed the shape checks;
+/// the slot is chosen here, after this function's own strategy check. A message
+/// travels with `sha`, a full head id; without a message `sha` is not sent (see
+/// [`gh_merge_request`]).
 ///
 /// Deliberately NOT `gh pr merge --delete-branch`: that also deletes the LOCAL
 /// branch and moves HEAD to the default branch, diverging from GitLab/Bitbucket
@@ -1141,15 +3018,18 @@ fn classify_gh_merge_refusal(stderr: &str) -> Option<String> {
 ///
 /// Merge failure = `Err`. A successful [`PrMergeOutcome`] covers two non-clean
 /// endings, both carrying `cleanup_warning` and neither an error: the merge landed
-/// but branch cleanup failed, or a stacked merge was handed to a merge QUEUE and
-/// hasn't landed (`queued`), in which case cleanup is deliberately skipped —
-/// deleting the head branch would break the merge the queue still holds.
+/// but branch cleanup failed, or the merge isn't confirmed landed (`queued`), in which
+/// case cleanup is deliberately skipped — deleting the head branch of an open pull
+/// request closes it and drops it from the queue. A plain `gh pr merge` exits 0 after
+/// only enqueuing, so the plain path deletes only once GitHub reports the PR merged.
 pub async fn gh_pr_merge(
     repo_path: String,
     number: u64,
     strategy: String,
     delete_branch: bool,
+    sha: Option<String>,
     lens: Option<String>,
+    messages: crate::forge::MergeMessages,
 ) -> AppResult<PrMergeOutcome> {
     let n = number.to_string();
     let method = match strategy.as_str() {
@@ -1162,24 +3042,58 @@ pub async fn gh_pr_merge(
             )));
         }
     };
-    let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
+    let message = crate::forge::single_commit_message(&strategy, &["rebase"], messages)?;
+    // Every gh call of the merge, its confirm read and its cleanup runs on this one target,
+    // built from one read of each remote URL, so an origin edit mid-merge can't pair a slug
+    // with another URL's host. The upstream lens rides the origin host (see
+    // `gh_host_for_repo`).
+    let remote = crate::github::lens_remote(lens.as_deref())?;
+    let url = crate::git::remote::git_remote_url(repo_path.clone(), remote.to_string()).await?;
+    let slug = crate::github::slug_from_remote_url(remote, &url)?;
+    let origin_url = if remote == "origin" {
+        Some(url)
+    } else {
+        crate::git::remote::git_remote_url(repo_path.clone(), "origin".to_string())
+            .await
+            .ok()
+    };
+    let target = GhTarget {
+        host: match origin_url {
+            Some(origin_url) => crate::github::runner::gh_host_for_url(&origin_url).await,
+            None => None,
+        },
+        slug: slug.clone(),
+    };
     let outcome = async {
-        // A stack member rejects BOTH `gh pr merge` and the plain REST merge endpoint;
-        // GitHub requires its asynchronous merge API there. The probe is best-effort —
-        // when it can't tell, the legacy path runs and GitHub's own refusal is the
-        // backstop. Merging a member also merges every unmerged layer below it.
-        let queued = if gh_pr_is_stacked(&repo_path, &slug, number).await {
-            gh_pr_merge_async(&repo_path, &slug, number, &strategy).await?
-                == StackedMergeResult::Queued
+        // One read decides the state guard and the stack route: a failed read refuses
+        // the merge, and an inconclusive `stack` in a readable body takes the legacy path.
+        // A stack member rejects both `gh pr merge` and the plain REST merge endpoint, and
+        // merging one also merges every unmerged layer below it.
+        let stacked_probe = gh_merge_precheck(&repo_path, &target, number).await?;
+        let mut queue_named = false;
+        let mut stack_merged = None;
+        let (queued, stacked) = if stacked_probe {
+            stacked_message_refusal(true, message.as_ref())?;
+            let result = gh_pr_merge_async(&repo_path, &target, number, &strategy).await?;
+            let queued = result == StackedMergeResult::Queued;
+            stack_merged = MergedPull::from_stack_merged(&target, number, result);
+            (queued, true)
         } else {
-            let result = run_gh_raw(
-                Some(&repo_path),
+            let (argv, stdin) = gh_merge_request(
                 &["pr", "merge", &n, method, "--repo", &slug],
-                GH_NETWORK_TIMEOUT,
-            )
-            .await;
+                message.as_ref(),
+                sha.as_deref(),
+            )?;
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let host = target.host.as_deref();
+            let result =
+                run_gh_input_raw_on_host(Some(&repo_path), host, &argv, &stdin, GH_NETWORK_TIMEOUT)
+                    .await;
             invalidate_repo_meta_after(&slug, &result);
             invalidate_stack_memo_after(&slug, &result);
+            let result = result.map_err(|e| {
+                crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+            });
             let out = result?;
             if out.code != 0 {
                 // Raw rather than `run_gh` only so the refusal can be reworded: gh's own
@@ -1192,28 +3106,52 @@ pub async fn gh_pr_merge(
                     None => raw.to_string(),
                 }));
             }
-            false
+            // gh 2.103.3 exits 0 for a pull request merged before this call, matching head
+            // or not, saying only `! Pull request <slug>#<n> was already merged` on stderr.
+            if merged_before_with_message(message.is_some(), number, &out.stderr) {
+                return Err(AppError::Gh(ALREADY_MERGED_REFUSAL.to_string()));
+            }
+            queue_named = gh_names_merge_queue(number, &out.stderr);
+            (false, false)
         };
         // Merge accepted: from here a cleanup failure is a warning on success, never an error.
-        let cleanup_warning = if queued {
-            // A queued merge has NOT landed — deleting the head branch now would break
-            // the merge the queue is still holding. Skip cleanup and disclose it.
-            Some(if delete_branch {
-                format!("Merging #{number} was queued on GitHub and will land when the queue completes. The remote branch was left in place for the queue.")
-            } else {
-                format!("Merging #{number} was queued on GitHub and will land when the queue completes.")
-            })
-        } else if delete_branch {
-            gh_delete_remote_head_branch(&repo_path, number, lens.as_deref())
-                .await
-                .err()
-                .map(|e| e.to_string())
-        } else {
-            None
+        // Only a merged witness reaches the delete; without one the branch stays and the
+        // merge reads as not landed.
+        let delete_head = async |merged: Option<MergedPull>| match merged {
+            Some(merged) => {
+                let deleted = gh_delete_remote_head_branch(&repo_path, &merged).await;
+                (deleted.err().map(|e| e.to_string()), false)
+            }
+            None => (Some(format!("GitHub accepted the merge of #{number} but hasn't reported it merged yet, so the remote branch was left in place. It may be waiting in a merge queue.")), true),
         };
+        let (cleanup_warning, not_landed) =
+            match merge_cleanup(queued, queue_named, stacked, delete_branch) {
+                MergeCleanup::Nothing => (None, false),
+                MergeCleanup::Notice(notice) => {
+                    let warning = match (notice, delete_branch) {
+                        // gh's queue lines also cover auto-merge armed while checks are
+                        // pending, so this can't claim the PR is in the queue yet.
+                        (QueueNotice::QueueNamed, true) => format!("GitHub took the merge of #{number} for its merge queue or will merge it once its requirements pass, so the remote branch was left in place."),
+                        (QueueNotice::QueueNamed, false) => format!("GitHub took the merge of #{number} for its merge queue or will merge it once its requirements pass."),
+                        // A queued merge has NOT landed — deleting the head branch now would
+                        // break the merge the queue is still holding.
+                        (QueueNotice::StackQueued, true) => format!("Merging #{number} was queued on GitHub and will land when the queue completes. The remote branch was left in place for the queue."),
+                        (QueueNotice::StackQueued, false) => format!("Merging #{number} was queued on GitHub and will land when the queue completes."),
+                    };
+                    (Some(warning), true)
+                }
+                MergeCleanup::DeleteConfirmed => delete_head(stack_merged).await,
+                MergeCleanup::ConfirmThenDelete => {
+                    let merged =
+                        gh_reports_merged_within(&repo_path, &target, number, &MERGE_CONFIRM_DELAYS)
+                            .await;
+                    delete_head(merged).await
+                }
+            };
         Ok(PrMergeOutcome {
             cleanup_warning,
-            queued,
+            queued: not_landed,
+            stacked,
         })
     }
     .await;
@@ -1222,20 +3160,326 @@ pub async fn gh_pr_merge(
     outcome
 }
 
-/// Whether the PR is a stack member — the same `pull_stack_ref` reading the detail
-/// view uses, so the merge path can never cascade a stack the detail view didn't
-/// show. `false` on ANY failure (network, a host without stacks, an unparseable or
-/// incomplete `stack` object): the legacy merge path then runs, and GitHub rejects
-/// a stacked merge there with its own actionable error.
-async fn gh_pr_is_stacked(repo_path: &str, slug: &str, number: u64) -> bool {
-    let endpoint = format!("repos/{slug}/pulls/{number}");
-    let Ok(out) = run_gh_raw(Some(repo_path), &["api", &endpoint], GH_TIMEOUT).await else {
-        return false;
-    };
-    if out.code != 0 {
-        return false;
+/// The repository one merge's gh calls target: `host` is the `GH_HOST` pin (`None` sends
+/// none) and `slug` the base repository, both resolved once by [`gh_pr_merge`].
+#[derive(Clone, Debug, PartialEq)]
+struct GhTarget {
+    host: Option<String>,
+    slug: String,
+}
+
+/// What a merge does after GitHub accepted it, decided before any confirm read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MergeCleanup {
+    Nothing,
+    /// The merge hasn't landed: the branch stays and a notice says why.
+    Notice(QueueNotice),
+    /// Delete the head once GitHub reports the pull request merged.
+    ConfirmThenDelete,
+    /// Delete the head now: a stack `Merged` result already confirmed the merge.
+    DeleteConfirmed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum QueueNotice {
+    /// gh named a merge queue (or auto-merge armed) on the plain path.
+    QueueNamed,
+    /// GitHub's async merge answered `enqueued`.
+    StackQueued,
+}
+
+/// Total over every input: a queue flag wins over all else, since deleting the head of an
+/// open pull request closes it and drops it from the queue. A plain `gh pr merge` exits 0
+/// after only enqueuing, so its exit alone never proves the merge landed.
+fn merge_cleanup(
+    queued: bool,
+    queue_named: bool,
+    stacked: bool,
+    delete_branch: bool,
+) -> MergeCleanup {
+    if queue_named {
+        MergeCleanup::Notice(QueueNotice::QueueNamed)
+    } else if queued {
+        MergeCleanup::Notice(QueueNotice::StackQueued)
+    } else if !delete_branch {
+        MergeCleanup::Nothing
+    } else if stacked {
+        MergeCleanup::DeleteConfirmed
+    } else {
+        MergeCleanup::ConfirmThenDelete
     }
-    pull_stack_ref(&out.stdout_lossy()).is_some()
+}
+
+/// The witness the head delete takes: its fields are private to this module, so only a
+/// read GitHub answered merged or a stack `Merged` result can mint one.
+mod merged_pull {
+    use super::{pull_reports_merged, GhTarget, StackedMergeResult};
+
+    #[derive(Debug)]
+    pub(super) struct MergedPull {
+        target: GhTarget,
+        number: u64,
+    }
+
+    impl MergedPull {
+        pub(super) fn from_merged_read(
+            target: &GhTarget,
+            number: u64,
+            body: &[u8],
+        ) -> Option<Self> {
+            (pull_reports_merged(body) == Some(true)).then(|| Self {
+                target: target.clone(),
+                number,
+            })
+        }
+
+        pub(super) fn from_stack_merged(
+            target: &GhTarget,
+            number: u64,
+            result: StackedMergeResult,
+        ) -> Option<Self> {
+            (result == StackedMergeResult::Merged).then(|| Self {
+                target: target.clone(),
+                number,
+            })
+        }
+
+        pub(super) fn target(&self) -> &GhTarget {
+            &self.target
+        }
+
+        pub(super) fn number(&self) -> u64 {
+            self.number
+        }
+    }
+}
+use merged_pull::MergedPull;
+
+/// The waits before each read of [`gh_reports_merged_within`]: GitHub was measured
+/// reporting a pull request merged about 3 s after its merge call returned, so the
+/// reads land at roughly 0, 1, 3 and 6 s.
+const MERGE_CONFIRM_DELAYS: [std::time::Duration; 4] = [
+    std::time::Duration::ZERO,
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(3),
+];
+/// Each confirm read's own budget, short so a hung read can't hold the merge's answer.
+const MERGE_CONFIRM_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether gh's stderr says the merge went to a merge queue (gh 2.103.3,
+/// `pkg/cmd/pr/merge/merge.go`): `warnf` prints, terminal or not, `! The merge strategy
+/// for <base> is set by the merge queue` whenever a strategy flag meets a queue, and
+/// `! Pull request <slug>#<n> is already queued to merge` before exiting 0. Its
+/// "will be added to the merge queue" line goes through `infof`, which is silent
+/// without a terminal, so it is never matched.
+fn gh_names_merge_queue(number: u64, stderr: &str) -> bool {
+    let already = format!("#{number} is already queued to merge");
+    let bare_lead = |lead: &str| !lead.chars().any(char::is_alphanumeric);
+    stderr.lines().any(|line| {
+        let line = line.trim_end();
+        let led = |anchor: &str| {
+            line.split_once(anchor)
+                .is_some_and(|(lead, _)| bare_lead(lead))
+        };
+        (led("The merge strategy for ") && line.ends_with(" is set by the merge queue"))
+            || (led("Pull request ") && line.ends_with(&already))
+    })
+}
+
+/// Reads the pull request on `target` after each wait in `delays` until GitHub reports it
+/// merged. `None` when no read did: a failed or unreadable read counts as not merged, so
+/// the caller leaves the head branch alone.
+async fn gh_reports_merged_within(
+    repo_path: &str,
+    target: &GhTarget,
+    number: u64,
+    delays: &[std::time::Duration],
+) -> Option<MergedPull> {
+    let endpoint = format!("repos/{}/pulls/{number}", target.slug);
+    let endpoint = endpoint.as_str();
+    let host = target.host.as_deref();
+    merged_within(target, number, delays, move || async move {
+        run_gh_raw_on_host(
+            Some(repo_path),
+            host,
+            &["api", endpoint],
+            MERGE_CONFIRM_READ_TIMEOUT,
+        )
+        .await
+    })
+    .await
+}
+
+async fn merged_within<F, Fut>(
+    target: &GhTarget,
+    number: u64,
+    delays: &[std::time::Duration],
+    mut read: F,
+) -> Option<MergedPull>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = AppResult<GhOutput>>,
+{
+    for delay in delays {
+        if !delay.is_zero() {
+            tokio::time::sleep(*delay).await;
+        }
+        let merged = read()
+            .await
+            .ok()
+            .filter(|out| out.code == 0)
+            .and_then(|out| MergedPull::from_merged_read(target, number, &out.stdout));
+        if merged.is_some() {
+            return merged;
+        }
+    }
+    None
+}
+
+/// Whether a `repos/{slug}/pulls/{n}` body reports the pull request merged; `None` when
+/// it isn't a JSON object (strict UTF-8, like the merge's precheck).
+fn pull_reports_merged(body: &[u8]) -> Option<bool> {
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(value) if value.is_object() => Some(pull_value_reports_merged(&value)),
+        _ => None,
+    }
+}
+
+/// A true `merged` or a non-blank `merged_at` string means merged, whatever `state` says.
+fn pull_value_reports_merged(value: &serde_json::Value) -> bool {
+    value.get("merged").and_then(serde_json::Value::as_bool) == Some(true)
+        || value
+            .get("merged_at")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|at| !at.trim().is_empty())
+}
+
+pub(crate) const GH_CLOSED_REFUSAL: &str = "This pull request was closed on GitHub, so nothing was merged. Reopen it if you still want to merge it.";
+const GH_MERGED_REFUSAL: &str =
+    "This pull request was already merged on GitHub, so there was nothing left to merge.";
+const GH_UNREACHABLE_LEAD: &str = "Couldn't reach GitHub to confirm this pull request is still open, so nothing was merged. Try again.";
+const GH_UNCONFIRMED_LEAD: &str =
+    "Couldn't confirm this pull request is still open on GitHub, so nothing was merged. Try again.";
+
+/// The merge's one read of the pull request, before anything is sent: `Ok(stacked)`
+/// for an open (or unknown-state) one. Stack membership is read at merge time through
+/// `pull_stack_ref_value`, the same parser the detail view uses.
+async fn gh_merge_precheck(repo_path: &str, target: &GhTarget, number: u64) -> AppResult<bool> {
+    let endpoint = format!("repos/{}/pulls/{number}", target.slug);
+    let host = target.host.as_deref();
+    let read = run_gh_raw_on_host(Some(repo_path), host, &["api", &endpoint], GH_TIMEOUT).await;
+    gh_merge_precheck_outcome(read)
+}
+
+/// Merged (`merged` or a `merged_at`) wins over `state`; `closed` refuses; any other or
+/// missing `state` lets the merge go, where GitHub decides. A failed read, or one that
+/// isn't a JSON object, refuses; an inconclusive `stack` reads as not stacked.
+fn gh_merge_precheck_outcome(read: AppResult<GhOutput>) -> AppResult<bool> {
+    let out = read.map_err(gh_merge_precheck_failed)?;
+    if out.code != 0 {
+        let raw = out.stderr.trim();
+        return Err(gh_merge_precheck_failed(AppError::Gh(if raw.is_empty() {
+            format!("gh exited with code {}", out.code)
+        } else {
+            raw.to_string()
+        })));
+    }
+    // Strict UTF-8: a lossy decode turns an invalid byte in `state` into an unknown state,
+    // which would proceed.
+    let value = match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+        Ok(value) if value.is_object() => value,
+        Ok(_) => {
+            return Err(AppError::Gh(format!(
+                "{GH_UNCONFIRMED_LEAD}\ncould not parse the pull request: the answer was not a JSON object"
+            )))
+        }
+        Err(e) => {
+            return Err(AppError::Gh(format!(
+                "{GH_UNCONFIRMED_LEAD}\ncould not parse the pull request: {e}"
+            )))
+        }
+    };
+    if pull_value_reports_merged(&value) {
+        return Err(AppError::Gh(GH_MERGED_REFUSAL.into()));
+    }
+    if value.get("state").and_then(serde_json::Value::as_str) == Some("closed") {
+        return Err(AppError::Gh(GH_CLOSED_REFUSAL.into()));
+    }
+    Ok(pull_stack_ref_value(&value).is_some())
+}
+
+/// A failed state read refuses the merge. A transport cause leads with "Couldn't reach",
+/// which the frontend's network rewrite keeps; a missing gh passes through as itself.
+fn gh_merge_precheck_failed(e: AppError) -> AppError {
+    let (lead, detail) = match e {
+        AppError::GhNotFound => return e,
+        AppError::Timeout(s) => (
+            GH_UNREACHABLE_LEAD,
+            format!("GitHub CLI timed out after {s}s."),
+        ),
+        AppError::Gh(text) => {
+            // gh's transport errors quote the request URL, whose `/pulls/401` must not
+            // read as an HTTP status.
+            let words = crate::forge::session::mask_host_tokens(&text);
+            let transport = !crate::forge::session::gh_error_is_rate_limit(Some(&words))
+                && crate::forge::session::gh_error_is_network(Some(&words));
+            let lead = if transport {
+                GH_UNREACHABLE_LEAD
+            } else {
+                GH_UNCONFIRMED_LEAD
+            };
+            (lead, text)
+        }
+        other => (GH_UNCONFIRMED_LEAD, crate::forge::error_detail(other)),
+    };
+    AppError::Gh(format!("{lead}\n{detail}"))
+}
+
+/// The stack-membership read: `Ok(stacked)` when GitHub answered, `Err` when the
+/// read was inconclusive (the run failed, gh exited non-zero, or the body was unreadable).
+async fn gh_pr_stack_probe(repo_path: &str, slug: &str, number: u64) -> AppResult<bool> {
+    let endpoint = format!("repos/{slug}/pulls/{number}");
+    let read = run_gh_raw(Some(repo_path), &["api", &endpoint], GH_TIMEOUT).await;
+    stack_probe_outcome(read)
+}
+
+/// Only a JSON object answers: no `stack` or a null one is "not stacked", a complete one
+/// (the detail view's reading) is "stacked", and any other `stack` is inconclusive. A
+/// failed run keeps its error and a non-zero exit carries gh's stderr.
+fn stack_probe_outcome(read: AppResult<GhOutput>) -> AppResult<bool> {
+    let out = read?;
+    if out.code != 0 {
+        let raw = out.stderr.trim();
+        return Err(AppError::Gh(if raw.is_empty() {
+            format!("gh exited with code {}", out.code)
+        } else {
+            raw.to_string()
+        }));
+    }
+    let body = out.stdout_lossy();
+    let value: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+        gh_unreadable(
+            "the pull request stack",
+            format!("could not parse the pull request: {e}"),
+        )
+    })?;
+    if !value.is_object() {
+        return Err(gh_unreadable(
+            "the pull request stack",
+            "could not parse the pull request: the answer was not a JSON object".into(),
+        ));
+    }
+    if value.get("stack").is_none_or(serde_json::Value::is_null) {
+        return Ok(false);
+    }
+    if pull_stack_ref(&body).is_none() {
+        return Err(gh_unreadable(
+            "the pull request stack",
+            "the stack reference was incomplete".into(),
+        ));
+    }
+    Ok(true)
 }
 
 /// A merge-async response — the `PUT` acknowledgement and every poll share it.
@@ -1303,20 +3547,26 @@ const MERGE_ASYNC_DEADLINE: std::time::Duration = std::time::Duration::from_secs
 /// deadline for a merge that is progressing fine.
 async fn gh_pr_merge_async(
     repo_path: &str,
-    slug: &str,
+    target: &GhTarget,
     number: u64,
     strategy: &str,
 ) -> AppResult<StackedMergeResult> {
+    let slug = target.slug.as_str();
+    let host = target.host.as_deref();
     let endpoint = format!("repos/{slug}/pulls/{number}/merge-async");
     let method_arg = format!("merge_method={strategy}");
-    let result = run_gh(
+    let result = run_gh_on_host(
         Some(repo_path),
+        host,
         &["api", "--method", "PUT", &endpoint, "-f", &method_arg],
         GH_NETWORK_TIMEOUT,
     )
     .await;
     invalidate_repo_meta_after(slug, &result);
     invalidate_stack_memo_after(slug, &result);
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+    });
     let out = result?;
     // The PUT already succeeded, so the merge may be running — an unreadable
     // acknowledgement is uncertainty, not a failed merge, and must read that way.
@@ -1363,12 +3613,159 @@ async fn gh_pr_merge_async(
         tokio::time::sleep(MERGE_ASYNC_POLL).await;
         // A transient poll failure must never read as a failed merge — stay pending
         // and let the deadline (whose message is honest about the uncertainty) end it.
-        current = run_gh(Some(repo_path), &["api", &poll_endpoint], GH_NETWORK_TIMEOUT)
-            .await
-            .ok()
-            .and_then(|o| serde_json::from_str::<MergeAsyncStatus>(&o.stdout_lossy()).ok())
-            .unwrap_or_default();
+        current = run_gh_on_host(
+            Some(repo_path),
+            host,
+            &["api", &poll_endpoint],
+            GH_NETWORK_TIMEOUT,
+        )
+        .await
+        .ok()
+        .and_then(|o| serde_json::from_str::<MergeAsyncStatus>(&o.stdout_lossy()).ok())
+        .unwrap_or_default();
     }
+}
+
+/// The commit a GitHub merge with `strategy` writes and GitHub's default message for
+/// it, from the viewer-merge fields, with the head they were read under. A rebase
+/// writes no commit of its own and a stack member's merge can land several pull
+/// requests, so neither takes a message. An inconclusive stack probe fails this read,
+/// while the merge's own precheck (`gh_merge_precheck`) reads it as "not stacked": an
+/// editor offered on that guess could be refused at the merge.
+pub(crate) async fn gh_pr_merge_message_defaults(
+    repo_path: &str,
+    number: u64,
+    strategy: &str,
+    lens: Option<&str>,
+) -> AppResult<crate::forge::MergeMessageDefaults> {
+    use crate::forge::{MergeCommitKind, MergeMessageCommit, MergeMessageDefaults};
+    let (kind, merge_type) = match strategy {
+        "squash" => (MergeCommitKind::Squash, "SQUASH"),
+        "merge" => (MergeCommitKind::Merge, "MERGE"),
+        "rebase" => {
+            return Ok(MergeMessageDefaults {
+                commits: Vec::new(),
+                reason: Some(crate::forge::NoMergeMessageReason::Rebase),
+                head_sha: None,
+            });
+        }
+        _ => {
+            return Err(AppError::InvalidArgument(format!(
+                "unknown merge strategy: {strategy}"
+            )));
+        }
+    };
+    let slug = crate::github::gh_lens_slug(repo_path, lens).await?;
+    if gh_pr_stack_probe(repo_path, &slug, number).await? {
+        return Ok(MergeMessageDefaults {
+            commits: Vec::new(),
+            reason: Some(crate::forge::NoMergeMessageReason::Stacked),
+            head_sha: None,
+        });
+    }
+    let (owner, name) = slug.split_once('/').unwrap_or((slug.as_str(), ""));
+    let query = format!("query={}", merge_defaults_query(merge_type));
+    let owner_arg = format!("owner={owner}");
+    let name_arg = format!("name={name}");
+    let number_arg = format!("number={number}");
+    // `-F` sends the number typed (`Int!`); `-f` would send a string GitHub refuses.
+    let out = run_gh_raw(
+        Some(repo_path),
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &query,
+            "-f",
+            &owner_arg,
+            "-f",
+            &name_arg,
+            "-F",
+            &number_arg,
+        ],
+        GH_TIMEOUT,
+    )
+    .await?;
+    let stdout = out.stdout_lossy();
+    let message = merge_message_default_outcome(out.code, &stdout, &out.stderr)?;
+    Ok(MergeMessageDefaults {
+        commits: vec![MergeMessageCommit {
+            kind,
+            message,
+            exact: true,
+        }],
+        reason: None,
+        head_sha: merge_defaults_head_from(&stdout),
+    })
+}
+
+/// The defaults query for one merge type. The head and both viewer-merge fields share
+/// one response, so the head is the one GitHub computed the default under.
+fn merge_defaults_query(merge_type: &str) -> String {
+    format!(
+        "query($owner:String!,$name:String!,$number:Int!){{ repository(owner:$owner,name:$name){{ pullRequest(number:$number){{ headRefOid viewerMergeHeadlineText(mergeType:{merge_type}) viewerMergeBodyText(mergeType:{merge_type}) }} }} }}"
+    )
+}
+
+/// The defaults response's `headRefOid` when it is a full commit id, else `None`.
+fn merge_defaults_head_from(stdout: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(stdout).ok()?;
+    value
+        .pointer("/data/repository/pullRequest/headRefOid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| is_github_head_oid(s))
+        .map(str::to_string)
+}
+
+/// Decides the default-message read: a server too old to have the viewer-merge fields
+/// answers "unknown" (`Ok(None)`), and every other failure stays an error.
+fn merge_message_default_outcome(
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+) -> AppResult<Option<crate::forge::MergeMessage>> {
+    if code != 0 {
+        if matches!(classify_gh_failure(stderr), GhFailure::Answered)
+            && stderr.contains("viewerMerge")
+            && stderr.contains("doesn't exist")
+        {
+            return Ok(None);
+        }
+        let raw = stderr.trim();
+        return Err(AppError::Gh(if raw.is_empty() {
+            format!("gh exited with code {code}")
+        } else {
+            raw.to_string()
+        }));
+    }
+    let value: serde_json::Value = serde_json::from_str(stdout)
+        .map_err(|e| gh_unreadable("the default commit message", e.to_string()))?;
+    let pr = value
+        .pointer("/data/repository/pullRequest")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| {
+            AppError::Gh("GitHub returned no pull request for the default commit message.".into())
+        })?;
+    let headline = pr
+        .get("viewerMergeHeadlineText")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if headline.is_empty() {
+        return Ok(None);
+    }
+    // Only a string body is known: a missing or mistyped one would read as an exact
+    // blank body, which a title-only edit would then send in place of GitHub's.
+    let Some(body) = pr
+        .get("viewerMergeBodyText")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(crate::forge::MergeMessage {
+        title: headline.to_string(),
+        body: crate::forge::normalize_merge_body(body),
+    }))
 }
 
 /// The slice of `gh pr view` needed to delete only the remote head branch after
@@ -1410,26 +3807,22 @@ fn escape_head_branch_path(branch: &str) -> Option<String> {
 /// Best-effort and disclosing: every failure here becomes a "Merged #N, but …"
 /// message folded into a successful outcome's `cleanup_warning`. An
 /// already-gone branch (repo auto-deletes head branches) counts as success.
-async fn gh_delete_remote_head_branch(
-    repo_path: &str,
-    number: u64,
-    lens: Option<&str>,
-) -> AppResult<()> {
-    // Resolve the lens slug for the READ so the PR resolves against the chosen repo
-    // (the DELETE below then targets the PR's OWN head repository — see its note).
-    let slug = crate::github::gh_lens_slug(repo_path, lens).await.map_err(|e| {
-        AppError::Gh(format!(
-            "Merged #{number}, but couldn't clean up the remote head branch.\n{e}"
-        ))
-    })?;
-    let out = run_gh(
+///
+/// Host and slug are the target the merge resolved once, carried by its witness and never
+/// re-resolved: a lens or origin change during the wait would otherwise read another
+/// repository's PR. The DELETE below targets that PR's OWN head repository (see its note).
+async fn gh_delete_remote_head_branch(repo_path: &str, merged: &MergedPull) -> AppResult<()> {
+    let number = merged.number();
+    let host = merged.target().host.as_deref();
+    let out = run_gh_on_host(
         Some(repo_path),
+        host,
         &[
             "pr",
             "view",
             &number.to_string(),
             "--repo",
-            &slug,
+            &merged.target().slug,
             "--json",
             "headRefName,isCrossRepository,headRepositoryOwner,headRepository",
         ],
@@ -1492,8 +3885,9 @@ async fn gh_delete_remote_head_branch(
     // exactly where the branch to delete lives. Substituting the origin slug here
     // would delete refs on the wrong repo for a cross-repository PR.
     let endpoint = format!("repos/{owner}/{repo}/git/refs/heads/{branch_path}");
-    match run_gh(
+    match run_gh_on_host(
         Some(repo_path),
+        host,
         &["api", "--method", "DELETE", &endpoint],
         GH_NETWORK_TIMEOUT,
     )
@@ -1537,6 +3931,9 @@ pub async fn gh_pr_close(repo_path: String, number: u64, lens: Option<String>) -
     .await;
     invalidate_repo_meta_after(&slug, &result);
     invalidate_stack_memo_after(&slug, &result);
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+    });
     result?;
     Ok(())
 }
@@ -1558,7 +3955,11 @@ pub async fn gh_pr_update_branch(
     if rebase {
         args.push("--rebase");
     }
-    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT).await?;
+    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT)
+        .await
+        .map_err(|e| {
+            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+        })?;
     Ok(())
 }
 
@@ -1609,7 +4010,10 @@ fn build_divergence_compare_path(slug: &str, refs: &RawDivergenceRefs) -> AppRes
                 AppError::InvalidArgument("cross-repository PR carries no head owner".into())
             })?;
         validate_compare_branch(owner)?;
-        format!("{owner}:{}", refs.head_ref_name)
+        // `%3A`, never a literal colon: `gh api` rewrites `:owner`/`:repo`/`:branch`
+        // at a word boundary anywhere in the path, so a head like `repo-fix` would
+        // be sent as the current repo's name.
+        format!("{owner}%3A{}", refs.head_ref_name)
     } else {
         refs.head_ref_name.clone()
     };
@@ -1697,6 +4101,9 @@ pub struct ForkPrMatch {
     pub head_ref_name: String,
     pub head_repo_owner: String,
     pub head_repo_name: String,
+    /// The host of origin's URL as [`crate::forge::remote_host`] spells it, the forge the
+    /// head repository lives on; empty when origin names none, which exempts no destination.
+    pub head_repo_host: String,
     /// "Allow edits by maintainers"; unknown degrades to `false`, so the caller
     /// disables the push-to-fork route rather than promising a push that would 403.
     pub maintainer_can_modify: bool,
@@ -1764,22 +4171,55 @@ fn is_object_id(s: &str) -> bool {
     (7..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Whether `oid` sits OUTSIDE origin's own graph — the evidence that a fork PR's
-/// head is distinctive contributor work rather than a commit origin already has.
-/// `rev-list -1 <oid> --not --remotes=origin` prints the oid when no origin
-/// remote-tracking ref reaches it, and nothing when one does.
+/// The tips of origin's remote-tracking refs, read before the forge call: the publish
+/// this check guards updates them meanwhile, and a tip it moved must not veto the match.
+/// `None` when the read failed or answered a line that is not an object id.
+async fn origin_tracking_tips(repo_path: &str) -> Option<Vec<String>> {
+    let out = run_git_raw(
+        Some(repo_path),
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/remotes/origin/",
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()
+    .filter(|o| o.code == 0)?;
+    out.stdout_lossy()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| is_object_id(line).then(|| line.to_string()))
+        .collect()
+}
+
+/// Whether `oid` sits OUTSIDE origin's graph as `tips` snapshot it — the evidence that a
+/// fork PR's head is distinctive contributor work rather than a commit origin already has.
+/// `rev-list -1 <oid> --stdin` with one `^<tip>` line per tip prints the oid when no tip
+/// reaches it, and nothing when one does; no tips at all reach nothing.
 ///
 /// Positive proof only: a spawn failure or non-zero exit answers `false`, leaving
 /// the candidate suppressed — a false positive would offer a push to someone
 /// else's fork, while a dropped match is a pre-accepted miss.
-async fn oid_outside_origin_graph(repo_path: &str, oid: &str) -> bool {
-    run_git_raw(
+async fn oid_outside_origin_graph(repo_path: &str, oid: &str, tips: &[String]) -> bool {
+    let excluded: String = tips.iter().map(|tip| format!("^{tip}\n")).collect();
+    run_git_raw_input(
         Some(repo_path),
-        &["rev-list", "-1", oid, "--not", "--remotes=origin"],
+        &["rev-list", "-1", oid, "--stdin"],
+        Some(&excluded),
         DEFAULT_TIMEOUT,
     )
     .await
     .is_ok_and(|o| o.code == 0 && !o.stdout_lossy().trim().is_empty())
+}
+
+/// The fork PR's head host from origin's URL ([`ForkPrMatch::head_repo_host`]). Pure.
+fn fork_head_host(origin_url: Option<&str>) -> String {
+    origin_url
+        .and_then(crate::forge::remote_host)
+        .unwrap_or_default()
 }
 
 /// The one match a set of surviving candidates anchors, or `None` when they
@@ -1822,8 +4262,7 @@ fn select_fork_pr_match(matches: Vec<ForkPrMatch>) -> Option<ForkPrMatch> {
 fn fork_head_identity(pr: &RawForkPr) -> Option<(String, String)> {
     let owner = pr.head_repository_owner.as_ref()?.login.clone();
     let name = pr.head_repository.as_ref()?.name.clone();
-    (!owner.is_empty() && !name.is_empty() && !pr.head_ref_name.is_empty())
-        .then_some((owner, name))
+    (!owner.is_empty() && !name.is_empty() && !pr.head_ref_name.is_empty()).then_some((owner, name))
 }
 
 /// The open fork PR whose head `branch` already contains, or `None`.
@@ -1837,12 +4276,7 @@ pub(crate) async fn detect_fork_pr_for_branch(
 ) -> AppResult<Option<ForkPrMatch>> {
     crate::git::branches::validate_ref_name(branch)?;
     let head_ref = format!("refs/heads/{branch}");
-    let out = run_git_raw(
-        Some(repo_path),
-        &["rev-parse", &head_ref],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
+    let out = run_git_raw(Some(repo_path), &["rev-parse", &head_ref], DEFAULT_TIMEOUT).await?;
     if out.code != 0 {
         return Ok(None); // no such local branch
     }
@@ -1850,6 +4284,9 @@ pub(crate) async fn detect_fork_pr_for_branch(
     if !is_object_id(&local_oid) {
         return Ok(None);
     }
+    let Some(origin_tips) = origin_tracking_tips(repo_path).await else {
+        return Ok(None);
+    };
 
     let Ok(slug) = crate::github::gh_origin_slug(repo_path).await else {
         return Ok(None);
@@ -1914,11 +4351,13 @@ pub(crate) async fn detect_fork_pr_for_branch(
     let Some(present) = batch_check_present(&out.stdout_lossy(), candidates.len()) else {
         return Ok(None);
     };
+    let origin_url = crate::git::remote::git_remote_url(repo_path.to_string(), "origin".into())
+        .await
+        .ok();
+    let head_repo_host = fork_head_host(origin_url.as_deref());
 
     let mut survivors: Vec<ForkPrMatch> = Vec::new();
-    for ((pr, head_repo_owner, head_repo_name), is_present) in
-        candidates.into_iter().zip(present)
-    {
+    for ((pr, head_repo_owner, head_repo_name), is_present) in candidates.into_iter().zip(present) {
         if !is_present {
             continue;
         }
@@ -1944,7 +4383,7 @@ pub(crate) async fn detect_fork_pr_for_branch(
         // `refs/remotes/origin/*` (`+refs/pull/*/head:refs/remotes/origin/pr/*` and
         // kin) — accepted, since that fail-open lands on pre-feature behavior and a
         // code fix would have to guess at namespace conventions.
-        if !oid_outside_origin_graph(repo_path, &pr.head_ref_oid).await {
+        if !oid_outside_origin_graph(repo_path, &pr.head_ref_oid, &origin_tips).await {
             continue;
         }
         let ahead_count = run_git_raw(
@@ -1968,6 +4407,7 @@ pub(crate) async fn detect_fork_pr_for_branch(
             head_ref_name: pr.head_ref_name,
             head_repo_owner,
             head_repo_name,
+            head_repo_host: head_repo_host.clone(),
             maintainer_can_modify: pr.maintainer_can_modify.unwrap_or(false),
             ahead_count,
         });
@@ -1987,6 +4427,9 @@ pub async fn gh_pr_reopen(repo_path: String, number: u64, lens: Option<String>) 
     .await;
     invalidate_repo_meta_after(&slug, &result);
     invalidate_stack_memo_after(&slug, &result);
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+    });
     result?;
     Ok(())
 }
@@ -1999,22 +4442,27 @@ pub async fn edit_comment(repo_path: &str, comment_id: &str, body: &str) -> AppR
     if body.trim().is_empty() {
         return Err(AppError::InvalidArgument("a comment is required".into()));
     }
-    run_gh(
+    run_gh_input(
         Some(repo_path),
-        &[
-            "api",
-            "graphql",
-            "-f",
-            "query=mutation($id:ID!,$body:String!){updateIssueComment(input:{id:$id,body:$body}){issueComment{id}}}",
-            "-f",
-            &format!("id={comment_id}"),
-            "-f",
-            &format!("body={body}"),
-        ],
+        &GRAPHQL_INPUT_ARGS,
+        &id_body_input(EDIT_COMMENT_MUTATION, comment_id, body),
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Saved("comment"))
+    })?;
     Ok(())
+}
+
+const EDIT_COMMENT_MUTATION: &str = "mutation($id:ID!,$body:String!){updateIssueComment(input:{id:$id,body:$body}){issueComment{id}}}";
+
+const EDIT_REVIEW_COMMENT_MUTATION: &str = "mutation($id:ID!,$body:String!){updatePullRequestReviewComment(input:{pullRequestReviewCommentId:$id,body:$body}){pullRequestReviewComment{id}}}";
+
+/// A GraphQL `{id, body}` write's stdin body; the text rides as a JSON variable, off
+/// gh's command line, byte-for-byte.
+fn id_body_input(document: &str, id: &str, body: &str) -> String {
+    graphql_input(document, serde_json::json!({ "id": id, "body": body }))
 }
 
 /// Permanently deletes a conversation comment by its GraphQL node id. Like
@@ -2033,7 +4481,8 @@ pub async fn delete_comment(repo_path: &str, comment_id: &str) -> AppResult<()> 
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -2045,21 +4494,16 @@ pub async fn edit_review_comment(repo_path: &str, comment_id: &str, body: &str) 
     if body.trim().is_empty() {
         return Err(AppError::InvalidArgument("a comment is required".into()));
     }
-    run_gh(
+    run_gh_input(
         Some(repo_path),
-        &[
-            "api",
-            "graphql",
-            "-f",
-            "query=mutation($id:ID!,$body:String!){updatePullRequestReviewComment(input:{pullRequestReviewCommentId:$id,body:$body}){pullRequestReviewComment{id}}}",
-            "-f",
-            &format!("id={comment_id}"),
-            "-f",
-            &format!("body={body}"),
-        ],
+        &GRAPHQL_INPUT_ARGS,
+        &id_body_input(EDIT_REVIEW_COMMENT_MUTATION, comment_id, body),
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Saved("comment"))
+    })?;
     Ok(())
 }
 
@@ -2079,7 +4523,8 @@ pub async fn delete_review_comment(repo_path: &str, comment_id: &str) -> AppResu
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -2119,7 +4564,8 @@ pub async fn gh_pr_minimize_comment(
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -2138,7 +4584,8 @@ pub async fn gh_pr_unminimize_comment(repo_path: String, comment_id: String) -> 
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -2163,8 +4610,274 @@ pub async fn gh_pr_discard_pending_review(repo_path: String, review_id: String) 
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
+}
+
+/// The `gh pr view` fields a checkout reads. Tolerant: gh output is untrusted, and a
+/// read asking for fewer fields leaves the rest `None`.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PrHeadView {
+    head_ref_name: Option<String>,
+    is_cross_repository: Option<bool>,
+    head_ref_oid: Option<String>,
+    head_repository_owner: Option<HeadOwner>,
+}
+
+#[derive(Deserialize, Default)]
+struct HeadOwner {
+    login: Option<String>,
+}
+
+/// A checkout's mandatory view: the PR's head, trimmed and non-empty, beside the rest.
+struct PrHead {
+    head: String,
+    view: PrHeadView,
+}
+
+/// Parses a checkout's `gh pr view` body. An unreadable body or a blank head is
+/// refused, so every guard after it knows the branch.
+fn pr_head_from(body: &str, n: &str) -> AppResult<PrHead> {
+    let unreadable = || {
+        AppError::Gh(format!(
+            "Couldn't read pull request #{n}'s branch from GitHub."
+        ))
+    };
+    let view: PrHeadView = serde_json::from_str(body).map_err(|_| unreadable())?;
+    let head = match view.head_ref_name.as_deref().map(str::trim) {
+        Some(h) if !h.is_empty() => h.to_string(),
+        _ => return Err(unreadable()),
+    };
+    Ok(PrHead { head, view })
+}
+
+/// Reads a checkout's view; gh's own failure (offline, rate limit, no such PR)
+/// propagates, since the checkout would fail on it too.
+async fn read_pr_head(repo_path: &str, n: &str, slug: &str, fields: &str) -> AppResult<PrHead> {
+    let out = run_gh(
+        Some(repo_path),
+        &["pr", "view", n, "--repo", slug, "--json", fields],
+        GH_TIMEOUT,
+    )
+    .await?;
+    pr_head_from(&out.stdout_lossy(), n)
+}
+
+/// The plain checkout's session refusal. gh names that branch itself, and whether it
+/// prefixes a fork's owner hangs on its live default-branch read, which this side
+/// can't know, so either spelling being reserved refuses (an owner literally named
+/// `gd` is over-refused, deliberately).
+fn refuse_plain_checkout_session_names(pr: &PrHead) -> AppResult<()> {
+    refuse_session_head(&pr.head)?;
+    refuse_session_head(&pr_local_branch(pr))
+}
+
+/// The local branch the worktree checkout names itself (`--branch`), so gh never
+/// picks one: `<owner>/<head>` for a fork with a known owner, else the bare head. The
+/// bare head CAN name the user's own branch for a deleted fork (no owner), so the
+/// worktree gate refuses a bare-head namesake for every cross-repository PR.
+fn pr_local_branch(pr: &PrHead) -> String {
+    crate::git::pr_checkout::pr_local_branch_name(&pr.head, pr_is_fork(pr), head_owner(&pr.view))
+}
+
+/// Whether gh says the PR is cross-repository. An absent field counts as same-repo,
+/// matching the local name it composes.
+fn pr_is_fork(pr: &PrHead) -> bool {
+    pr.view.is_cross_repository == Some(true)
+}
+
+/// The head repository owner's login, trimmed and non-empty.
+fn head_owner(view: &PrHeadView) -> Option<&str> {
+    head_owner_login(view.head_repository_owner.as_ref())
+}
+
+/// The one trim-and-non-empty reading of gh's `headRepositoryOwner`, shared by the
+/// checkout view and the detail view so the two can't drift.
+fn head_owner_login(owner: Option<&HeadOwner>) -> Option<&str> {
+    owner
+        .and_then(|o| o.login.as_deref())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+}
+
+/// A full lowercase object id (SHA-1 or SHA-256): the only shape a forge-supplied
+/// or confirmed sha may take before it reaches a git rev position.
+pub(crate) fn is_full_lowercase_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The PR head's oid, or `None` when gh's value isn't a full lowercase id.
+fn head_oid(view: &PrHeadView) -> Option<&str> {
+    view.head_ref_oid
+        .as_deref()
+        .filter(|o| is_full_lowercase_oid(o))
+}
+
+/// The branch the update guard may name. Only a PR from this same repo checks out
+/// under its own `headRefName`; gh gives a fork's branch a prefixed local name whose
+/// shape has changed between gh versions, so a cross-repository PR keeps repo scope.
+/// `isCrossRepository` must say false explicitly: an absent field proves nothing.
+fn update_guard_branch(view: Option<&PrHeadView>) -> Option<&str> {
+    view.filter(|v| v.is_cross_repository == Some(false))
+        .and_then(|v| v.head_ref_name.as_deref())
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+}
+
+/// Refuses while an update holds the PR's branch, or any branch when the branch is
+/// unknown.
+async fn refuse_if_pr_branch_updating(
+    state: &AppState,
+    repo_path: &str,
+    view: Option<&PrHeadView>,
+) -> AppResult<()> {
+    match update_guard_branch(view) {
+        Some(branch) => {
+            crate::git::update_marker::refuse_if_branch_updating(state, repo_path, branch).await
+        }
+        None => crate::git::update_marker::refuse_if_any_updating(state, repo_path).await,
+    }
+}
+
+/// A forge-named head in `gd/session/` would land a branch every surface hides. Its
+/// own wording: the shared refusal's "choose another name" is not the user's to act on.
+pub(crate) fn refuse_session_head(head: &str) -> AppResult<()> {
+    if crate::git::branches::is_session_branch_name(head) {
+        return Err(AppError::InvalidArgument(format!(
+            "\"{head}\" is in gd/session/, which is reserved for agent sessions, so this pull request's branch can't be checked out."
+        )));
+    }
+    Ok(())
+}
+
+/// `gh pr checkout` needs a GitHub origin. Only a DETECTED GitLab or Bitbucket origin
+/// refuses; an unknown provider is left to gh.
+fn refuse_non_github(provider: Option<crate::forge::model::Provider>) -> AppResult<()> {
+    use crate::forge::model::Provider;
+    let name = match provider {
+        Some(Provider::GitLab) => "GitLab",
+        Some(Provider::Bitbucket) => "Bitbucket",
+        Some(Provider::GitHub) | None => return Ok(()),
+    };
+    Err(AppError::InvalidArgument(format!(
+        "Checking out with the GitHub CLI isn't available for a {name} repository."
+    )))
+}
+
+/// The first gh release whose `pr checkout` takes `--worktree`.
+const GH_WORKTREE_FLOOR: (u64, u64, u64) = (2, 98, 0);
+
+/// (major, minor, patch) from a gh version. Each present part reads its leading ASCII
+/// digits; a missing minor or patch is 0; a part with no leading digit is unparsable.
+fn gh_version_triple(v: &str) -> Option<(u64, u64, u64)> {
+    let part = |p: &str| -> Option<u64> {
+        let digits = &p[..p.bytes().take_while(u8::is_ascii_digit).count()];
+        digits.parse().ok()
+    };
+    let mut parts = v.split('.');
+    let major = part(parts.next()?)?;
+    let minor = parts.next().map_or(Some(0), part)?;
+    let patch = parts.next().map_or(Some(0), part)?;
+    Some((major, minor, patch))
+}
+
+/// Numeric, never lexical; an unparsable version fails closed.
+fn gh_version_at_least(v: &str, min: (u64, u64, u64)) -> bool {
+    gh_version_triple(v).is_some_and(|got| got >= min)
+}
+
+/// Refuses a gh older than the worktree floor, or one whose version can't be read.
+fn refuse_gh_below_worktree_floor(version: &str) -> AppResult<()> {
+    let (major, minor, _) = GH_WORKTREE_FLOOR;
+    let version = version.trim();
+    if gh_version_triple(version).is_none() {
+        return Err(AppError::InvalidArgument(format!(
+            "Checking out into a worktree needs GitHub CLI {major}.{minor} or newer (your gh version could not be read)."
+        )));
+    }
+    if !gh_version_at_least(version, GH_WORKTREE_FLOOR) {
+        return Err(AppError::InvalidArgument(format!(
+            "Checking out into a worktree needs GitHub CLI {major}.{minor} or newer (you have {version})."
+        )));
+    }
+    Ok(())
+}
+
+/// The worktree checkout's argv, and the only producer of `--worktree`: below the
+/// floor (or on an unreadable version) no argv exists for a spawn to carry. `--branch`
+/// composes with `--worktree` and only names the local branch (checkout.go:208-211,
+/// :253-256), so gh never picks it.
+fn worktree_checkout_args(
+    version: &str,
+    n: &str,
+    slug: &str,
+    path: &str,
+    local: &str,
+    force: bool,
+) -> AppResult<Vec<String>> {
+    refuse_gh_below_worktree_floor(version)?;
+    let mut argv: Vec<String> = [
+        "pr",
+        "checkout",
+        n,
+        "--repo",
+        slug,
+        "--branch",
+        local,
+        "--worktree",
+        path,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if force {
+        argv.push("--force".to_string());
+    }
+    Ok(argv)
+}
+
+/// Whether a failed worktree checkout may be read as divergence. A rate-limit hold
+/// returns gh-shaped stderr without spawning, and a not-found never fetched; transport
+/// stays in, because its words false-fire on branch and slug names, and the state and
+/// progress probes are the authority.
+fn classifiable(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::Gh(stderr)
+            if matches!(classify_gh_failure(stderr), GhFailure::Answered | GhFailure::Transport)
+    )
+}
+
+/// gh's refusal of a non-empty folder that isn't a worktree, rewritten as the app's
+/// sentence with gh's raw text kept below it for Details. gh refuses before it
+/// fetches or writes anything, so there is nothing to classify.
+fn worktree_not_empty(err: &AppError, path: &str) -> Option<AppError> {
+    match err {
+        AppError::Gh(raw)
+            if raw.contains("--worktree path must be empty")
+                || raw.lines().any(is_git_worktree_path_exists) =>
+        {
+            Some(AppError::Gh(worktree_not_empty_message(path, raw)))
+        }
+        _ => None,
+    }
+}
+
+/// The not-empty refusal's text, shared by the gh and native worktree checkouts.
+pub(crate) fn worktree_not_empty_message(path: &str, raw: &str) -> String {
+    format!("{path} isn't empty — pick a new or empty folder.\n\n{raw}")
+}
+
+/// gh gained its own empty-folder check in 2.99; on the 2.98 floor `git worktree add`
+/// reports the folder as `fatal: '<path>' already exists` instead. The quote right
+/// after `fatal: ` keeps git's branch-collision line (`a branch named '…'`) out.
+pub(crate) fn is_git_worktree_path_exists(line: &str) -> bool {
+    line.trim()
+        .strip_prefix("fatal: '")
+        .and_then(|rest| rest.strip_suffix("' already exists"))
+        .is_some_and(|quoted| !quoted.is_empty())
 }
 
 /// Checks out a PR's branch locally (handles fork-sourced PRs too).
@@ -2175,45 +4888,25 @@ pub async fn gh_pr_checkout(
     number: u64,
     lens: Option<String>,
 ) -> AppResult<()> {
+    refuse_non_github(
+        crate::forge::detect_non_github(&repo_path)
+            .await
+            .map(|(p, _)| p),
+    )?;
     let n = number.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
-    // Ask gh which branch this PR lands on, so the guard can name it: an update's
-    // window runs to minutes on the diverged path, and a repo-scoped refusal would
-    // block checkouts of every OTHER branch for all of it. Any failure of this extra
-    // read (offline, no such PR, an older gh) falls back to the repo-scoped guard
-    // rather than failing the checkout on a guard's behalf.
-    let view = run_gh(
-        Some(&repo_path),
-        &[
-            "pr",
-            "view",
-            &n,
-            "--repo",
-            &slug,
-            "--json",
-            "headRefName,isCrossRepository",
-        ],
-        GH_TIMEOUT,
+    // The head must be known before anything runs: the session refusal needs it, and
+    // the update guard names the branch rather than holding every checkout in the
+    // repo for an update's minutes-long window.
+    let pr = read_pr_head(
+        &repo_path,
+        &n,
+        &slug,
+        "headRefName,isCrossRepository,headRepositoryOwner",
     )
-    .await
-    .ok()
-    .and_then(|out| serde_json::from_str::<serde_json::Value>(&out.stdout_lossy()).ok());
-    // Only a PR from this same repo checks out under its own `headRefName`; gh gives a
-    // fork's branch a prefixed local name whose shape has changed between gh versions,
-    // so guessing it is not worth the guard — a cross-repository PR keeps repo scope.
-    // `isCrossRepository` must say false explicitly: an absent field proves nothing.
-    let branch = view
-        .as_ref()
-        .filter(|v| v["isCrossRepository"].as_bool() == Some(false))
-        .and_then(|v| v["headRefName"].as_str())
-        .map(str::trim)
-        .filter(|b| !b.is_empty());
-    match branch {
-        Some(branch) => {
-            crate::git::update_marker::refuse_if_branch_updating(&state, &repo_path, branch).await?
-        }
-        None => crate::git::update_marker::refuse_if_any_updating(&state, &repo_path).await?,
-    }
+    .await?;
+    refuse_plain_checkout_session_names(&pr)?;
+    refuse_if_pr_branch_updating(&state, &repo_path, Some(&pr.view)).await?;
     run_gh(
         Some(&repo_path),
         &["pr", "checkout", &n, "--repo", &slug],
@@ -2221,6 +4914,157 @@ pub async fn gh_pr_checkout(
     )
     .await?;
     Ok(())
+}
+
+/// The worktree checkout's mode: a forced reset needs the full oid the user confirmed.
+pub(crate) fn force_mode<'a>(
+    force: bool,
+    expected_head: Option<&'a str>,
+) -> AppResult<crate::git::worktree::CheckoutMode<'a>> {
+    use crate::git::worktree::CheckoutMode;
+    let mode = if force {
+        let expected = expected_head
+            .filter(|h| is_full_lowercase_oid(h))
+            .ok_or_else(|| {
+                AppError::InvalidArgument(
+                    "Resetting the worktree needs the commit you confirmed — run the checkout again."
+                        .into(),
+                )
+            })?;
+        CheckoutMode::Force { expected }
+    } else {
+        CheckoutMode::Sync
+    };
+    Ok(mode)
+}
+
+/// The GitHub arm of the native worktree checkout: the PR's head from the lens remote
+/// (the PR's base repository). Same-repo only on gh's explicit `false`, so a PR whose
+/// cross-repository flag is absent is named bare but never tracked.
+pub(crate) async fn gh_pr_checkout_source(
+    repo_path: &str,
+    number: u64,
+    lens: Option<&str>,
+) -> AppResult<crate::git::pr_checkout::PrCheckoutSource> {
+    let slug = crate::github::gh_lens_slug(repo_path, lens).await?;
+    let pr = read_pr_head(
+        repo_path,
+        &number.to_string(),
+        &slug,
+        "headRefName,isCrossRepository,headRepositoryOwner",
+    )
+    .await?;
+    gh_checkout_source_from(pr, lens, number)
+}
+
+/// The GitHub source from gh's view, fetched from the remote `lens` names: the same
+/// remote the view was read from.
+fn gh_checkout_source_from(
+    pr: PrHead,
+    lens: Option<&str>,
+    number: u64,
+) -> AppResult<crate::git::pr_checkout::PrCheckoutSource> {
+    use crate::git::pr_checkout::{FetchFrom, PrCheckoutSource, SourceRef};
+    let remote = crate::github::lens_remote(lens)?;
+    Ok(PrCheckoutSource {
+        fork: pr_is_fork(&pr),
+        same_repo: pr.view.is_cross_repository == Some(false),
+        owner: head_owner(&pr.view).map(str::to_string),
+        head: pr.head,
+        from: FetchFrom::Remote(remote),
+        source_ref: SourceRef::PullHead(number),
+    })
+}
+
+/// Checks a PR out into a new or existing worktree at `path` (the final path, taken
+/// verbatim) through `gh pr checkout --worktree`. An existing worktree re-syncs by
+/// fast-forward; a diverged one returns `WorktreeDiverged`, and only a retry with
+/// `force` and the confirmed `expected_head` resets it. Every refusal precedes the
+/// checkout spawn.
+#[tauri::command]
+pub async fn gh_pr_checkout_worktree(
+    state: tauri::State<'_, crate::state::AppState>,
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+    path: String,
+    force: bool,
+    expected_head: Option<String>,
+) -> AppResult<()> {
+    use crate::git::worktree::{
+        checkout_pre_spawn_gate, divergence_error, post_spawn_candidate, probe_worktree,
+    };
+    refuse_non_github(
+        crate::forge::detect_non_github(&repo_path)
+            .await
+            .map(|(p, _)| p),
+    )?;
+    let path = crate::git::worktree::worktree_path_arg(&path)?;
+    crate::git::worktree::refuse_ambiguous_worktree_path(path, cfg!(windows))?;
+    let n = number.to_string();
+    let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
+    let version = parse_gh_version(
+        &run_gh_raw(None, &["--version"], GH_TIMEOUT)
+            .await?
+            .stdout_lossy(),
+    );
+    refuse_gh_below_worktree_floor(&version)?;
+
+    let pr = read_pr_head(
+        &repo_path,
+        &n,
+        &slug,
+        "headRefName,isCrossRepository,headRefOid,headRepositoryOwner",
+    )
+    .await?;
+    let head = pr.head.as_str();
+    refuse_session_head(head)?;
+    validate_branch(head)?;
+    // The local name is ours, so it passes the same refusals: an owner prefix can
+    // spell a reserved `gd/session/` name the head alone doesn't.
+    let local = pr_local_branch(&pr);
+    let local = local.as_str();
+    refuse_session_head(local)?;
+    validate_branch(local)?;
+    let argv = worktree_checkout_args(&version, &n, &slug, path, local, force)?;
+    // Without a well-formed oid nothing is classified: gh still runs, and its own
+    // error is the answer.
+    let oid = head_oid(&pr.view);
+    let resolved = crate::git::worktree::resolve_worktree_path(&repo_path, path);
+    let mode = force_mode(force, expected_head.as_deref())?;
+    let fork = pr_is_fork(&pr);
+    refuse_if_pr_branch_updating(&state, &repo_path, Some(&pr.view)).await?;
+    // Before the spawn, since the divergence arm below can create the worktree and still
+    // Err; before the gate too, so no app-side await sits between its head check and gh.
+    crate::git::worktree::exclude_if_inside_gitdesktop(&repo_path, &resolved).await;
+    let pre =
+        checkout_pre_spawn_gate(&repo_path, path, &resolved, oid, head, local, fork, mode).await?;
+
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let err = match run_gh(Some(&repo_path), &argv, GH_NETWORK_TIMEOUT).await {
+        Ok(_) => return Ok(()),
+        Err(err) => err,
+    };
+    if let Some(not_empty) = worktree_not_empty(&err, path) {
+        return Err(not_empty);
+    }
+    // A forced run, a timeout (gh's git children can outlive the kill) and every
+    // failure without fresh state evidence keep gh's own error.
+    let (Some(oid), Some(pre)) = (oid, pre.as_ref()) else {
+        return Err(err);
+    };
+    if force || !classifiable(&err) {
+        return Err(err);
+    }
+    let Ok(post) = probe_worktree(&repo_path, &resolved, Some(oid)).await else {
+        return Err(err);
+    };
+    let Some(e) = post_spawn_candidate(pre, &post, local) else {
+        return Err(err);
+    };
+    Err(divergence_error(&repo_path, path, e, oid)
+        .await
+        .unwrap_or(err))
 }
 
 /// "owner/repo" from a remote URL — handles https://host/owner/repo(.git)
@@ -2246,7 +5090,14 @@ pub async fn gh_repo_fork(repo_path: String, contribute_to_parent: bool) -> AppR
     // PARENT repo — pinning it would break fork creation.
     let parent = run_gh(
         Some(&repo_path),
-        &["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"],
+        &[
+            "repo",
+            "view",
+            "--json",
+            "nameWithOwner",
+            "-q",
+            ".nameWithOwner",
+        ],
         GH_TIMEOUT,
     )
     .await?
@@ -2261,6 +5112,14 @@ pub async fn gh_repo_fork(repo_path: String, contribute_to_parent: bool) -> AppR
     )
     .await;
     invalidate_all_repo_meta_after(&result);
+    // `--remote` re-points origin at the fork and renames the parent's remote to
+    // upstream, so neither cached URL holds; dropped even on a failure, which may
+    // have rewritten them part-way.
+    crate::git::remote::invalidate_remote_url_cache(&repo_path, "origin");
+    crate::git::remote::invalidate_remote_url_cache(&repo_path, "upstream");
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Created("fork"))
+    });
     let out = result?;
     // gh prints progress to stderr; stdout carries the fork's URL when
     // creation succeeds (empty if the fork already existed).
@@ -2307,7 +5166,11 @@ pub(crate) async fn gh_pr_set_ready(
     if !ready {
         args.push("--undo");
     }
-    run_gh(Some(repo_path), &args, GH_NETWORK_TIMEOUT).await?;
+    run_gh(Some(repo_path), &args, GH_NETWORK_TIMEOUT)
+        .await
+        .map_err(|e| {
+            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+        })?;
     Ok(())
 }
 
@@ -2364,12 +5227,18 @@ struct GhPullStackRef {
 
 /// The `stack` triple (stack number, position, size) from a REST pull payload;
 /// `None` when the PR is unstacked (the key is absent or JSON null) or the object
-/// is incomplete. The detail view and the merge path BOTH decide "is this PR
-/// stacked?" through here, so they can never disagree — a divergence would let one
-/// cascade a merge the other never disclosed. Pure — unit-tested.
+/// is incomplete or not an object (an array would deserialize positionally). The
+/// detail view and the merge path decide "is this PR stacked?" with the same parser,
+/// [`pull_stack_ref_value`]; membership can still change between their two reads.
+/// Pure — unit-tested.
 fn pull_stack_ref(body: &str) -> Option<(u64, u32, u32)> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    let stack: GhPullStackRef = serde_json::from_value(value.get("stack")?.clone()).ok()?;
+    pull_stack_ref_value(&serde_json::from_str(body).ok()?)
+}
+
+/// [`pull_stack_ref`] over an already-parsed payload.
+fn pull_stack_ref_value(value: &serde_json::Value) -> Option<(u64, u32, u32)> {
+    let stack = value.get("stack").filter(|s| s.is_object())?;
+    let stack: GhPullStackRef = serde_json::from_value(stack.clone()).ok()?;
     Some((stack.number?, stack.position?, stack.size?))
 }
 
@@ -2663,11 +5532,21 @@ struct PrStackProbe {
 impl PrStackProbe {
     /// Probed successfully; this PR is in no stack.
     fn unstacked() -> Self {
-        Self { stack: None, members: Vec::new(), unknown: false, members_unknown: false }
+        Self {
+            stack: None,
+            members: Vec::new(),
+            unknown: false,
+            members_unknown: false,
+        }
     }
     /// The probe failed (spawn, non-zero exit, unparseable body, or timeout).
     fn unknown() -> Self {
-        Self { stack: None, members: Vec::new(), unknown: true, members_unknown: false }
+        Self {
+            stack: None,
+            members: Vec::new(),
+            unknown: true,
+            members_unknown: false,
+        }
     }
     /// Membership is settled; `members` is hop 2's outcome, where a timeout or a
     /// failed fetch leaves the member list unknown rather than empty. Pure —
@@ -2680,7 +5559,12 @@ impl PrStackProbe {
             Ok(Some(members)) => (members, false),
             Ok(None) | Err(_) => (Vec::new(), true),
         };
-        Self { stack: Some(stack), members, unknown: false, members_unknown }
+        Self {
+            stack: Some(stack),
+            members,
+            unknown: false,
+            members_unknown,
+        }
     }
 }
 
@@ -2719,9 +5603,15 @@ async fn gh_pr_stack(repo_path: &str, slug: &str, number: u64) -> PrStackProbe {
 
     // Membership is settled from here — hop 2 can only add the member list or
     // mark it unknown.
-    let members =
-        tokio::time::timeout(STACKS_TIMEOUT, gh_stack_members(repo_path, slug, id)).await;
-    PrStackProbe::stacked(PrStackInfo { id: id.to_string(), position, size }, members)
+    let members = tokio::time::timeout(STACKS_TIMEOUT, gh_stack_members(repo_path, slug, id)).await;
+    PrStackProbe::stacked(
+        PrStackInfo {
+            id: id.to_string(),
+            position,
+            size,
+        },
+        members,
+    )
 }
 
 /// One stack's members bottom→top, or `None` when the fetch failed (spawn,
@@ -2733,7 +5623,9 @@ async fn gh_stack_members(
     stack_number: u64,
 ) -> Option<Vec<PrStackMember>> {
     let endpoint = format!("repos/{slug}/stacks/{stack_number}");
-    let out = run_gh_raw(Some(repo_path), &["api", &endpoint], GH_TIMEOUT).await.ok()?;
+    let out = run_gh_raw(Some(repo_path), &["api", &endpoint], GH_TIMEOUT)
+        .await
+        .ok()?;
     stack_members_from_output(&out)
 }
 
@@ -2792,7 +5684,11 @@ fn stack_write_outcome_from(body: &str, op: &str) -> AppResult<StackWriteOutcome
             "the {op} response carried no stack number"
         )));
     };
-    let members: Vec<u64> = entry.pull_requests.iter().filter_map(|p| p.number).collect();
+    let members: Vec<u64> = entry
+        .pull_requests
+        .iter()
+        .filter_map(|p| p.number)
+        .collect();
     if members.is_empty() {
         return Err(AppError::Gh(format!(
             "the {op} response listed no stack members"
@@ -2865,21 +5761,23 @@ pub async fn gh_stack_dissolve(
 /// view that must render regardless. Dropping a timed-out probe kills its child
 /// process: both runners set `kill_on_drop`.
 ///
-/// Deliberately NOT applied to [`gh_pr_is_stacked`]: that read is a merge-DECISION
-/// input, not a decoration. Cutting it short would silently route a stacked PR down
-/// the legacy path, so it keeps the full `GH_TIMEOUT`.
+/// Deliberately NOT applied to [`gh_merge_precheck`]: that read is a merge-DECISION
+/// input, not a decoration, so it keeps the full `GH_TIMEOUT`.
 pub(crate) const STACKS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 const PR_LIST_FIELDS: &str = "number,url,title,baseRefName,headRefName,isDraft,state,author,\
-     labels,createdAt,isCrossRepository";
+     labels,createdAt,isCrossRepository,headRefOid";
 
 /// PRs for the Pull Requests list. `state` is "open", "closed" (everything not
 /// open, merged included, matching GitHub's own Closed tab), "merged", or
-/// "unmerged" (closed without merging); see [`gh_pr_list_args`] for each argv.
+/// "unmerged" (closed without merging). [`pr_list_route`] picks the read: the
+/// first three take [`gh_pr_list_args`]' argv, and "unmerged" reads the
+/// `pullRequests` connection through GraphQL ([`gh_closed_pr_list`]), since the
+/// search API that `gh pr list --search` routes to omits archived pull requests.
 ///
 /// A non-empty `filter` narrows the list SERVER-side through `ISSUE_ADVANCED`
 /// search instead (see [`crate::github::pr_search`]); an absent or empty one keeps
-/// the `gh pr list` read below unchanged. Both paths get the same stack join.
+/// the unfiltered routes above. Every path gets the same stack join.
 pub async fn gh_pr_list(
     repo_path: String,
     state: String,
@@ -2887,11 +5785,34 @@ pub async fn gh_pr_list(
     lens: Option<String>,
     filter: Option<crate::forge::model::RemoteListFilter>,
 ) -> AppResult<Vec<PrInfo>> {
+    gh_pr_list_page(repo_path, state, limit, lens, filter)
+        .await
+        .map(|(rows, _)| rows)
+}
+
+/// [`gh_pr_list`] with whether its read stopped at a cap: true only when the unfiltered
+/// "unmerged" walk ran out of pages with a cursor still pending (see
+/// [`closed_pr_pages_with`]); every other route answers false.
+pub async fn gh_pr_list_page(
+    repo_path: String,
+    state: String,
+    limit: Option<u32>,
+    lens: Option<String>,
+    filter: Option<crate::forge::model::RemoteListFilter>,
+) -> AppResult<(Vec<PrInfo>, bool)> {
     // Resolve the lens slug so a fork lists the chosen repo's PRs (a bare
     // `gh pr list` on a fork auto-resolves to the upstream repo).
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     if let Some(q) = crate::github::pr_search::search_query(&slug, true, &state, filter.as_ref())? {
-        return gh_pr_list_filtered(&repo_path, &slug, &state, limit, &q).await;
+        return gh_pr_list_filtered(&repo_path, &slug, &state, limit, &q)
+            .await
+            .map(|rows| (rows, false));
+    }
+    if pr_list_route(&state)? == PrListRoute::ClosedGraphql {
+        let (mut prs, capped) = gh_closed_pr_list(&repo_path, &slug, limit).await?;
+        // A closed list describes merges already made, so it skips the stack probe.
+        apply_stack_join(&mut prs, Some(&std::collections::HashMap::new()));
+        return Ok((prs, capped));
     }
     let args = gh_pr_list_args(&slug, &state, limit)?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -2908,28 +5829,32 @@ pub async fn gh_pr_list(
         // BOUNDED, not merely concurrent: the join removes the serial cost, the
         // timeout removes the stall. A decoration must never hold the list — but a
         // timed-out probe is UNKNOWN, so it collapses to `None`, not an empty map.
-        tokio::time::timeout(
-            STACKS_TIMEOUT,
-            gh_open_stack_memberships(&repo_path, &slug),
-        )
-        .await
-        .unwrap_or_default()
+        tokio::time::timeout(STACKS_TIMEOUT, gh_open_stack_memberships(&repo_path, &slug))
+            .await
+            .unwrap_or_default()
     });
     let mut prs: Vec<PrInfo> = serde_json::from_str(&out?.stdout_lossy())
         .map_err(|e| gh_unreadable("pull requests", format!("could not parse gh pr list: {e}")))?;
     apply_stack_join(&mut prs, stacks.as_ref());
-    Ok(prs)
+    Ok((prs, false))
 }
 
-/// The unfiltered `gh pr list` argv for one list state. Every arm emits literals and
-/// an unknown state errors. `is:unmerged` alone also matches open PRs, so the
-/// unmerged arm always pairs it with `is:closed`.
+/// The unfiltered `gh pr list` argv for the open, closed and merged states. Every
+/// arm is a `--state` literal and never `--search`, which routes gh to the search
+/// API and drops archived pull requests. gh reads `--state closed` as closed plus
+/// merged, newest created first, where the search arm it replaces set no order;
+/// every caller reads a newest-first window. "unmerged" errors here because it is
+/// read through GraphQL ([`gh_closed_pr_list`]); any other state is unknown.
 fn gh_pr_list_args(slug: &str, state: &str, limit: Option<u32>) -> AppResult<Vec<String>> {
     let scope: &[&str] = match state {
         "open" => &["--state", "open"],
-        "closed" => &["--search", "is:closed"],
+        "closed" => &["--state", "closed"],
         "merged" => &["--state", "merged"],
-        "unmerged" => &["--search", "is:closed is:unmerged"],
+        "unmerged" => {
+            return Err(AppError::InvalidArgument(format!(
+                "PR state filter {state} is not an argv arm: it is read through GraphQL"
+            )));
+        }
         _ => {
             return Err(AppError::InvalidArgument(format!(
                 "unknown PR state filter: {state}"
@@ -2949,6 +5874,236 @@ fn gh_pr_list_args(slug: &str, state: &str, limit: Option<u32>) -> AppResult<Vec
         args.push(n.clamp(1, 1000).to_string());
     }
     Ok(args)
+}
+
+/// How [`gh_pr_list`] reads one unfiltered list state.
+#[derive(Debug, PartialEq, Eq)]
+enum PrListRoute {
+    /// `gh pr list` with [`gh_pr_list_args`]' argv.
+    Argv,
+    /// [`gh_closed_pr_list`]: the `pullRequests` connection filtered to CLOSED.
+    ClosedGraphql,
+}
+
+/// The read for one unfiltered list state. "unmerged" never reaches argv: gh has no
+/// `--state` for closed-without-merging, and its search form omits archived PRs.
+fn pr_list_route(state: &str) -> AppResult<PrListRoute> {
+    match state {
+        "open" | "closed" | "merged" => Ok(PrListRoute::Argv),
+        "unmerged" => Ok(PrListRoute::ClosedGraphql),
+        _ => Err(AppError::InvalidArgument(format!(
+            "unknown PR state filter: {state}"
+        ))),
+    }
+}
+
+/// gh's `pr list` default of 30 rows and its page size of 100, under the app's 1..=1000
+/// clamp on the limit; the read stops after ten pages, which reach that ceiling only
+/// while no page repeats a row.
+const CLOSED_PR_DEFAULT_LIMIT: u32 = 30;
+const CLOSED_PR_MAX_LIMIT: u32 = 1000;
+const CLOSED_PR_PAGE_SIZE: u32 = 100;
+const CLOSED_PR_MAX_PAGES: usize = 10;
+
+/// One page of closed-without-merging PRs, newest created first. The node selection
+/// carries every [`PR_LIST_FIELDS`] member so a row matches the argv route's wire.
+/// Owner, name and cursor ride variables sent raw through `-f`, so the query text
+/// holds no quote for a Windows `.cmd` shim to split.
+fn closed_pr_list_query(first: u32) -> String {
+    format!(
+        r#"query($owner:String!, $name:String!, $after:String){{ repository(owner:$owner, name:$name){{ pullRequests(first:{first}, after:$after, states:[CLOSED], orderBy:{{field:CREATED_AT, direction:DESC}}){{ pageInfo{{ hasNextPage endCursor }} nodes{{ number url title baseRefName headRefName isDraft state author{{ login __typename }} labels(first:100){{nodes{{name}}}} createdAt isCrossRepository headRefOid }} }} }} }}"#
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlPrListConnection {
+    page_info: GqlPrListPageInfo,
+    #[serde(default)]
+    nodes: Option<Vec<Option<GqlPrListNode>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlPrListPageInfo {
+    has_next_page: bool,
+    #[serde(default)]
+    end_cursor: Option<String>,
+}
+
+/// A `pullRequests` node. Non-null schema fields stay strict, so a node missing one
+/// fails the page as unreadable; `author` and `labels` are nullable in the schema.
+/// The author maps through the search route's conversion, which restores the `app/`
+/// prefix gh's export layer gives a Bot login.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlPrListNode {
+    number: u64,
+    url: String,
+    title: String,
+    base_ref_name: String,
+    head_ref_name: String,
+    is_draft: bool,
+    state: String,
+    #[serde(default)]
+    author: Option<RawSearchAuthor>,
+    #[serde(default)]
+    labels: Option<GqlPrListLabels>,
+    created_at: String,
+    is_cross_repository: bool,
+    head_ref_oid: String,
+}
+
+#[derive(Deserialize)]
+struct GqlPrListLabels {
+    #[serde(default, deserialize_with = "null_to_default")]
+    nodes: Vec<Option<PrListLabel>>,
+}
+
+/// One GraphQL page as list rows plus the cursor of the next page (`None` once
+/// `hasNextPage` is false). A body without the connection or its `nodes` list, or one
+/// that promises a next page with no cursor, is unreadable; null nodes and null labels
+/// are skipped.
+fn parse_closed_pr_page(body: &str) -> AppResult<(Vec<PrInfo>, Option<String>)> {
+    let unreadable = |detail: String| gh_unreadable("pull requests", detail);
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| unreadable(format!("could not parse the closed PR list: {e}")))?;
+    let connection = value
+        .pointer("/data/repository/pullRequests")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| unreadable("the closed PR list carried no pullRequests".into()))?;
+    let page = GqlPrListConnection::deserialize(connection)
+        .map_err(|e| unreadable(format!("could not parse the closed PR list: {e}")))?;
+    let next = if page.page_info.has_next_page {
+        match page.page_info.end_cursor.filter(|c| !c.is_empty()) {
+            Some(cursor) => Some(cursor),
+            None => {
+                return Err(unreadable(
+                    "the closed PR list reported a next page without a cursor".into(),
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    let Some(nodes) = page.nodes else {
+        return Err(unreadable("the closed PR list carried no nodes".into()));
+    };
+    let prs = nodes
+        .into_iter()
+        .flatten()
+        .map(|n| PrInfo {
+            number: n.number,
+            url: n.url,
+            title: n.title,
+            base_ref_name: n.base_ref_name,
+            head_ref_name: n.head_ref_name,
+            is_draft: n.is_draft,
+            state: n.state,
+            author: n.author.map(RawSearchAuthor::into_author),
+            labels: n
+                .labels
+                .map(|l| l.nodes.into_iter().flatten().collect())
+                .unwrap_or_default(),
+            created_at: n.created_at,
+            head_sha: n.head_ref_oid,
+            stack: None,
+            stack_unknown: false,
+            cross_repository: n.is_cross_repository,
+        })
+        .collect();
+    Ok((prs, next))
+}
+
+/// The paging loop behind [`gh_closed_pr_list`], over an injected page fetch
+/// `(first, after)`. Limits follow `gh pr list` (30 by default, 1..=1000). A failed
+/// run returns the fetch's own error, never a partial list. Like gh's lister, a
+/// number seen on an earlier page is skipped and only unique rows count toward the
+/// limit, so a list that shifts between requests never repeats a row. It can still
+/// come back short of a limit near the cap: the page cap binds before the skipped
+/// rows are made up. A continuation cursor that repeats fails the read whole: the
+/// walk would re-read one page up to the cap and report a short list as complete.
+/// The flag is true only when the page cap ended the walk with a cursor still pending
+/// and the limit unfilled; it says the walk stopped, not that older rows exist.
+async fn closed_pr_pages_with<F, Fut>(
+    limit: Option<u32>,
+    fetch: F,
+) -> AppResult<(Vec<PrInfo>, bool)>
+where
+    F: Fn(u32, Option<String>) -> Fut,
+    Fut: Future<Output = AppResult<String>>,
+{
+    let limit = limit.map_or(CLOSED_PR_DEFAULT_LIMIT, |n| n.clamp(1, CLOSED_PR_MAX_LIMIT)) as usize;
+    let mut prs: Vec<PrInfo> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursors = std::collections::HashSet::new();
+    let mut after: Option<String> = None;
+    for _ in 0..CLOSED_PR_MAX_PAGES {
+        let first = (limit - prs.len()).min(CLOSED_PR_PAGE_SIZE as usize) as u32;
+        let (rows, next) = parse_closed_pr_page(&fetch(first, after.take()).await?)?;
+        prs.extend(rows.into_iter().filter(|pr| seen.insert(pr.number)));
+        match next {
+            Some(cursor) if prs.len() < limit => {
+                if !cursors.insert(cursor.clone()) {
+                    return Err(gh_unreadable(
+                        "pull requests",
+                        "the closed PR list repeated a page cursor".into(),
+                    ));
+                }
+                after = Some(cursor);
+            }
+            _ => break,
+        }
+    }
+    // Each page takes `after`, so it is still set only when the last page continued.
+    let capped = after.is_some();
+    prs.truncate(limit);
+    Ok((prs, capped))
+}
+
+/// The `gh api graphql` argv for one closed-list page. Owner, name and cursor go
+/// through `-f`, which sends them raw: `-F` would read a value starting with `@`
+/// from a file. The first page carries no `after` at all.
+fn closed_pr_page_args(owner: &str, name: &str, first: u32, after: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "api".to_string(),
+        "graphql".to_string(),
+        "-f".to_string(),
+        format!("query={}", closed_pr_list_query(first)),
+        "-f".to_string(),
+        format!("owner={owner}"),
+        "-f".to_string(),
+        format!("name={name}"),
+    ];
+    if let Some(cursor) = after {
+        args.extend(["-f".to_string(), format!("after={cursor}")]);
+    }
+    args
+}
+
+/// Closed-without-merging PRs from GitHub's `pullRequests` connection, which,
+/// unlike the search API, includes archived pull requests; the flag is
+/// [`closed_pr_pages_with`]'s page-cap stop.
+async fn gh_closed_pr_list(
+    repo_path: &str,
+    slug: &str,
+    limit: Option<u32>,
+) -> AppResult<(Vec<PrInfo>, bool)> {
+    let Some((owner, name)) = slug.split_once('/') else {
+        return Err(AppError::Gh(
+            "could not determine the repository owner".into(),
+        ));
+    };
+    validate_graphql_embed(owner, "repository owner")?;
+    validate_graphql_embed(name, "repository name")?;
+    closed_pr_pages_with(limit, |first, after| async move {
+        let args = closed_pr_page_args(owner, name, first, after.as_deref());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_gh(Some(repo_path), &args, GH_TIMEOUT)
+            .await
+            .map(|out| out.stdout_lossy())
+    })
+    .await
 }
 
 /// The filtered PR list: the search read, joined with stack membership exactly as
@@ -2992,7 +6147,7 @@ pub struct PrCiStatus {
 /// One PR reference the frontend hands `forge_pr_list_ci` to hydrate row CI icons:
 /// the PR number plus its head SHA. The GitHub/GitLab arms need only the number
 /// (they query by number / iid); the Bitbucket arm needs `head_sha` for its
-/// per-commit statuses probe (it's "" for GitHub/GitLab list rows).
+/// per-commit statuses probe.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrCiRefIn {
@@ -3053,10 +6208,7 @@ fn rollup_state_to_ci(state: Option<&str>) -> String {
 fn parse_pr_url_repo(url: &str) -> AppResult<(String, String, String)> {
     let host = host_from_url(url)
         .ok_or_else(|| AppError::InvalidArgument(format!("not a PR url: {url}")))?;
-    let after = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(url);
+    let after = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     // Drop the authority; keep the path.
     let path = after.split_once('/').map(|(_, p)| p).unwrap_or("");
     let mut segs = path.split('/');
@@ -3493,29 +6645,20 @@ fn drop_superseded_relics(checks: Vec<RawCheck>, runs: &[CheckRunEvent]) -> Vec<
         .collect()
 }
 
-// NOTE: `gh pr edit` is unusable on older gh versions (its GraphQL query
-// still selects the sunset Projects-classic `projectCards` field, which the
-// API now rejects outright), so PR edits go through `gh api` instead: REST
-// for title/body, GraphQL mutations for labels.
+// NOTE: an edit without images goes through `gh api` (REST for title/body/base,
+// GraphQL mutations for labels): `gh pr edit` on older gh selects the sunset
+// Projects-classic `projectCards` field, which the API rejects. The image route,
+// `gh pr edit --attach` (`gh_pr_edit_attached`), runs only behind the gh >= 2.99.0
+// attach gate (`GH_ATTACH_FLOOR`).
 
-/// The PATCH argv for a PR edit. `base` is appended ONLY when retargeting: an
-/// absent field leaves the PR's base branch untouched.
-fn pr_edit_args(endpoint: &str, title: &str, body: &str, base: Option<&str>) -> Vec<String> {
-    let mut args = vec![
-        "api".to_string(),
-        "--method".to_string(),
-        "PATCH".to_string(),
-        endpoint.to_string(),
-        "-f".to_string(),
-        format!("title={title}"),
-        "-f".to_string(),
-        format!("body={body}"),
-    ];
+/// The PATCH body for a PR edit: one JSON object of strings. `base` is a member ONLY
+/// when retargeting: an absent field leaves the PR's base branch untouched.
+fn pr_edit_payload(title: &str, body: &str, base: Option<&str>) -> String {
+    let mut payload = serde_json::json!({ "title": title, "body": body });
     if let Some(base) = base {
-        args.push("-f".to_string());
-        args.push(format!("base={base}"));
+        payload["base"] = serde_json::Value::from(base);
     }
-    args
+    payload.to_string()
 }
 
 /// Build a failed `gh api` call's message from BOTH streams. `gh api` prints only
@@ -3553,11 +6696,10 @@ fn gh_api_error_message(stderr: &str, stdout: &str, code: i32) -> String {
     message
 }
 
-/// Run a `gh api` WRITE, returning its stdout body. Unlike `run_gh`, a failure
+/// A `gh api` WRITE's result: its stdout body on exit 0. Unlike `run_gh`, a failure
 /// carries BOTH streams through [`gh_api_error_message`] — these endpoints put the
 /// reason for a 422 in the response body, which a stderr-only error discards.
-async fn run_gh_api_write(repo_path: &str, args: &[&str]) -> AppResult<String> {
-    let out = run_gh_raw(Some(repo_path), args, GH_NETWORK_TIMEOUT).await?;
+fn gh_api_write_result(out: GhOutput) -> AppResult<String> {
     let stdout = out.stdout_lossy();
     if out.code != 0 {
         return Err(AppError::Gh(gh_api_error_message(
@@ -3567,6 +6709,47 @@ async fn run_gh_api_write(repo_path: &str, args: &[&str]) -> AppResult<String> {
         )));
     }
     Ok(stdout)
+}
+
+/// Run a `gh api` WRITE whose fields ride argv; a timeout is the generic may-have-landed
+/// hedge.
+async fn run_gh_api_write(repo_path: &str, args: &[&str]) -> AppResult<String> {
+    let out = run_gh_raw(Some(repo_path), args, GH_NETWORK_TIMEOUT)
+        .await
+        .map_err(|e| {
+            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+        })?;
+    gh_api_write_result(out)
+}
+
+/// `gh api --method <method> <endpoint>` with `payload` as the JSON request body on
+/// stdin, run in the repository; the raw output. User text sent this way never rides
+/// argv, so its length and line breaks reach the API as written.
+pub(crate) async fn run_gh_api_json(
+    repo_path: &str,
+    method: &str,
+    endpoint: &str,
+    payload: &str,
+) -> AppResult<GhOutput> {
+    let args = ["api", "--method", method, endpoint, "--input", "-"];
+    let cwd = std::path::Path::new(repo_path);
+    run_gh_raw_in_dir(repo_path, cwd, &args, payload, GH_NETWORK_TIMEOUT).await
+}
+
+/// [`run_gh_api_json`] read as a write: both streams on failure, and a timeout as the
+/// generic may-have-landed hedge, which a caller with a noun re-leads.
+pub(crate) async fn run_gh_api_write_json(
+    repo_path: &str,
+    method: &str,
+    endpoint: &str,
+    payload: &str,
+) -> AppResult<String> {
+    let out = run_gh_api_json(repo_path, method, endpoint, payload)
+        .await
+        .map_err(|e| {
+            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+        })?;
+    gh_api_write_result(out)
 }
 
 /// Updates a PR's title and body via the REST API, and its base branch when `base`
@@ -3589,12 +6772,67 @@ pub async fn gh_pr_edit(
     // Lens slug into a literal `repos/<slug>/…` path — `gh api` has no `-R` flag.
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let endpoint = format!("repos/{slug}/pulls/{number}");
-    let args = pr_edit_args(&endpoint, title, &body, base.as_deref());
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = run_gh_api_write(&repo_path, &arg_refs).await;
+    let payload = pr_edit_payload(title, &body, base.as_deref());
+    let result = run_gh_api_write_json(&repo_path, "PATCH", &endpoint, &payload).await;
     invalidate_stack_memo_after(&slug, &result);
+    let landed = crate::forge::LandedWrite::Saved("pull request");
+    let result = result.map_err(|e| crate::forge::timed_out_write(e, "GitHub", landed));
     result?;
     Ok(())
+}
+
+/// `gh pr edit` argv for an edit carrying images, without the body (the choke point
+/// pipes it). The title is sent trimmed, as the REST route sends it; `--base` only when
+/// retargeting.
+pub(crate) fn pr_edit_attach_args<'a>(
+    n: &'a str,
+    slug: &'a str,
+    title: &'a str,
+    base: Option<&'a str>,
+    names: &'a [String],
+) -> Vec<&'a str> {
+    let mut args = vec!["pr", "edit", n, "--repo", slug, "--title", title.trim()];
+    if let Some(base) = base {
+        args.extend(["--base", base]);
+    }
+    args.extend(attach_tail(names));
+    args
+}
+
+/// Updates a PR's title, body and (when given) base with `gh pr edit --attach`, run in
+/// the staging folder. gh drops the typed body when the first upload fails while still
+/// saving the title and base, so the outcome comes from [`settle_attached_edit`].
+pub async fn gh_pr_edit_attached(
+    repo_path: String,
+    number: u64,
+    title: String,
+    body: String,
+    lens: Option<String>,
+    base: Option<String>,
+    staged: StagedRefs,
+) -> AppResult<EditOutcome> {
+    if title.trim().is_empty() {
+        return Err(AppError::InvalidArgument("a PR title is required".into()));
+    }
+    // The base reaches argv on this route, where REST sends it as a field.
+    if let Some(base) = &base {
+        validate_branch(base)?;
+    }
+    let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
+    let n = number.to_string();
+    let args = pr_edit_attach_args(&n, &slug, &title, base.as_deref(), &staged.names);
+    let result = run_gh_maybe_attached(
+        &repo_path,
+        &slug,
+        &args,
+        &body,
+        Some(&staged),
+        AttachedWrite::PrEdit,
+    )
+    .await;
+    invalidate_stack_memo_after(&slug, &result);
+    let out = result?;
+    settle_attached_edit(&repo_path, &slug, out, &staged, Readback::Pull(number)).await
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3626,7 +6864,9 @@ pub(crate) fn validate_graphql_embed(value: &str, what: &str) -> AppResult<()> {
     if ok {
         Ok(())
     } else {
-        Err(AppError::InvalidArgument(format!("invalid {what}: {value}")))
+        Err(AppError::InvalidArgument(format!(
+            "invalid {what}: {value}"
+        )))
     }
 }
 
@@ -3638,7 +6878,9 @@ pub async fn gh_repo_labels(repo_path: String, lens: Option<String>) -> AppResul
     // upstream's labels. `gh_lens_slug` returns "owner/repo".
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let Some((owner, name)) = slug.split_once('/') else {
-        return Err(AppError::Gh("could not determine the repository owner".into()));
+        return Err(AppError::Gh(
+            "could not determine the repository owner".into(),
+        ));
     };
     validate_graphql_embed(owner, "repository owner")?;
     validate_graphql_embed(name, "repository name")?;
@@ -3691,7 +6933,9 @@ pub async fn gh_branch_protections(repo_path: String) -> AppResult<Vec<GhBranchP
     // upstream's branch protections. `gh_origin_slug` returns "owner/repo".
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let Some((owner, name)) = slug.split_once('/') else {
-        return Err(AppError::Gh("could not determine the repository owner".into()));
+        return Err(AppError::Gh(
+            "could not determine the repository owner".into(),
+        ));
     };
     validate_graphql_embed(owner, "repository owner")?;
     validate_graphql_embed(name, "repository name")?;
@@ -3799,7 +7043,9 @@ pub async fn gh_pr_poll(repo_path: String) -> AppResult<Vec<PrPollInfo>> {
     // would poll the upstream's PRs. Pinned, the poller reads the fork's own PRs.
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let Some((owner, name)) = slug.split_once('/') else {
-        return Err(AppError::Gh("could not determine the repository owner".into()));
+        return Err(AppError::Gh(
+            "could not determine the repository owner".into(),
+        ));
     };
     validate_graphql_embed(owner, "repository owner")?;
     validate_graphql_embed(name, "repository name")?;
@@ -3811,19 +7057,18 @@ pub async fn gh_pr_poll(repo_path: String) -> AppResult<Vec<PrPollInfo>> {
         GH_NETWORK_TIMEOUT,
     )
     .await?;
-    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
-        gh_unreadable(
-            "pull requests",
-            format!("could not parse the PR poll: {e}"),
-        )
-    })?;
+    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy())
+        .map_err(|e| gh_unreadable("pull requests", format!("could not parse the PR poll: {e}")))?;
     let nodes = value
         .pointer("/data/repository/pullRequests/nodes")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
     let str_at = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_str()).unwrap_or("").to_string()
+        v.pointer(p)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
     };
     let mut prs: Vec<PrPollInfo> = nodes
         .iter()
@@ -3954,7 +7199,9 @@ fn pr_head_ref_from_value(value: &serde_json::Value) -> PrHeadRef {
 pub async fn gh_pr_head_ref(repo_path: String, number: u64) -> AppResult<PrHeadRef> {
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let Some((owner, name)) = slug.split_once('/') else {
-        return Err(AppError::Gh("could not determine the repository owner".into()));
+        return Err(AppError::Gh(
+            "could not determine the repository owner".into(),
+        ));
     };
     validate_graphql_embed(owner, "repository owner")?;
     validate_graphql_embed(name, "repository name")?;
@@ -4016,7 +7263,8 @@ pub async fn gh_pr_edit_labels(
         &["api", "graphql", "-f", &format!("query={query}")],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -4189,7 +7437,11 @@ fn real_check_time(s: &str) -> bool {
 /// A `gh pr view` date, cleared to `""` when absent or the Go-zero sentinel (see
 /// `real_check_time`) so the frontend's `date &&` guards skip it.
 fn real_time_or_empty(s: String) -> String {
-    if real_check_time(&s) { s } else { String::new() }
+    if real_check_time(&s) {
+        s
+    } else {
+        String::new()
+    }
 }
 
 #[derive(Deserialize)]
@@ -4217,6 +7469,10 @@ struct RawPr {
     /// event data to this head, where the commit list can stop short of it.
     #[serde(default, deserialize_with = "null_to_default")]
     head_ref_oid: String,
+    /// The pull request's stored base commit (`baseRefOid`), not the live base tip;
+    /// empty from a gh older than 2.63.0, which reads the view without it.
+    #[serde(default, deserialize_with = "null_to_default")]
+    base_ref_oid: String,
     #[serde(default)]
     additions: u32,
     #[serde(default)]
@@ -4254,6 +7510,9 @@ struct RawPr {
     /// it, which the frontend must not read as a denial.
     #[serde(default)]
     maintainer_can_modify: Option<bool>,
+    /// `HeadOwner`, never `RawLogin`: a `{"login":null}` must not fail this one parse.
+    #[serde(default)]
+    head_repository_owner: Option<HeadOwner>,
 }
 
 /// Whether a merge/pull request can currently merge, provider-neutral. `state` is
@@ -4602,6 +7861,11 @@ pub struct PrDetails {
     /// Bitbucket's newest commit (its PR source hash is abbreviated);
     /// null when none could be read.
     pub head_sha: Option<String>,
+    /// The pull request's stored base commit (GitHub's `baseRefOid`, GitLab's
+    /// `diff_refs.base_sha`), not the live base tip: an identity for the diff read and
+    /// never a merge base to compute with; null where the forge names none (Bitbucket,
+    /// or a gh older than 2.63.0).
+    pub base_sha: Option<String>,
     pub additions: u32,
     pub deletions: u32,
     pub url: String,
@@ -4705,6 +7969,10 @@ pub struct PrDetails {
     /// ("allow edits by maintainers"). GitHub only — `None` means unknown
     /// (GitLab/Bitbucket, or a projection that didn't carry it), never "no".
     pub maintainer_can_modify: Option<bool>,
+    /// The head repository owner's login (GitHub) or workspace slug (Bitbucket),
+    /// trimmed. `None` when the forge can't name it: a deleted or unreadable fork,
+    /// and always on GitLab, whose MR payload carries only the project id.
+    pub head_repository_owner: Option<String>,
     /// The conversation is locked. GitHub: `pullRequest.locked` (false when unreadable,
     /// see `lock_unknown`); GitLab: the MR's `discussion_locked`; Bitbucket: false.
     pub locked: bool,
@@ -4722,6 +7990,10 @@ pub struct PrDetails {
     /// Whether the viewer may react. GitHub: `pullRequest.viewerCanReact` verbatim;
     /// GitLab: the same value as `viewer_can_comment`; Bitbucket: `None`.
     pub viewer_can_react: Option<bool>,
+    /// The MR/PR's own delete-source-branch-on-merge choice: GitLab's
+    /// `force_remove_source_branch`, Bitbucket's `close_source_branch`. `None` when
+    /// unread or not a boolean, and always on GitHub, which has no per-PR flag.
+    pub delete_source_branch: Option<bool>,
 }
 
 /// GitHub's pull-request commits endpoint returns at most 250 commits.
@@ -4800,7 +8072,7 @@ pub struct ApprovalState {
     pub viewer_requested_changes: bool,
 }
 
-const PR_VIEW_FIELDS: &str = "id,number,title,body,author,state,isDraft,baseRefName,headRefName,headRefOid,additions,deletions,url,commits,files,reviews,comments,statusCheckRollup,labels,assignees,reviewRequests,mergeable,mergeStateStatus,isCrossRepository,maintainerCanModify";
+const PR_VIEW_FIELDS: &str = "id,number,title,body,author,state,isDraft,baseRefName,headRefName,headRefOid,baseRefOid,additions,deletions,url,commits,files,reviews,comments,statusCheckRollup,labels,assignees,reviewRequests,mergeable,mergeStateStatus,isCrossRepository,maintainerCanModify,headRepositoryOwner";
 
 /// Never add review-level `viewerCannotUpdateReasons` here: it errors while a PR is
 /// archived and would take the merge settings down with it. The top-level PR fields
@@ -5349,7 +8621,8 @@ pub async fn gh_pr_comments_view(
     })
 }
 
-/// Narrow fields avoid the full view's stack, check-run and merge-settings reads.
+/// The `gh pr view` argv over a caller's `--json` field list (a narrow list or
+/// the full view's).
 fn lean_pr_view_args<'a>(n: &'a str, slug: &'a str, fields: &'a str) -> [&'a str; 7] {
     ["pr", "view", n, "--repo", slug, "--json", fields]
 }
@@ -5415,6 +8688,54 @@ pub async fn gh_pr_title_body(
     Ok((raw.title, raw.body))
 }
 
+/// `gh pr view` over [`PR_VIEW_FIELDS`]. A gh older than 2.63.0 refuses the whole read
+/// over `baseRefOid`, so that exact refusal re-runs the view without it (`baseSha` null).
+async fn run_pr_view(repo_path: &str, n: &str, slug: &str) -> AppResult<GhOutput> {
+    pr_view_retrying_base_oid(n, slug, |argv| async move {
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        run_gh(Some(repo_path), &argv, GH_TIMEOUT).await
+    })
+    .await
+}
+
+/// [`run_pr_view`]'s retry over any gh runner, so a test can sequence the two answers.
+async fn pr_view_retrying_base_oid<F, Fut>(n: &str, slug: &str, mut run: F) -> AppResult<GhOutput>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<GhOutput>>,
+{
+    let argv = |fields: &str| {
+        lean_pr_view_args(n, slug, fields)
+            .map(str::to_string)
+            .to_vec()
+    };
+    let first = run(argv(PR_VIEW_FIELDS)).await;
+    if !refuses_base_ref_oid(&first) {
+        return first;
+    }
+    run(argv(&pr_view_fields_without_base_oid())).await
+}
+
+/// The view's stored base sha; an empty `baseRefOid` (an older gh's view) is unknown.
+fn stored_base_sha(base_ref_oid: String) -> Option<String> {
+    (!base_ref_oid.is_empty()).then_some(base_ref_oid)
+}
+
+/// gh names the unknown field on its first line, then lists the fields it knows.
+fn refuses_base_ref_oid(result: &AppResult<GhOutput>) -> bool {
+    matches!(result, Err(AppError::Gh(msg))
+        if crate::github::issue::is_unknown_json_field(msg)
+            && msg.lines().next().is_some_and(|line| line.contains("\"baseRefOid\"")))
+}
+
+fn pr_view_fields_without_base_oid() -> String {
+    PR_VIEW_FIELDS
+        .split(',')
+        .filter(|field| *field != "baseRefOid")
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Full details for one PR's read view.
 pub async fn gh_pr_view(
     repo_path: String,
@@ -5430,10 +8751,9 @@ pub async fn gh_pr_view(
     // Stack membership rides alongside the view AND is bounded — per hop, inside
     // `gh_pr_stack`, so a slow member fetch can't discard a membership already
     // established. Timing out hop 1 is a FAILED probe, not "unstacked".
-    let view_args = ["pr", "view", &n, "--repo", &slug, "--json", PR_VIEW_FIELDS];
     // The check-run events ride alongside too, so the collapse adds no serial hop.
     let (out, probe, check_runs) = tokio::join!(
-        run_gh(Some(&repo_path), &view_args, GH_TIMEOUT),
+        run_pr_view(&repo_path, &n, &slug),
         gh_pr_stack(&repo_path, &slug, number),
         Box::pin(gh_check_run_events(&repo_path, &slug, number)),
     );
@@ -5474,7 +8794,8 @@ pub async fn gh_pr_view(
     } else {
         None
     };
-    let graphql_files = raw.files
+    let graphql_files = raw
+        .files
         .into_iter()
         .map(|f| PrFileOut {
             path: f.path,
@@ -5553,6 +8874,7 @@ pub async fn gh_pr_view(
         base_ref_name: raw.base_ref_name,
         head_ref_name: raw.head_ref_name,
         head_sha: (!raw.head_ref_oid.is_empty()).then_some(raw.head_ref_oid),
+        base_sha: stored_base_sha(raw.base_ref_oid),
         additions: raw.additions,
         deletions: raw.deletions,
         url: raw.url,
@@ -5620,11 +8942,14 @@ pub async fn gh_pr_view(
         mergeability,
         cross_repository: raw.is_cross_repository,
         maintainer_can_modify: raw.maintainer_can_modify,
+        head_repository_owner: head_owner_login(raw.head_repository_owner.as_ref())
+            .map(str::to_string),
         locked: conversation.locked,
         lock_unknown: conversation.lock_unknown,
         active_lock_reason: conversation.active_lock_reason,
         viewer_can_comment: conversation.viewer_can_comment,
         viewer_can_react: conversation.viewer_can_react,
+        delete_source_branch: None,
     })
 }
 
@@ -5742,7 +9067,11 @@ pub async fn set_pr_reviewers(
         args.push("--remove-reviewer");
         args.push(&remove_csv);
     }
-    run_gh(Some(repo_path), &args, GH_NETWORK_TIMEOUT).await?;
+    run_gh(Some(repo_path), &args, GH_NETWORK_TIMEOUT)
+        .await
+        .map_err(|e| {
+            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+        })?;
     Ok(())
 }
 
@@ -5755,17 +9084,26 @@ pub async fn reviewer_candidates(
     repo_path: &str,
     number: Option<u64>,
     lens: Option<&str>,
-) -> AppResult<Vec<crate::forge::model::ForgeUserRef>> {
-    let logins =
+) -> AppResult<crate::forge::model::ForgeUserList> {
+    let (logins, truncated) =
         crate::github::issue::gh_assignable_users(repo_path.to_string(), lens.map(str::to_string))
             .await?;
     let exclude = match number {
-        Some(n) => pr_author_login(repo_path, n, lens).await.unwrap_or_default(),
+        Some(n) => pr_author_login(repo_path, n, lens)
+            .await
+            .unwrap_or_default(),
         None => current_login(repo_path).await.unwrap_or_default(),
     };
-    let mut out: Vec<crate::forge::model::ForgeUserRef> = logins
+    Ok(reviewer_list_from(logins, &exclude, truncated))
+}
+
+fn reviewer_list_from(
+    logins: Vec<String>,
+    exclude: &str,
+    truncated: bool,
+) -> crate::forge::model::ForgeUserList {
+    let refs = logins
         .into_iter()
-        .filter(|l| !l.is_empty() && *l != exclude)
         .map(|l| crate::forge::model::ForgeUserRef {
             id: l.clone(),
             label: l,
@@ -5774,8 +9112,12 @@ pub async fn reviewer_candidates(
             is_bot: false,
         })
         .collect();
-    out.sort_by_key(|a| a.label.to_lowercase());
-    Ok(out)
+    crate::forge::model::ForgeUserList::build(
+        refs,
+        exclude,
+        truncated,
+        crate::forge::USER_LIST_CEILING,
+    )
 }
 
 const PR_REACTIONS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ reactionGroups{ content viewerHasReacted reactors{ totalCount } } comments(first:100){ nodes{ id reactionGroups{ content viewerHasReacted reactors{ totalCount } } } } } } }";
@@ -6088,8 +9430,7 @@ pub async fn gh_pr_diff(repo_path: String, number: u64, lens: Option<String>) ->
         }
         Err(e) => return Err(e),
     };
-    let (text, _) =
-        crate::git::diff::truncate_at_char_boundary(out.stdout_lossy(), 2_000_000);
+    let (text, _) = crate::git::diff::truncate_at_char_boundary(out.stdout_lossy(), 2_000_000);
     Ok(text)
 }
 
@@ -6098,7 +9439,9 @@ pub async fn gh_pr_diff(repo_path: String, number: u64, lens: Option<String>) ->
 /// values before any network call rather than passing a guessed path to gh.
 fn validate_commit_oid(oid: &str) -> AppResult<()> {
     if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(AppError::InvalidArgument(format!("invalid commit id: {oid}")));
+        return Err(AppError::InvalidArgument(format!(
+            "invalid commit id: {oid}"
+        )));
     }
     Ok(())
 }
@@ -6254,7 +9597,8 @@ pub async fn commit_comment_create(
         &payload.to_string(),
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Posted))?;
     Ok(())
 }
 
@@ -6284,7 +9628,10 @@ pub async fn commit_comment_edit(
         &payload.to_string(),
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Saved("comment"))
+    })?;
     Ok(())
 }
 
@@ -6308,7 +9655,8 @@ pub async fn commit_comment_delete(
         &["api", "-X", "DELETE", &endpoint],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -6336,7 +9684,9 @@ async fn head_ref_oid(repo_path: &str, number: u64, lens: Option<&str>) -> AppRe
     .await?;
     let oid = out.stdout_lossy().trim().to_string();
     if oid.is_empty() {
-        return Err(AppError::Gh("could not resolve the pull request head commit".into()));
+        return Err(AppError::Gh(
+            "could not resolve the pull request head commit".into(),
+        ));
     }
     Ok(oid)
 }
@@ -6392,7 +9742,8 @@ pub async fn thread_create(
         &payload.to_string(),
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Posted))?;
     Ok(())
 }
 
@@ -6413,10 +9764,14 @@ pub async fn review_submit(
         "comment" => "COMMENT",
         "approve" => "APPROVE",
         "request_changes" => "REQUEST_CHANGES",
-        other => return Err(AppError::InvalidArgument(format!("invalid verdict: {other}"))),
+        other => {
+            return Err(AppError::InvalidArgument(format!(
+                "invalid verdict: {other}"
+            )))
+        }
     };
-    // Anchor the review's inline comments against the head the reviewer's lines were
-    // computed on (not whatever head exists at submit time), like `thread_create`.
+    // The head is read at submit time, like `thread_create`, so inline comments anchor
+    // to the head the forge names then.
     let commit_id = head_ref_oid(repo_path, number, lens).await?;
     let mut payload = serde_json::json!({ "event": event, "commit_id": commit_id });
     if let Some(s) = summary.filter(|s| !s.trim().is_empty()) {
@@ -6448,7 +9803,8 @@ pub async fn review_submit(
         &payload.to_string(),
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     let total = comments.len() as u32;
     Ok(ReviewSubmitOut {
         posted: total,
@@ -6982,18 +10338,17 @@ fn external_reviews_truncated(pr: Option<&serde_json::Value>) -> bool {
 /// replies with no opener.
 fn external_items_from_thread_nodes(nodes: &[serde_json::Value]) -> Vec<ExternalReviewItem> {
     let str_at = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_str()).unwrap_or("").to_string()
+        v.pointer(p)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
     };
-    let is_bot = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_str()) == Some("Bot")
-    };
+    let is_bot =
+        |v: &serde_json::Value, p: &str| v.pointer(p).and_then(|x| x.as_str()) == Some("Bot");
 
     let mut items: Vec<ExternalReviewItem> = Vec::new();
     for t in nodes {
-        let Some(comments) = t
-            .pointer("/comments/nodes")
-            .and_then(|v| v.as_array())
-        else {
+        let Some(comments) = t.pointer("/comments/nodes").and_then(|v| v.as_array()) else {
             continue;
         };
         // Convert to `u64` BEFORE the `originalLine` fallback — a present-but-null
@@ -7081,11 +10436,13 @@ pub async fn gh_pr_external_reviews(
     let pr = value.pointer("/data/repository/pullRequest");
 
     let str_at = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_str()).unwrap_or("").to_string()
+        v.pointer(p)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
     };
-    let is_bot = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_str()) == Some("Bot")
-    };
+    let is_bot =
+        |v: &serde_json::Value, p: &str| v.pointer(p).and_then(|x| x.as_str()) == Some("Bot");
 
     let mut items: Vec<ExternalReviewItem> = Vec::new();
 
@@ -7303,11 +10660,13 @@ where
     GFut: std::future::Future<Output = AppResult<String>>,
 {
     let str_at = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_str()).unwrap_or("").to_string()
+        v.pointer(p)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
     };
-    let bool_at = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_bool()).unwrap_or(false)
-    };
+    let bool_at =
+        |v: &serde_json::Value, p: &str| v.pointer(p).and_then(|x| x.as_bool()).unwrap_or(false);
     // One review-thread comment node → the neutral `PrThreadOut`. Shared with the
     // >50-reply top-up so both map identically.
     let map_comment = |c: &serde_json::Value| PrThreadOut {
@@ -7335,12 +10694,13 @@ where
     let mut replies_truncated = false;
     // Bounded at 5 pages (500 threads) — a larger PR truncates rather than looping.
     for _ in 0..5 {
-        let value: serde_json::Value = serde_json::from_str(&fetch_page(cursor).await?).map_err(|e| {
-            gh_unreadable(
-                "the review threads",
-                format!("could not parse the PR review threads: {e}"),
-            )
-        })?;
+        let value: serde_json::Value =
+            serde_json::from_str(&fetch_page(cursor).await?).map_err(|e| {
+                gh_unreadable(
+                    "the review threads",
+                    format!("could not parse the PR review threads: {e}"),
+                )
+            })?;
 
         let review_threads = value.pointer("/data/repository/pullRequest/reviewThreads");
         if let Some(nodes) = review_threads
@@ -7455,23 +10815,18 @@ pub async fn gh_pr_reply_review_thread(
     if body.trim().is_empty() {
         return Err(AppError::InvalidArgument("a reply is required".into()));
     }
-    run_gh(
+    run_gh_input(
         Some(&repo_path),
-        &[
-            "api",
-            "graphql",
-            "-f",
-            "query=mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}",
-            "-f",
-            &format!("id={thread_id}"),
-            "-f",
-            &format!("body={body}"),
-        ],
+        &GRAPHQL_INPUT_ARGS,
+        &id_body_input(REPLY_THREAD_MUTATION, &thread_id, &body),
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Posted))?;
     Ok(())
 }
+
+const REPLY_THREAD_MUTATION: &str = "mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}";
 
 /// Resolves or unresolves a review thread by its GraphQL node id.
 pub async fn gh_pr_resolve_review_thread(
@@ -7496,7 +10851,8 @@ pub async fn gh_pr_resolve_review_thread(
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -7546,17 +10902,37 @@ fn rest_pull_to_pr_info(p: GhPrRestPull) -> PrInfo {
     }
 }
 
-/// Build the REST endpoint for the upstream-lens duplicate probe:
-/// `repos/<parent_slug>/pulls?head=<fork_owner>:<head>&state=open`. `fork_owner` and
-/// `head` are the only untrusted VALUES, so each is percent-encoded via
-/// [`encode_query_value`](crate::forge::encode_query_value) — a legal-but-hostile
-/// refname like `feat&state=all` can't inject a query parameter. The `:` separator
-/// stays LITERAL (GitHub's filter needs a real colon); `parent_slug` is a validated
-/// `owner/repo` path. Pure — unit-tested.
-fn upstream_pulls_endpoint(parent_slug: &str, fork_owner: &str, head: &str) -> String {
-    let owner = crate::forge::encode_query_value(fork_owner);
-    let head = crate::forge::encode_query_value(head);
-    format!("repos/{parent_slug}/pulls?head={owner}:{head}&state=open")
+/// The `gh api` argv reading open requests in `repo_slug` headed on `owner`'s `head`,
+/// `per_page` rows when given. The filter rides raw `-f` fields under an explicit GET,
+/// never the endpoint path: gh rewrites `:owner`, `:repo` and `:branch` inside a path, and
+/// encodes a field's value itself, so `owner` and `head` go in unencoded. Pure.
+fn pulls_by_head_args(
+    repo_slug: &str,
+    owner: &str,
+    head: &str,
+    per_page: Option<usize>,
+) -> Vec<String> {
+    let mut args = vec![
+        "api".to_string(),
+        "--method".into(),
+        "GET".into(),
+        format!("repos/{repo_slug}/pulls"),
+        "-f".into(),
+        format!("head={owner}:{head}"),
+        "-f".into(),
+        "state=open".into(),
+    ];
+    if let Some(n) = per_page {
+        args.push("-f".into());
+        args.push(format!("per_page={n}"));
+    }
+    args
+}
+
+/// The upstream-lens duplicate probe's read of `parent_slug`'s requests headed on
+/// `fork_owner`'s `head`. Pure.
+fn upstream_pulls_args(parent_slug: &str, fork_owner: &str, head: &str) -> Vec<String> {
+    pulls_by_head_args(parent_slug, fork_owner, head, None)
 }
 
 /// The projection for the branch duplicate probe. `isCrossRepository` is load-bearing:
@@ -7587,13 +10963,9 @@ pub async fn gh_prs_for_branch(
         let parent_slug = crate::github::gh_lens_slug(&repo_path, Some("upstream")).await?;
         let origin_slug = crate::github::gh_lens_slug(&repo_path, None).await?;
         let fork_owner = crate::github::fork_owner_of(&origin_slug);
-        let endpoint = upstream_pulls_endpoint(&parent_slug, fork_owner, &head);
-        let out = run_gh(
-            Some(&repo_path),
-            &["api", "--method", "GET", &endpoint],
-            GH_TIMEOUT,
-        )
-        .await?;
+        let args = upstream_pulls_args(&parent_slug, fork_owner, &head);
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_gh(Some(&repo_path), &argv, GH_TIMEOUT).await?;
         let pulls: Vec<GhPrRestPull> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
             gh_unreadable(
                 "pull requests",
@@ -7607,23 +10979,731 @@ pub async fn gh_prs_for_branch(
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let out = run_gh(
         Some(&repo_path),
-        &[
-            "pr",
-            "list",
-            "--repo",
-            &slug,
-            "--head",
-            &head,
-            "--state",
-            "open",
-            "--json",
-            PRS_FOR_BRANCH_FIELDS,
-        ],
+        &prs_for_branch_argv(&slug, &head),
         GH_TIMEOUT,
     )
     .await?;
-    serde_json::from_str(&out.stdout_lossy())
+    parse_prs_for_branch(&out.stdout_lossy())
+}
+
+/// The duplicate probe's open-PR list argv for `head` in `slug`.
+fn prs_for_branch_argv<'a>(slug: &'a str, head: &'a str) -> [&'a str; 10] {
+    [
+        "pr",
+        "list",
+        "--repo",
+        slug,
+        "--head",
+        head,
+        "--state",
+        "open",
+        "--json",
+        PRS_FOR_BRANCH_FIELDS,
+    ]
+}
+
+fn parse_prs_for_branch(stdout: &str) -> AppResult<Vec<PrInfo>> {
+    serde_json::from_str(stdout)
         .map_err(|e| gh_unreadable("pull requests", format!("could not parse gh pr list: {e}")))
+}
+
+/// Rows per page the remote-branch lookup asks GitHub for.
+pub(crate) const LOOKUP_PAGE: usize = 100;
+
+/// The lookup's `pulls` read for requests in `repo_slug` headed on `owner`'s `head`, a
+/// page of [`LOOKUP_PAGE`]: the owner filter runs on the server, so other owners'
+/// same-named branches never take a slot. Pure.
+fn lookup_pulls_args(repo_slug: &str, owner: &str, head: &str) -> Vec<String> {
+    pulls_by_head_args(repo_slug, owner, head, Some(LOOKUP_PAGE))
+}
+
+/// The REST rows of a lookup read and how many of them wouldn't parse.
+fn parse_lookup_rows<T: serde::de::DeserializeOwned>(
+    rows: Vec<serde_json::Value>,
+) -> (Vec<T>, usize) {
+    let total = rows.len();
+    let parsed: Vec<T> = rows
+        .into_iter()
+        .filter_map(|row| serde_json::from_value(row).ok())
+        .collect();
+    let dropped = total - parsed.len();
+    (parsed, dropped)
+}
+
+/// One lookup read of `args` on `host`, handed to [`lookup_scope_read`].
+async fn lookup_pulls_read(
+    repo_path: &str,
+    host: &str,
+    args: &[String],
+    keep: impl FnOnce(Vec<serde_json::Value>) -> (Vec<crate::forge::RemoteBranchPull>, usize),
+) -> AppResult<crate::forge::ScopeRead> {
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_gh_on_host(Some(repo_path), Some(host), &argv, GH_TIMEOUT).await?;
+    lookup_scope_read(&out.stdout_lossy(), keep)
+}
+
+/// A lookup read's answer as one scope: the rows `keep` kept, incomplete when the RAW
+/// page filled or a row was dropped as unreadable. Pure.
+fn lookup_scope_read(
+    stdout: &str,
+    keep: impl FnOnce(Vec<serde_json::Value>) -> (Vec<crate::forge::RemoteBranchPull>, usize),
+) -> AppResult<crate::forge::ScopeRead> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(stdout).map_err(|e| {
+        gh_unreadable(
+            "pull requests",
+            format!("could not parse gh api pulls: {e}"),
+        )
+    })?;
+    let raw = rows.len();
+    let (kept, dropped) = keep(rows);
+    Ok(
+        crate::forge::ScopeRead::paged(kept, raw, LOOKUP_PAGE).dropping(dropped, || {
+            gh_unreadable(
+                "pull requests",
+                format!("could not parse {dropped} of the gh api pulls rows"),
+            )
+        }),
+    )
+}
+
+/// The repository the lookup reads, as `repos/<slug>` names it: GitHub answers an old
+/// name or owner with the moved repository, so these spellings, never the URL's, build
+/// both scopes' reads. `parent` is the fork's parent, None when it is not a fork; its
+/// `Err` holds the gh message of an unreadable fork answer and fails the parent scope alone.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct GhLookupRepo {
+    full_name: String,
+    owner: String,
+    parent: Result<Option<String>, String>,
+}
+
+/// Reads `repos/<slug>` on `host` for both lookup scopes.
+pub(crate) async fn gh_lookup_repo_on_host(
+    repo_path: &str,
+    host: &str,
+    slug: &str,
+) -> AppResult<GhLookupRepo> {
+    let out = run_gh_on_host(
+        Some(repo_path),
+        Some(host),
+        &["api", &format!("repos/{slug}")],
+        GH_TIMEOUT,
+    )
+    .await?;
+    let repo: GhRepoForkOf = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gh_unreadable(
+            "the repository",
+            format!("could not parse gh api repos: {e}"),
+        )
+    })?;
+    gh_lookup_repo(&repo)
+}
+
+/// The canonical name and owner of a `repos/<slug>` answer, validated as a parent's name
+/// is, then the fork decision [`gh_fork_parent`] makes. Pure.
+fn gh_lookup_repo(repo: &GhRepoForkOf) -> AppResult<GhLookupRepo> {
+    let full_name = repo.full_name.as_deref().filter(|f| valid_full_name(f));
+    let owner = repo
+        .owner
+        .as_ref()
+        .and_then(|o| o.login.as_deref())
+        .filter(|o| crate::forge::validate_owner(o).is_ok());
+    let (Some(full_name), Some(owner)) = (full_name, owner) else {
+        return Err(gh_unreadable(
+            "the repository",
+            "the answer carried no usable full_name or owner.login".into(),
+        ));
+    };
+    Ok(GhLookupRepo {
+        full_name: full_name.to_string(),
+        owner: owner.to_string(),
+        parent: gh_fork_parent(repo).map_err(|e| e.to_string()),
+    })
+}
+
+/// `owner/name`, each part valid as GitHub spells it.
+fn valid_full_name(full: &str) -> bool {
+    full.split_once('/').is_some_and(|(owner, name)| {
+        crate::forge::validate_owner(owner).is_ok()
+            && crate::forge::validate_repo_name(name).is_ok()
+    })
+}
+
+/// The repository scope's endpoint: requests in the canonical repository headed on its
+/// canonical owner's `head`. Pure.
+fn repository_pulls_args(repo: &GhLookupRepo, head: &str) -> Vec<String> {
+    lookup_pulls_args(&repo.full_name, &repo.owner, head)
+}
+
+/// Open PRs in the repository itself headed on `head`, read on `host`, the host the
+/// caller resolved from the remote's own URL: `run_gh` pins origin's host and would read
+/// the repository on the wrong one.
+pub(crate) async fn gh_open_prs_on_host(
+    repo_path: &str,
+    host: &str,
+    repo: &GhLookupRepo,
+    head: &str,
+) -> AppResult<crate::forge::ScopeRead> {
+    let args = repository_pulls_args(repo, head);
+    lookup_pulls_read(repo_path, host, &args, |rows| {
+        repository_rows_headed_on(rows, head, &repo.full_name)
+    })
+    .await
+}
+
+/// A REST `pulls` item as the repository scope reads it. The repositories stay loose
+/// values so a missing id is counted, not a parse failure of the row.
+#[derive(Deserialize)]
+struct GhLookupPull {
+    number: u64,
+    html_url: String,
+    #[serde(default)]
+    title: String,
+    head: GhLookupSide,
+    #[serde(default)]
+    base: Option<GhLookupSide>,
+    #[serde(default)]
+    draft: bool,
+}
+
+#[derive(Deserialize)]
+struct GhLookupSide {
+    #[serde(rename = "ref", default)]
+    ref_name: Option<String>,
+    #[serde(default)]
+    repo: Option<serde_json::Value>,
+}
+
+impl GhLookupSide {
+    /// The branch name, None when the row carries none (absent, null or empty).
+    fn branch(&self) -> Option<&str> {
+        self.ref_name.as_deref().filter(|r| !r.is_empty())
+    }
+}
+
+/// The repository scope's rows: headed on `head` exactly, from the repository itself,
+/// told by `head.repo.id == base.repo.id` (ids survive a rename or transfer; names don't).
+/// A null head repository is a deleted fork's and is skipped; a row without a head branch,
+/// and a matching row with either id missing, are counted with the rows that won't parse.
+/// `repo` labels the kept rows. Pure.
+fn repository_rows_headed_on(
+    rows: Vec<serde_json::Value>,
+    head: &str,
+    repo: &str,
+) -> (Vec<crate::forge::RemoteBranchPull>, usize) {
+    let id_of = |r: &serde_json::Value| r.get("id").and_then(serde_json::Value::as_u64);
+    let (pulls, unparsed) = parse_lookup_rows::<GhLookupPull>(rows);
+    let mut missing_ids = 0;
+    let mut kept = Vec::new();
+    for p in pulls {
+        let Some(branch) = p.head.branch() else {
+            missing_ids += 1;
+            continue;
+        };
+        if branch != head {
+            continue;
+        }
+        let Some(head_repo) = p.head.repo.as_ref().filter(|r| !r.is_null()) else {
+            continue;
+        };
+        let base_id = p
+            .base
+            .as_ref()
+            .and_then(|b| b.repo.as_ref())
+            .and_then(id_of);
+        let (Some(head_id), Some(base_id)) = (id_of(head_repo), base_id) else {
+            missing_ids += 1;
+            continue;
+        };
+        if head_id != base_id {
+            continue;
+        }
+        kept.push(crate::forge::RemoteBranchPull {
+            number: p.number,
+            title: p.title,
+            url: p.html_url,
+            is_draft: p.draft,
+            scope: crate::forge::PullScope::Repository,
+            repo: repo.to_string(),
+        });
+    }
+    (kept, unparsed + missing_ids)
+}
+
+/// The fields the lookup reads from `repos/<slug>`. `fork` stays an `Option` so an answer
+/// without it reads as unreadable, never as "not a fork".
+#[derive(Deserialize)]
+struct GhRepoForkOf {
+    #[serde(default)]
+    full_name: Option<String>,
+    #[serde(default)]
+    owner: Option<GhRepoOwner>,
+    #[serde(default)]
+    fork: Option<bool>,
+    #[serde(default)]
+    parent: Option<GhRepoForkParent>,
+}
+
+#[derive(Deserialize)]
+struct GhRepoOwner {
+    #[serde(default)]
+    login: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GhRepoForkParent {
+    #[serde(default)]
+    full_name: Option<String>,
+}
+
+/// The parent scope's endpoint: requests in the fork's parent headed on the fork's
+/// canonical owner's `head`. None when the repository is not a fork. Pure.
+fn parent_pulls_args(repo: &GhLookupRepo, head: &str) -> Option<Vec<String>> {
+    let parent = repo.parent.as_ref().ok()?.as_deref()?;
+    Some(lookup_pulls_args(parent, &repo.owner, head))
+}
+
+/// Open PRs in the repository `repo` was forked from whose head is `head` on this fork,
+/// read on `host`. Not a fork: none. An unreadable fork answer fails this scope only.
+pub(crate) async fn gh_parent_open_prs_on_host(
+    repo_path: &str,
+    host: &str,
+    repo: &GhLookupRepo,
+    head: &str,
+) -> AppResult<crate::forge::ScopeRead> {
+    let parent = match &repo.parent {
+        Ok(parent) => parent.as_deref(),
+        Err(message) => return Err(AppError::Gh(message.clone())),
+    };
+    let (Some(parent), Some(args)) = (parent, parent_pulls_args(repo, head)) else {
+        return Ok(crate::forge::ScopeRead::default());
+    };
+    lookup_pulls_read(repo_path, host, &args, |rows| {
+        parent_rows_headed_on(rows, head, parent)
+    })
+    .await
+}
+
+/// The parent slug of a fork: `Ok(None)` for a repository that is not one, an `Err` for an
+/// answer without `fork` or a fork whose `parent.full_name` isn't a valid `owner/name`.
+fn gh_fork_parent(repo: &GhRepoForkOf) -> AppResult<Option<String>> {
+    match repo.fork {
+        None => Err(gh_unreadable(
+            "the repository",
+            "the answer carried no fork marker".into(),
+        )),
+        Some(false) => Ok(None),
+        Some(true) => {
+            let parent = repo.parent.as_ref().and_then(|p| p.full_name.as_deref());
+            match parent.and_then(|p| p.split_once('/').map(|(o, n)| (p, o, n))) {
+                Some((full, owner, name))
+                    if crate::forge::validate_owner(owner).is_ok()
+                        && crate::forge::validate_repo_name(name).is_ok() =>
+                {
+                    Ok(Some(full.to_string()))
+                }
+                _ => Err(AppError::Gh(
+                    "Couldn't read which repository this fork was forked from.".into(),
+                )),
+            }
+        }
+    }
+}
+
+/// A REST `pulls` item as the parent scope reads it.
+#[derive(Deserialize)]
+struct GhLookupParentPull {
+    number: u64,
+    html_url: String,
+    #[serde(default)]
+    title: String,
+    head: GhLookupSide,
+    #[serde(default)]
+    draft: bool,
+}
+
+/// The parent scope's rows: the server's `head=<owner>:<head>` filter is the fork filter,
+/// so this keeps rows headed on `head`, and counts the rows that won't parse or carry no
+/// head branch instead of failing the whole list. Pure.
+fn parent_rows_headed_on(
+    rows: Vec<serde_json::Value>,
+    head: &str,
+    parent: &str,
+) -> (Vec<crate::forge::RemoteBranchPull>, usize) {
+    let (pulls, unparsed) = parse_lookup_rows::<GhLookupParentPull>(rows);
+    let mut no_branch = 0;
+    let mut kept = Vec::new();
+    for p in pulls {
+        match p.head.branch() {
+            None => no_branch += 1,
+            Some(branch) if branch == head => kept.push(crate::forge::RemoteBranchPull {
+                number: p.number,
+                title: p.title,
+                url: p.html_url,
+                is_draft: p.draft,
+                scope: crate::forge::PullScope::Parent,
+                repo: parent.to_string(),
+            }),
+            Some(_) => {}
+        }
+    }
+    (kept, unparsed + no_branch)
+}
+
+#[cfg(test)]
+mod remote_branch_pull_tests {
+    use super::*;
+
+    fn fork_of(body: serde_json::Value) -> AppResult<Option<String>> {
+        gh_fork_parent(&serde_json::from_value(body).unwrap())
+    }
+
+    /// A fork with a usable parent names it; not a fork is none; a fork without a usable
+    /// parent, or an answer without the marker, is an `Err` and so an unchecked scope.
+    #[test]
+    fn gh_fork_parent_is_unknown_without_a_usable_parent() {
+        use serde_json::json;
+        assert_eq!(
+            fork_of(json!({"fork": true, "parent": {"full_name": "up/repo"}})).unwrap(),
+            Some("up/repo".to_string())
+        );
+        assert_eq!(fork_of(json!({"fork": false})).unwrap(), None);
+        assert_eq!(
+            fork_of(json!({"fork": false, "parent": {"full_name": "up/repo"}})).unwrap(),
+            None
+        );
+        for body in [
+            json!({"fork": true}),
+            json!({"fork": true, "parent": null}),
+            json!({"fork": true, "parent": {}}),
+            json!({"fork": true, "parent": {"full_name": "noslash"}}),
+            json!({"fork": true, "parent": {"full_name": "own{er}/repo"}}),
+            json!({"fork": true, "parent": {"full_name": "a/b/c"}}),
+            json!({"parent": {"full_name": "up/repo"}}),
+            json!({"fork": null}),
+        ] {
+            assert!(
+                matches!(fork_of(body.clone()), Err(AppError::Gh(_))),
+                "{body}"
+            );
+        }
+    }
+
+    /// The lookup reads under an explicit GET with the filter in raw `-f` fields and a full
+    /// page of [`LOOKUP_PAGE`]; the endpoint path carries no value gh could rewrite (its
+    /// `:owner`/`:repo`/`:branch` placeholders) or a `#` could cut.
+    #[test]
+    fn lookup_pulls_args_keep_the_filter_out_of_the_path() {
+        assert_eq!(LOOKUP_PAGE, 100);
+        assert_eq!(
+            lookup_pulls_args("o/r", "o", "feat/x"),
+            [
+                "api",
+                "--method",
+                "GET",
+                "repos/o/r/pulls",
+                "-f",
+                "head=o:feat/x",
+                "-f",
+                "state=open",
+                "-f",
+                "per_page=100"
+            ]
+        );
+        for (owner, head) in [
+            ("theBGuy", "branch-x"),
+            ("theBGuy", "repo/x"),
+            ("theBGuy", "owner"),
+            ("theBGuy", "repo-fix"),
+            ("ev&il{x}", "feat&state=all#{branch}"),
+        ] {
+            let args = lookup_pulls_args("o/r", owner, head);
+            assert_eq!(
+                args[..4],
+                ["api", "--method", "GET", "repos/o/r/pulls"],
+                "{head}"
+            );
+            assert_eq!(args[5], format!("head={owner}:{head}"), "{head}");
+            assert_eq!(args.len(), 10, "{head}");
+        }
+    }
+
+    /// The repository scope keeps a request on the branch exactly when its head and base
+    /// repositories share an id, under any `full_name` spelling (a renamed or moved
+    /// repository answers with its new one). Another repository's id, another head and a
+    /// deleted fork (null or absent head repository) are skipped uncounted; a matching row
+    /// with either id missing, and a row that won't parse, are counted.
+    #[test]
+    fn repository_rows_keep_this_repositorys_own_heads() {
+        use serde_json::json;
+        let row = |n: u64,
+                   head: &str,
+                   head_repo: serde_json::Value,
+                   base_repo: serde_json::Value| {
+            json!({"number": n, "html_url": format!("https://github.com/vercel/next.js/pull/{n}"),
+                "title": format!("t{n}"), "head": {"ref": head, "repo": head_repo},
+                "base": {"ref": "main", "repo": base_repo}, "draft": n == 2})
+        };
+        let own = |name: &str| json!({"id": 7, "full_name": name});
+        let rows = vec![
+            row(1, "feat", own("zeit/next.js"), own("vercel/next.js")),
+            row(2, "feat", own("someone/else"), own("vercel/next.js")),
+            row(
+                3,
+                "feat",
+                json!({"id": 8, "full_name": "vercel/next.js"}),
+                own("vercel/next.js"),
+            ),
+            row(4, "feat", json!(null), own("vercel/next.js")),
+            json!({"number": 5, "html_url": "u", "head": {"ref": "feat"}, "base": {"repo": own("x")}}),
+            row(6, "Feat", own("vercel/next.js"), own("vercel/next.js")),
+            row(7, "other", own("vercel/next.js"), own("vercel/next.js")),
+            row(
+                8,
+                "feat",
+                json!({"full_name": "vercel/next.js"}),
+                own("vercel/next.js"),
+            ),
+            row(
+                9,
+                "feat",
+                own("vercel/next.js"),
+                json!({"full_name": "vercel/next.js"}),
+            ),
+            json!({"number": 10, "html_url": "u", "head": {"ref": "feat", "repo": own("v/n")}}),
+            row(11, "feat", json!({"id": "7"}), own("vercel/next.js")),
+            row(12, "other", json!({}), json!(null)),
+            json!({"number": "x"}),
+            json!(42),
+            json!({"number": 13, "html_url": "u", "head": {"repo": own("v/n")}}),
+            json!({"number": 14, "html_url": "u", "head": {"ref": null, "repo": own("v/n")}}),
+            row(15, "", own("vercel/next.js"), own("vercel/next.js")),
+        ];
+        let (kept, dropped) = repository_rows_headed_on(rows, "feat", "vercel/next.js");
+        assert_eq!(kept.iter().map(|r| r.number).collect::<Vec<_>>(), [1, 2]);
+        assert!(kept
+            .iter()
+            .all(|r| r.scope == crate::forge::PullScope::Repository && r.repo == "vercel/next.js"));
+        assert!(!kept[0].is_draft && kept[1].is_draft);
+        assert_eq!(kept[0].url, "https://github.com/vercel/next.js/pull/1");
+        // 8, 9, 10 and 11 match the branch with an id missing; 13, 14 and 15 carry no
+        // head branch; "x" and 42 won't parse.
+        assert_eq!(dropped, 9);
+    }
+
+    /// The parent scope keeps rows on the branch and counts a row with no head branch
+    /// (absent, null or empty) with the rows that won't parse.
+    #[test]
+    fn parent_rows_count_a_row_without_a_head_branch() {
+        use serde_json::json;
+        let row = |n: u64, head: serde_json::Value| {
+            json!({"number": n, "html_url": format!("https://github.com/up/r/pull/{n}"),
+                "title": "t", "head": head})
+        };
+        let rows = vec![
+            row(1, json!({"ref": "feat"})),
+            row(2, json!({"ref": "other"})),
+            row(3, json!({})),
+            row(4, json!({"ref": null})),
+            row(5, json!({"ref": ""})),
+            json!({"number": "x"}),
+        ];
+        let (kept, dropped) = parent_rows_headed_on(rows, "feat", "up/r");
+        assert_eq!(kept.iter().map(|r| r.number).collect::<Vec<_>>(), [1]);
+        assert_eq!(kept[0].scope, crate::forge::PullScope::Parent);
+        assert_eq!(dropped, 4);
+    }
+
+    fn lookup_repo(body: serde_json::Value) -> AppResult<GhLookupRepo> {
+        gh_lookup_repo(&serde_json::from_value(body).unwrap())
+    }
+
+    /// `repos/<slug>` gives the canonical name and owner (whatever the URL spelled) and
+    /// the fork decision; an answer without a usable name or owner is an `Err`.
+    #[test]
+    fn the_repository_answer_gives_the_canonical_name_owner_and_parent() {
+        use serde_json::json;
+        let moved = json!({"full_name": "vercel/next.js", "owner": {"login": "vercel"},
+            "fork": false});
+        assert_eq!(
+            lookup_repo(moved).unwrap(),
+            GhLookupRepo {
+                full_name: "vercel/next.js".into(),
+                owner: "vercel".into(),
+                parent: Ok(None),
+            }
+        );
+        let fork = json!({"full_name": "me/next.js", "owner": {"login": "me"}, "fork": true,
+            "parent": {"full_name": "vercel/next.js"}});
+        assert_eq!(
+            lookup_repo(fork).unwrap().parent,
+            Ok(Some("vercel/next.js".to_string()))
+        );
+        // An unreadable fork answer keeps the repository scope and fails the parent alone.
+        for body in [
+            json!({"full_name": "o/r", "owner": {"login": "o"}}),
+            json!({"full_name": "o/r", "owner": {"login": "o"}, "fork": true}),
+        ] {
+            let repo = lookup_repo(body.clone()).expect("the repository scope stays readable");
+            assert_eq!(repo.full_name, "o/r", "{body}");
+            assert!(repo.parent.is_err(), "{body}");
+            assert_eq!(parent_pulls_args(&repo, "feat"), None, "{body}");
+        }
+        let unusable = [
+            json!({"owner": {"login": "o"}, "fork": false}),
+            json!({"full_name": null, "owner": {"login": "o"}, "fork": false}),
+            json!({"full_name": "noslash", "owner": {"login": "o"}, "fork": false}),
+            json!({"full_name": "o/r{x}", "owner": {"login": "o"}, "fork": false}),
+            json!({"full_name": "o/r", "fork": false}),
+            json!({"full_name": "o/r", "owner": null, "fork": false}),
+            json!({"full_name": "o/r", "owner": {}, "fork": false}),
+            json!({"full_name": "o/r", "owner": {"login": "o{x}"}, "fork": false}),
+        ];
+        for body in unusable {
+            assert!(
+                matches!(lookup_repo(body.clone()), Err(AppError::Gh(_))),
+                "{body}"
+            );
+        }
+    }
+
+    /// Both scopes' endpoints spell the canonical repository and owner, never the URL's.
+    #[test]
+    fn the_lookup_endpoints_use_the_canonical_spelling() {
+        // The remote URL names zeit/next.js; GitHub answers with the moved repository.
+        let repo = GhLookupRepo {
+            full_name: "vercel/next.js".into(),
+            owner: "vercel".into(),
+            parent: Ok(None),
+        };
+        assert_eq!(
+            repository_pulls_args(&repo, "feat/x"),
+            lookup_pulls_args("vercel/next.js", "vercel", "feat/x")
+        );
+        assert_eq!(
+            repository_pulls_args(&repo, "feat/x")[5],
+            "head=vercel:feat/x"
+        );
+        assert_eq!(parent_pulls_args(&repo, "feat/x"), None);
+        let fork = GhLookupRepo {
+            full_name: "newme/next.js".into(),
+            owner: "newme".into(),
+            parent: Ok(Some("vercel/next.js".into())),
+        };
+        assert_eq!(
+            parent_pulls_args(&fork, "feat"),
+            Some(lookup_pulls_args("vercel/next.js", "newme", "feat"))
+        );
+        assert_eq!(
+            parent_pulls_args(&fork, "feat").unwrap()[3],
+            "repos/vercel/next.js/pulls"
+        );
+    }
+
+    /// An unreadable fork parent leaves the parent scope unchecked with its reason, before
+    /// any gh call: never "checked, none".
+    #[tokio::test]
+    async fn an_unreadable_parent_is_an_unchecked_parent_scope() {
+        let repo = GhLookupRepo {
+            full_name: "me/fork".into(),
+            owner: "me".into(),
+            parent: Err("no fork marker".into()),
+        };
+        let read = gh_parent_open_prs_on_host("unused", "github.com", &repo, "feat").await;
+        assert!(
+            matches!(&read, Err(AppError::Gh(m)) if m == "no fork marker"),
+            "{read:?}"
+        );
+    }
+
+    /// A full page of other repositories' rows keeps no item and leaves the scope
+    /// incomplete: the page is judged on the raw rows.
+    #[test]
+    fn a_full_page_of_other_repositories_is_incomplete() {
+        use serde_json::json;
+        let rows: Vec<serde_json::Value> = (1..=LOOKUP_PAGE as u64)
+            .map(|n| {
+                json!({"number": n, "html_url": "u", "title": "t",
+                    "head": {"ref": "feat", "repo": {"id": 1000 + n}},
+                    "base": {"ref": "main", "repo": {"id": 7}}})
+            })
+            .collect();
+        let stdout = serde_json::to_string(&rows).unwrap();
+        let read = lookup_scope_read(&stdout, |rows| {
+            repository_rows_headed_on(rows, "feat", "o/r")
+        })
+        .unwrap();
+        assert!(read.rows.is_empty());
+        assert!(
+            matches!(&read.incomplete, Some(AppError::Command(m))
+                if m == "GitDesktop read only the first 100 matches."),
+            "{:?}",
+            read.incomplete
+        );
+        let short = serde_json::to_string(&rows[..LOOKUP_PAGE - 1]).unwrap();
+        let read = lookup_scope_read(&short, |rows| {
+            repository_rows_headed_on(rows, "feat", "o/r")
+        })
+        .unwrap();
+        assert!(read.incomplete.is_none());
+        assert!(matches!(
+            lookup_scope_read("{}", |rows| repository_rows_headed_on(rows, "feat", "o/r")),
+            Err(AppError::Gh(_))
+        ));
+    }
+
+    /// The parent scope keeps rows headed on the branch and counts an unparsable row.
+    #[test]
+    fn parent_rows_keep_the_branch_and_survive_a_malformed_row() {
+        use serde_json::json;
+        let row = |n: u64, head: &str| {
+            json!({"number": n, "html_url": format!("https://github.com/up/repo/pull/{n}"),
+                "title": format!("t{n}"), "base": {"ref": "main"}, "head": {"ref": head},
+                "draft": n == 2})
+        };
+        let rows = vec![
+            row(1, "feat"),
+            row(2, "feat"),
+            row(3, "other"),
+            json!({"number": "x"}),
+            json!(42),
+        ];
+        let (kept, dropped) = parent_rows_headed_on(rows, "feat", "up/repo");
+        assert_eq!(dropped, 2);
+        assert_eq!(
+            kept,
+            [1, 2]
+                .map(|n| crate::forge::RemoteBranchPull {
+                    number: n,
+                    title: format!("t{n}"),
+                    url: format!("https://github.com/up/repo/pull/{n}"),
+                    is_draft: n == 2,
+                    scope: crate::forge::PullScope::Parent,
+                    repo: "up/repo".into(),
+                })
+                .to_vec()
+        );
+    }
+
+    /// One argv serves both readers, slug and head where the caller put them.
+    #[test]
+    fn prs_for_branch_argv_takes_slug_and_head() {
+        assert_eq!(
+            prs_for_branch_argv("o/r", "feat"),
+            [
+                "pr",
+                "list",
+                "--repo",
+                "o/r",
+                "--head",
+                "feat",
+                "--state",
+                "open",
+                "--json",
+                PRS_FOR_BRANCH_FIELDS
+            ]
+        );
+    }
 }
 
 /// Pushes `head` to origin, then opens a PR from `head` into `base`. Returns the new
@@ -7652,7 +11732,8 @@ pub(crate) async fn gh_pr_create_core(
     labels: Vec<String>,
     assignees: Vec<String>,
     lens: Option<String>,
-) -> AppResult<PrRef> {
+    attachments: Option<AttachmentRefs>,
+) -> AppResult<PrCreateOutcome> {
     // Pre-mutation guards: every local precondition is checked BEFORE the push, so
     // no remote mutation happens on an input we'd have rejected.
     validate_branch(&base)?;
@@ -7669,6 +11750,7 @@ pub(crate) async fn gh_pr_create_core(
             lens.as_deref().unwrap_or_default()
         )));
     }
+    let staged = gh_attach_checks(&repo_path, &body, attachments, false).await?;
 
     if upstream {
         // v1: the cross-repo create is minimal — no post-create edit — so reject
@@ -7677,18 +11759,6 @@ pub(crate) async fn gh_pr_create_core(
         let parent_slug = crate::github::gh_lens_slug(&repo_path, Some("upstream")).await?;
         let origin_slug = crate::github::gh_lens_slug(&repo_path, None).await?;
         let fork_owner = crate::github::fork_owner_of(&origin_slug).to_string();
-
-        // Push `head` to origin — origin IS the fork; the PR's head lives there.
-        let cred = crate::forge::credential_config_for_remote(&repo_path, "origin").await?;
-        let spec = crate::git::remote::publish_refspec(&head);
-        crate::git::remote::run_git_mutating_with_creds(
-            state,
-            &repo_path,
-            &cred,
-            &["push", "-u", "origin", &spec],
-            NETWORK_TIMEOUT,
-        )
-        .await?;
 
         let cross_head = format!("{fork_owner}:{head}");
         let mut args = vec![
@@ -7702,33 +11772,57 @@ pub(crate) async fn gh_pr_create_core(
             &cross_head,
             "--title",
             &title,
-            "--body",
-            &body,
         ];
         if draft {
             args.push("--draft");
         }
-        let result = run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT).await;
+        if let Some(s) = &staged {
+            args.extend(attach_tail(&s.names));
+        }
+
+        // Push `head` to origin — origin IS the fork; the PR's head lives there.
+        let cred = crate::forge::credential_config_for_remote(&repo_path, "origin").await?;
+        let spec = crate::git::remote::publish_refspec(&head);
+        crate::git::remote::run_git_mutating_with_creds_for_branch(
+            state,
+            &repo_path,
+            &cred,
+            &["push", "-u", "origin", &spec],
+            NETWORK_TIMEOUT,
+            &head,
+        )
+        .await?;
+
+        let result = run_gh_maybe_attached(
+            &repo_path,
+            &parent_slug,
+            &args,
+            &body,
+            staged.as_ref(),
+            AttachedWrite::PrCreate,
+        )
+        .await;
         invalidate_repo_meta_after(&parent_slug, &result);
         let out = result?;
         let (number, url) = scrape_pr_ref(&out.stdout_lossy());
-        return Ok(PrRef { number, url });
+        let failed = match &staged {
+            Some(s) => {
+                attach_failed_after(&repo_path, &parent_slug, &out, s, Readback::Pull(number)).await
+            }
+            None => Vec::new(),
+        };
+        if let Some(s) = &staged {
+            crate::attachments::release_posted(s, &failed).await;
+        }
+        return Ok(PrCreateOutcome {
+            pr: PrRef { number, url },
+            failed_attachments: failed,
+            followup_error: None,
+        });
     }
 
     // Origin lens (default): pin origin so this is a same-repo PR on the fork.
     let origin_slug = crate::github::gh_lens_slug(&repo_path, None).await?;
-
-    // gh can only open a PR for a branch that exists on the remote.
-    let cred = crate::forge::credential_config_for_remote(&repo_path, "origin").await?;
-    let spec = crate::git::remote::publish_refspec(&head);
-    crate::git::remote::run_git_mutating_with_creds(
-        state,
-        &repo_path,
-        &cred,
-        &["push", "-u", "origin", &spec],
-        NETWORK_TIMEOUT,
-    )
-    .await?;
 
     let mut args = vec![
         "pr",
@@ -7741,26 +11835,56 @@ pub(crate) async fn gh_pr_create_core(
         &head,
         "--title",
         &title,
-        "--body",
-        &body,
     ];
     if draft {
         args.push("--draft");
     }
+    if let Some(s) = &staged {
+        args.extend(attach_tail(&s.names));
+    }
+
+    // gh can only open a PR for a branch that exists on the remote.
+    let cred = crate::forge::credential_config_for_remote(&repo_path, "origin").await?;
+    let spec = crate::git::remote::publish_refspec(&head);
+    crate::git::remote::run_git_mutating_with_creds_for_branch(
+        state,
+        &repo_path,
+        &cred,
+        &["push", "-u", "origin", &spec],
+        NETWORK_TIMEOUT,
+        &head,
+    )
+    .await?;
+
     // Labels/assignees are applied AFTER create, NOT via `gh pr create
     // --label/--assignee`: gh 2.94 records each value TWICE on the activity timeline
     // when passed at create time (create mutation + follow-up re-apply), so the feed
     // shows doubled "added the X label" rows. `gh pr edit --add-*` applies once.
-    let result = run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT).await;
+    let result = run_gh_maybe_attached(
+        &repo_path,
+        &origin_slug,
+        &args,
+        &body,
+        staged.as_ref(),
+        AttachedWrite::PrCreate,
+    )
+    .await;
     invalidate_repo_meta_after(&origin_slug, &result);
     let out = result?;
 
     let (number, url) = scrape_pr_ref(&out.stdout_lossy());
+    let failed = match &staged {
+        Some(s) => {
+            attach_failed_after(&repo_path, &origin_slug, &out, s, Readback::Pull(number)).await
+        }
+        None => Vec::new(),
+    };
+    let mut followup = Ok(());
 
     // Address the PR by NUMBER when the URL scrape yielded one (unambiguous, and the
     // only form `gh pr edit` accepts for a cross-fork `OWNER:BRANCH` head), else by
     // head BRANCH — so this never depends on the scrape succeeding. An unknown value
-    // fails this edit AFTER the PR exists (surfaced below, not silent).
+    // fails this edit AFTER the PR exists; the outcome's `followup_error` reports it.
     if !labels.is_empty() || !assignees.is_empty() {
         let pr_id = if number != 0 {
             number.to_string()
@@ -7776,23 +11900,18 @@ pub(crate) async fn gh_pr_create_core(
             edit_args.push("--add-assignee");
             edit_args.push(assignee);
         }
-        // The PR already exists — disclose the partial state (with its location when
-        // known) so the caller doesn't read this as "create failed".
-        let at = if url.is_empty() {
-            String::new()
-        } else {
-            format!(" ({url})")
-        };
-        run_gh(Some(&repo_path), &edit_args, GH_NETWORK_TIMEOUT)
+        followup = run_gh(Some(&repo_path), &edit_args, GH_NETWORK_TIMEOUT)
             .await
-            .map_err(move |e| {
-                AppError::Gh(format!(
-                    "The pull request was created{at}, but applying its labels/assignees failed: {e}. Add them from the PR."
-                ))
-            })?;
+            .map(drop);
     }
-
-    Ok(PrRef { number, url })
+    // The PR exists, so a failed follow-up is the outcome's cause text, never an Err.
+    Ok(crate::attachments::created_outcome(
+        PrRef { number, url },
+        staged.as_ref(),
+        failed,
+        followup,
+    )
+    .await)
 }
 
 /// Pre-mutation guard for the upstream-lens PR create: the v1 cross-repo flow has no
@@ -7808,9 +11927,9 @@ fn reject_upstream_create_metadata(labels: &[String], assignees: &[String]) -> A
     Ok(())
 }
 
-/// Scrape the new PR's number + URL from `gh pr create` stdout (gh prints the URL
-/// as its last line). Shared by the origin and upstream create paths.
-fn scrape_pr_ref(stdout: &str) -> (u64, String) {
+/// Scrape the new item's number + URL from `gh pr create` / `gh issue create` stdout
+/// (gh prints the URL as its last line); `(0, url)` when the number can't be read.
+pub(crate) fn scrape_pr_ref(stdout: &str) -> (u64, String) {
     let url = stdout
         .lines()
         .rev()
@@ -7828,37 +11947,48 @@ fn scrape_pr_ref(stdout: &str) -> (u64, String) {
 
 #[cfg(test)]
 mod tests {
+    use super::hostile_input::hostile_text;
     use super::{
-        apply_stack_join, classify_gh_merge_refusal, classify_merge_async, escape_head_branch_path,
-        external_items_from_thread_nodes, external_reviews_truncated, fallback_auth_outcome,
-        flatten_slurped_pages, fork_head_identity, gh_api_error_message, gh_pr_list_args,
-        gh_pr_discard_pending_review, gh_repo_url, host_from_url, is_canonical_github_remote,
-        is_diff_too_large, is_object_id, map_timeline_node, parse_actions_run_job,
-        parse_auth_accounts, parse_pr_url_repo, parse_publish_owners, pr_edit_args,
-        pr_head_ref_from_value, pr_head_ref_query, pr_poll_query,
-        pull_stack_ref,
-        real_check_time,
-        real_time_or_empty, reconstruct_pr_diff, reject_upstream_create_metadata,
-        rest_comment_to_out, rest_commit_to_out, rest_pull_to_pr_info, rest_review_to_out,
-        rollup_state_to_ci, scrape_pr_ref, split_commit_message, stack_members_from,
-        stack_members_from_output, PrStackProbe,
-        map_gh_mergeability, stack_memberships_from, stack_write_args, stack_write_outcome_from,
-        PR_LIST_FIELDS, PR_VIEW_FIELDS, PRS_FOR_BRANCH_FIELDS, upstream_pulls_endpoint, GhPrFile,
-        EMPTY_BLOB_SHA,
-        GhPrRestComment,
-        GhPrRestCommit, GhPrRestCommitGitAuthor, GhPrRestCommitInner, GhPrRestPull, GhPrRestReview,
-        GhStackEntry, MergeAsyncOutcome, MergeAsyncStatus, PrDetails, PrInfo, PrMergeOutcome,
-        GhMergeabilityRow, PrMergeability, PrPollInfo, PrStackInfo, PrStackMember,
-        ForgeTimelineEventOut,
-        batch_check_present, build_divergence_compare_path, oid_outside_origin_graph,
-        select_fork_pr_match, validate_branch,
-        ForkPrMatch, RawDivergenceRefs, RawForkPr, RawLogin, RawPr, RawReview,
+        apply_stack_join, batch_check_present, build_divergence_compare_path,
+        classify_gh_merge_refusal, classify_merge_async, closed_pr_list_query, closed_pr_page_args,
+        closed_pr_pages_with, escape_head_branch_path, external_items_from_thread_nodes,
+        external_reviews_truncated, fallback_auth_outcome, flatten_slurped_pages, fork_head_host,
+        fork_head_identity, gh_api_error_message, gh_api_write_result,
+        gh_pr_discard_pending_review, gh_pr_list_args, gh_repo_url, head_owner_login,
+        host_from_url, is_canonical_github_remote, is_diff_too_large, is_object_id,
+        map_gh_mergeability, map_timeline_node, oid_outside_origin_graph, origin_tracking_tips,
+        parse_actions_run_job, parse_auth_accounts, parse_closed_pr_page, parse_pr_url_repo,
+        parse_publish_owners, pr_edit_payload, pr_head_ref_from_value, pr_head_ref_query,
+        pr_list_route, pr_poll_query, pull_stack_ref, real_check_time, real_time_or_empty,
+        reconstruct_pr_diff, reject_upstream_create_metadata, rest_comment_to_out,
+        rest_commit_to_out, rest_pull_to_pr_info, rest_review_to_out, rollup_state_to_ci,
+        scrape_pr_ref, select_fork_pr_match, split_commit_message, stack_members_from,
+        stack_members_from_output, stack_memberships_from, stack_write_args,
+        stack_write_outcome_from, upstream_pulls_args, validate_branch, ForgeTimelineEventOut,
+        ForkPrMatch, GhMergeabilityRow, GhPrFile, GhPrRestComment, GhPrRestCommit,
+        GhPrRestCommitGitAuthor, GhPrRestCommitInner, GhPrRestPull, GhPrRestReview, GhStackEntry,
+        MergeAsyncOutcome, MergeAsyncStatus, PrDetails, PrInfo, PrListRoute, PrMergeOutcome,
+        PrMergeability, PrPollInfo, PrStackInfo, PrStackMember, PrStackProbe, RawDivergenceRefs,
+        RawForkPr, RawLogin, RawPr, RawReview, EMPTY_BLOB_SHA, PRS_FOR_BRANCH_FIELDS,
+        PR_LIST_FIELDS, PR_VIEW_FIELDS,
     };
     use crate::error::AppError;
-    use crate::git::runner::{run_git, DEFAULT_TIMEOUT};
+    use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
     use crate::github::test_support::{
         gh_output, ANSWERED_STDERR, HELD_REST_STDERR, NOT_FOUND_STDERR,
     };
+
+    #[test]
+    fn forge_user_list_github_reviewers_drop_the_excluded_login() {
+        let list = super::reviewer_list_from(vec!["me".into(), "amy".into()], "me", false);
+        let ids: Vec<&str> = list.users.iter().map(|u| u.id.as_str()).collect();
+        assert_eq!(ids, ["amy"]);
+        assert_eq!(list.ceiling, crate::forge::USER_LIST_CEILING);
+        // An unresolved author (empty exclude) drops nobody, as before.
+        let kept = super::reviewer_list_from(vec!["me".into()], "", true);
+        assert_eq!(kept.users.len(), 1);
+    }
+
     #[test]
     fn graphql_reset_requires_current_bounded_exhaustion() {
         let now = 1_800_000_000;
@@ -8372,7 +12502,10 @@ mod tests {
         )
         .to_string();
         let first = message.lines().next().unwrap();
-        assert!(first.contains("alice/demo was created and pushed"), "{first}");
+        assert!(
+            first.contains("alice/demo was created and pushed"),
+            "{first}"
+        );
         assert!(!first.contains("may have"), "{first}");
         assert!(message.ends_with("HTTP 503\nupstream unavailable"));
     }
@@ -8391,9 +12524,15 @@ mod tests {
         let AppError::Gh(message) = error else {
             panic!("a publish timeout must carry partial-publish guidance");
         };
-        assert_eq!(message.lines().next(), Some("GitHub CLI timed out after 120s."));
+        assert_eq!(
+            message.lines().next(),
+            Some("GitHub CLI timed out after 120s.")
+        );
         let hedge = message.lines().last().unwrap();
-        assert!(hedge.contains("alice/demo may have been created"), "{hedge}");
+        assert!(
+            hedge.contains("alice/demo may have been created"),
+            "{hedge}"
+        );
         assert!(hedge.contains("Check your repositories on GitHub before retrying"));
         assert!(!message.contains("was created"), "{message}");
     }
@@ -8408,9 +12547,309 @@ mod tests {
         assert_eq!(message.lines().next(), Some("name already exists"));
         assert!(message.starts_with(&format!("{reason}\n")));
         let hedge = message.lines().last().unwrap();
-        assert!(hedge.contains("alice/demo may have been created"), "{hedge}");
+        assert!(
+            hedge.contains("alice/demo may have been created"),
+            "{hedge}"
+        );
         assert!(hedge.contains("Check your repositories on GitHub before retrying"));
         assert!(!message.contains("was created"), "{message}");
+    }
+
+    #[test]
+    fn publish_create_args_leave_the_push_out() {
+        let args = super::gh_publish_create_args("alice/demo", true, "", "");
+        assert_eq!(
+            args,
+            [
+                "repo",
+                "create",
+                "alice/demo",
+                "--source",
+                ".",
+                "--remote",
+                "origin",
+                "--private"
+            ]
+        );
+        let args = super::gh_publish_create_args("demo", false, "d e", "https://x.test");
+        assert_eq!(
+            args[7..],
+            [
+                "--public",
+                "--description",
+                "d e",
+                "--homepage",
+                "https://x.test"
+            ]
+        );
+        assert!(!args.contains(&"--push"));
+    }
+
+    #[test]
+    fn publish_push_failure_leads_with_the_created_repository() {
+        let head = "The GitHub repository alice/demo WAS created and origin points at it — retry the push.";
+        for error in [
+            AppError::Git {
+                code: 128,
+                stderr: "fatal: unable to access".into(),
+            },
+            AppError::Busy {
+                holder: "fetch".into(),
+            },
+            AppError::Timeout(600),
+        ] {
+            let detail = error.to_string();
+            let wrapped = super::gh_publish_push_error("alice/demo", error);
+            assert!(matches!(wrapped, AppError::Gh(_)), "{wrapped:?}");
+            let message = wrapped.to_string();
+            let (first, rest) = message.split_once('\n').unwrap();
+            assert_eq!(first, head);
+            assert_eq!(rest, detail);
+        }
+        let lead = "Publishing didn't finish, but the GitHub repository alice/demo WAS created and origin points at it.";
+        for refusal in [
+            AppError::BranchKeptLocal {
+                branch: "feat/x".into(),
+            },
+            AppError::BranchIsAgentSession {
+                branch: "gd/session/x".into(),
+            },
+            AppError::PushRemoteIsMirror {
+                remote: "origin".into(),
+            },
+        ] {
+            let own = refusal.to_string();
+            let AppError::Gh(message) = super::gh_publish_push_error("alice/demo", refusal) else {
+                panic!("{own}: a refusal after the create is disclosed as gh");
+            };
+            let lines: Vec<&str> = message.lines().collect();
+            assert_eq!(lines, [lead, own.as_str()], "{own}");
+            assert!(lines[0].contains("WAS created"));
+            for absent in ["push manually", "retry", "\u{2014}"] {
+                assert!(!lines[0].contains(absent), "{absent}: {message}");
+            }
+        }
+    }
+
+    fn publish_git(dir: &std::path::Path, args: &[&str]) -> String {
+        use crate::git::runner::TestGitEnv;
+        let out = std::process::Command::new("git")
+            .test_git_env()
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A repository on `feat/x` beside `gd/session/x` whose `origin` is a local bare
+    /// repository behind a three-slash `file:///` URL pinned non-mirror. Nothing here
+    /// runs gh: the tests below call only the preflight and the push half.
+    fn publish_fixture() -> (tempfile::TempDir, String, std::path::PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-gh-publish-")
+            .tempdir()
+            .unwrap();
+        let work = dir.path().join("work");
+        let bare = dir.path().join("origin.git");
+        std::fs::create_dir_all(&work).unwrap();
+        publish_git(dir.path(), &["init", "-q", "--bare", "origin.git"]);
+        publish_git(&work, &["init", "-q", "-b", "main"]);
+        publish_git(&work, &["config", "user.name", "t"]);
+        publish_git(&work, &["config", "user.email", "t@example.com"]);
+        publish_git(&work, &["config", "commit.gpgsign", "false"]);
+        publish_git(&work, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+        publish_git(&work, &["checkout", "-q", "-b", "feat/x"]);
+        publish_git(&work, &["branch", "gd/session/x"]);
+        let path = bare.to_string_lossy().replace('\\', "/");
+        let url = format!("file:///{}", path.trim_start_matches('/'));
+        publish_git(&work, &["config", "remote.origin.url", &url]);
+        publish_git(&work, &["config", "remote.origin.mirror", "false"]);
+        let work_s = work.to_string_lossy().into_owned();
+        (dir, work_s, bare)
+    }
+
+    /// HEAD switched to a session or Keep local branch after the dispatch read is refused
+    /// by the preflight's own guard, ahead of the existing-origin refusal.
+    #[tokio::test]
+    async fn head_switch_github_preflight_refuses_before_the_origin_copy() {
+        let (_dir, work, _bare) = publish_fixture();
+        let path = std::path::Path::new(&work);
+        let origin_copy = "this repository already has an origin remote — push to it instead";
+        match super::gh_publish_preflight(&work).await {
+            Err(AppError::InvalidArgument(m)) => assert_eq!(m, origin_copy, "plain branch"),
+            other => panic!("plain branch: expected the origin copy, got {other:?}"),
+        }
+        crate::git::branches::set_branch_keep_local_core(&work, "feat/x", true)
+            .await
+            .unwrap();
+        match super::gh_publish_preflight(&work).await {
+            Err(AppError::BranchKeptLocal { branch }) => assert_eq!(branch, "feat/x"),
+            other => panic!("Keep local: expected BranchKeptLocal, got {other:?}"),
+        }
+        publish_git(path, &["checkout", "-q", "gd/session/x"]);
+        match super::gh_publish_preflight(&work).await {
+            Err(AppError::BranchIsAgentSession { branch }) => assert_eq!(branch, "gd/session/x"),
+            other => panic!("session: expected the session refusal, got {other:?}"),
+        }
+        publish_git(path, &["checkout", "-q", "--detach"]);
+        match super::gh_publish_preflight(&work).await {
+            Err(AppError::InvalidArgument(m)) => {
+                assert_eq!(m, "check out a branch before publishing (detached HEAD)")
+            }
+            other => panic!("detached: expected the detached refusal, got {other:?}"),
+        }
+    }
+
+    /// The push half sends the branch by name with `-u` to the origin gh added, so the
+    /// branch tracks it; the remote holds exactly the local tip.
+    #[tokio::test]
+    async fn publish_push_sends_the_branch_and_sets_its_upstream() {
+        let (_dir, work, bare) = publish_fixture();
+        let path = std::path::Path::new(&work);
+        super::gh_publish_push(&crate::state::AppState::default(), &work, "feat/x", "demo")
+            .await
+            .unwrap();
+        assert_eq!(
+            publish_git(&bare, &["rev-parse", "refs/heads/feat/x"]),
+            publish_git(path, &["rev-parse", "refs/heads/feat/x"])
+        );
+        assert_eq!(
+            publish_git(path, &["config", "branch.feat/x.remote"]),
+            "origin"
+        );
+        assert_eq!(
+            publish_git(path, &["config", "branch.feat/x.merge"]),
+            "refs/heads/feat/x"
+        );
+        let heads = publish_git(&bare, &["for-each-ref", "--format=%(refname)"]);
+        assert_eq!(heads, "refs/heads/feat/x");
+    }
+
+    /// A push that fails after the create leads with the repository left behind, git's
+    /// own failure below it. The origin is a missing local bare repository: no gh runs.
+    #[tokio::test]
+    async fn publish_push_failure_discloses_the_created_repository() {
+        let (dir, work, _bare) = publish_fixture();
+        let path = std::path::Path::new(&work);
+        let missing = dir.path().join("missing.git");
+        let missing = missing.to_string_lossy().replace('\\', "/");
+        let url = format!("file:///{}", missing.trim_start_matches('/'));
+        publish_git(path, &["config", "remote.origin.url", &url]);
+        let err =
+            super::gh_publish_push(&crate::state::AppState::default(), &work, "feat/x", "demo")
+                .await
+                .expect_err("a missing origin can't take the push");
+        let AppError::Gh(message) = err else {
+            panic!("expected AppError::Gh, got {err:?}");
+        };
+        let mut lines = message.lines();
+        assert_eq!(
+            lines.next(),
+            Some(
+                "The GitHub repository demo WAS created and origin points at it — retry the push."
+            )
+        );
+        let git_line = lines.next().unwrap_or_default();
+        assert!(
+            git_line.contains("missing.git") || git_line.contains("does not appear"),
+            "git's own failure follows: {message}"
+        );
+    }
+
+    /// Order in `gh_publish_repo`, pinned by source: the name check, then the local
+    /// preflight, then the first gh call; the preflight runs both guards with `?`. The
+    /// mutation controls run on the carved text, never against gh.
+    #[test]
+    fn github_publish_guards_precede_the_network_existing_origin() {
+        use crate::github::repo_meta::tests::wiring_body;
+        fn guards_precede(body: &str) -> bool {
+            let (Some(name), Some(preflight), Some(network)) = (
+                body.find("name.is_empty()"),
+                body.find("gh_publish_preflight(&repo_path).await?"),
+                body.find("run_gh("),
+            ) else {
+                return false;
+            };
+            // The preflight is the very next statement after the name check's block, so
+            // no gh-reaching helper can slip in ahead of it.
+            let Some(close) = body[name..].find("\n    }\n").map(|i| name + i + 7) else {
+                return false;
+            };
+            let adjacent = body[close..]
+                .trim_start()
+                .starts_with("let branch = gh_publish_preflight(&repo_path).await?;");
+            adjacent && name < preflight && preflight < network && !body.contains("\"--push\"")
+        }
+        fn inserted_before(body: &str, needle: &str, line: &str) -> String {
+            let mut out = Vec::new();
+            for l in body.lines() {
+                if l.contains(needle) {
+                    out.push(line);
+                }
+                out.push(l);
+            }
+            out.join("\n")
+        }
+        fn without(body: &str, needle: &str) -> String {
+            body.lines()
+                .filter(|line| !line.contains(needle))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        fn moved_after(body: &str, needle: &str, anchor: &str) -> String {
+            let moved = body.lines().find(|line| line.contains(needle)).unwrap();
+            let mut out = Vec::new();
+            for line in body.lines().filter(|line| !line.contains(needle)) {
+                out.push(line);
+                if line.contains(anchor) {
+                    out.push(moved);
+                }
+            }
+            out.join("\n")
+        }
+        let source = include_str!("pr.rs");
+        let body = wiring_body(source, "gh_publish_repo");
+        assert!(guards_precede(&body), "{body}");
+        let mutants = [
+            ("preflight deleted", without(&body, "gh_publish_preflight(")),
+            (
+                "preflight after the create",
+                moved_after(&body, "gh_publish_preflight(", "&args, GH_NETWORK_TIMEOUT"),
+            ),
+            ("name check deleted", without(&body, "name.is_empty()")),
+            (
+                "a statement before the preflight",
+                inserted_before(
+                    &body,
+                    "gh_publish_preflight(",
+                    "    gh_wrapper(&repo_path).await?;",
+                ),
+            ),
+        ];
+        for (what, mutant) in mutants {
+            assert_ne!(mutant, body, "{what}: the mutation changed nothing");
+            assert!(!guards_precede(&mutant), "{what}");
+        }
+        let preflight = wiring_body(source, "gh_publish_preflight");
+        let branch = preflight.find("publish_branch(repo_path).await?").unwrap();
+        let origin = preflight
+            .find("refuse_existing_origin(repo_path).await?")
+            .unwrap();
+        assert!(branch < origin, "{preflight}");
+        let push = wiring_body(source, "gh_publish_push");
+        assert!(push.contains("publish_refspec(branch)"), "{push}");
+        assert!(push.contains("NETWORK_TIMEOUT") && !push.contains("GH_NETWORK_TIMEOUT"));
+        assert!(
+            push.contains("run_git_mutating_with_creds_for_branch(")
+                && push.contains("NETWORK_TIMEOUT,\n            branch,\n        )"),
+            "the push re-checks the published branch at spawn: {push}"
+        );
     }
 
     /// The three blobs `gh pr merge` writes to stderr when it refuses, assembled from
@@ -8509,7 +12948,9 @@ mod tests {
     /// push at an arbitrary remote ref, `*` would mirror-push every branch.
     #[test]
     fn validate_branch_rejects_refspec_metacharacters() {
-        for bad in ["a:b", "a*b", "a?", "a[b", "a b", "a\\b", "a\u{7}b", "", "-x"] {
+        for bad in [
+            "a:b", "a*b", "a?", "a[b", "a b", "a\\b", "a\u{7}b", "", "-x",
+        ] {
             assert!(
                 validate_branch(bad).is_err(),
                 "expected {bad:?} to be rejected"
@@ -8649,6 +13090,7 @@ mod tests {
             base_ref_name: String::new(),
             head_ref_name: String::new(),
             head_sha: None,
+            base_sha: None,
             additions: 0,
             deletions: 0,
             url: String::new(),
@@ -8680,12 +13122,29 @@ mod tests {
             mergeability: PrMergeability::unavailable(),
             cross_repository: false,
             maintainer_can_modify: None,
+            head_repository_owner: None,
             locked: false,
             lock_unknown: false,
             active_lock_reason: None,
             viewer_can_comment: None,
             viewer_can_react: None,
+            delete_source_branch: None,
         }
+    }
+
+    /// `deleteSourceBranch` is read by the TS mirror verbatim; unknown is an explicit null.
+    #[test]
+    fn delete_source_branch_serializes_camel_case() {
+        let mut details = details_with_stack(None, Vec::new(), false, false);
+        details.delete_source_branch = Some(true);
+        let v = serde_json::to_value(&details).unwrap();
+        assert_eq!(v["deleteSourceBranch"], true);
+        assert!(v.get("delete_source_branch").is_none());
+
+        let v = serde_json::to_value(details_with_stack(None, Vec::new(), false, false)).unwrap();
+        assert!(v
+            .get("deleteSourceBranch")
+            .is_some_and(serde_json::Value::is_null));
     }
 
     /// The lock fields are read by the TS mirror verbatim, so their wire keys are
@@ -8954,8 +13413,7 @@ mod tests {
         assert!(v.get("comments_unknown").is_none());
 
         // Unstacked: an explicit null plus an empty array, never a missing key.
-        let v =
-            serde_json::to_value(details_with_stack(None, Vec::new(), false, false)).unwrap();
+        let v = serde_json::to_value(details_with_stack(None, Vec::new(), false, false)).unwrap();
         assert!(v["stack"].is_null());
         assert_eq!(v["stackMembers"], serde_json::json!([]));
         assert_eq!(v["stackUnknown"], false);
@@ -8970,9 +13428,13 @@ mod tests {
 
         // Member fetch failed: an empty `stackMembers` beside a known `stack` reads
         // exactly like a one-PR stack, so `membersUnknown` must always be present.
-        let stack = PrStackInfo { id: "133465".to_string(), position: 1, size: 2 };
-        let v = serde_json::to_value(details_with_stack(Some(stack), Vec::new(), false, true))
-            .unwrap();
+        let stack = PrStackInfo {
+            id: "133465".to_string(),
+            position: 1,
+            size: 2,
+        };
+        let v =
+            serde_json::to_value(details_with_stack(Some(stack), Vec::new(), false, true)).unwrap();
         assert_eq!(v["stackMembers"], serde_json::json!([]));
         assert_eq!(v["stackUnknown"], false);
         assert_eq!(v["membersUnknown"], true);
@@ -9177,7 +13639,13 @@ mod tests {
         assert_eq!(result.threads.len(), 5);
         assert_eq!(
             requested,
-            vec![None, Some("1".into()), Some("2".into()), Some("3".into()), Some("4".into())]
+            vec![
+                None,
+                Some("1".into()),
+                Some("2".into()),
+                Some("3".into()),
+                Some("4".into())
+            ]
         );
     }
 
@@ -9210,7 +13678,8 @@ mod tests {
             } else {
                 base.clone()
             };
-            let (rows, unknown, truncated) = super::gh_files_top_up_or_unknown(base.clone(), top_up);
+            let (rows, unknown, truncated) =
+                super::gh_files_top_up_or_unknown(base.clone(), top_up);
             assert_eq!(rows, expected);
             assert_eq!((unknown, truncated), (false, false));
         }
@@ -9261,7 +13730,10 @@ mod tests {
         assert!(serde_json::to_value(&row).unwrap()["stack"].is_null());
         // A list row carries no member list, so it has no `membersUnknown` either —
         // that flag belongs to the detail payload alone.
-        assert!(serde_json::to_value(&row).unwrap().get("membersUnknown").is_none());
+        assert!(serde_json::to_value(&row)
+            .unwrap()
+            .get("membersUnknown")
+            .is_none());
 
         let joined: PrInfo = serde_json::from_str(
             r#"{"number":7,"url":"u","title":"t","baseRefName":"main","headRefName":"f",
@@ -9289,7 +13761,10 @@ mod tests {
         assert_eq!(pull_stack_ref(r#"{"number":22}"#), None);
         // An incomplete triple is NOT a stack — the merge path must not cascade on
         // a membership the detail view couldn't render.
-        assert_eq!(pull_stack_ref(r#"{"stack":{"number":22,"position":1}}"#), None);
+        assert_eq!(
+            pull_stack_ref(r#"{"stack":{"number":22,"position":1}}"#),
+            None
+        );
         assert_eq!(pull_stack_ref(r#"{"stack":{"position":1,"size":2}}"#), None);
         assert_eq!(pull_stack_ref(r#"{"stack":{}}"#), None);
         // Garbage in, no verdict out.
@@ -9337,6 +13812,7 @@ mod tests {
         let v = serde_json::to_value(PrMergeOutcome {
             cleanup_warning: Some("Merging #7 was queued on GitHub…".to_string()),
             queued: true,
+            stacked: true,
         })
         .unwrap();
         assert_eq!(v["queued"], true);
@@ -9347,10 +13823,32 @@ mod tests {
         let v = serde_json::to_value(PrMergeOutcome {
             cleanup_warning: Some("Merged #7, but the remote branch…".to_string()),
             queued: false,
+            stacked: false,
         })
         .unwrap();
         assert_eq!(v["queued"], false);
         assert!(v["cleanupWarning"].is_string());
+    }
+
+    /// The frontend reads these exact keys; `stacked` gates its patch of lower layers.
+    #[test]
+    fn merge_outcome_wire_keys_are_exact() {
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let plain = serde_json::to_value(PrMergeOutcome::default()).unwrap();
+        let stacked = serde_json::to_value(PrMergeOutcome {
+            stacked: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for (v, want) in [(&plain, false), (&stacked, true)] {
+            assert_eq!(keys(v), ["cleanupWarning", "queued", "stacked"], "{v}");
+            assert_eq!(v["stacked"], want, "{v}");
+            assert!(v.get("cleanup_warning").is_none(), "{v}");
+        }
     }
 
     /// The list join's whole payload contract. The `open`-absent arm is the one
@@ -9473,7 +13971,8 @@ mod tests {
         );
 
         // Readable but missing the number: still an error, never a zero stack.
-        let Err(err) = stack_write_outcome_from(r#"{"pull_requests":[{"number":21}]}"#, "stack add")
+        let Err(err) =
+            stack_write_outcome_from(r#"{"pull_requests":[{"number":21}]}"#, "stack add")
         else {
             panic!("a numberless stack must not yield an outcome");
         };
@@ -9503,13 +14002,19 @@ mod tests {
                 .map(str::to_string)
                 .collect()
         };
-        let cases: [(&str, &[&str]); 4] = [
+        let cases: [(&str, &[&str]); 3] = [
             ("open", &["--state", "open"]),
-            ("closed", &["--search", "is:closed"]),
+            ("closed", &["--state", "closed"]),
             ("merged", &["--state", "merged"]),
-            ("unmerged", &["--search", "is:closed is:unmerged"]),
         ];
         for (state, scope) in cases {
+            assert!(
+                !gh_pr_list_args("o/r", state, None)
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == "--search"),
+                "{state}"
+            );
             assert_eq!(
                 gh_pr_list_args("o/r", state, None).unwrap(),
                 base(scope),
@@ -9550,28 +14055,731 @@ mod tests {
         }
     }
 
-    /// The PR edit PATCH sends `base` only when retargeting — the no-base form must
-    /// stay byte-identical to the title/body-only request.
     #[test]
-    fn pr_edit_args_append_base_only_when_given() {
-        let plain = pr_edit_args("repos/o/r/pulls/7", "T", "B", None);
+    fn gh_pr_list_args_refuse_unmerged_as_a_graphql_state() {
+        let err = gh_pr_list_args("o/r", "unmerged", Some(10)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AppError::InvalidArgument(ref m)
+                    if m == "PR state filter unmerged is not an argv arm: it is read through GraphQL"
+            ),
+            "got: {err}"
+        );
+    }
+
+    /// The pin that keeps "unmerged" off the search-backed argv: only the closed
+    /// GraphQL read answers it.
+    #[test]
+    fn pr_list_route_answers_every_state() {
+        for state in ["open", "closed", "merged"] {
+            assert_eq!(pr_list_route(state).unwrap(), PrListRoute::Argv, "{state}");
+        }
         assert_eq!(
-            plain,
+            pr_list_route("unmerged").unwrap(),
+            PrListRoute::ClosedGraphql
+        );
+        for state in ["all", "", "Unmerged", "is:closed"] {
+            let err = pr_list_route(state).unwrap_err();
+            assert!(
+                matches!(err, AppError::InvalidArgument(ref m) if m == &format!("unknown PR state filter: {state}")),
+                "{state}: {err}"
+            );
+        }
+    }
+
+    /// The `nodes{…}` selection of a closed-list query, braces balanced.
+    fn closed_pr_node_selection(query: &str) -> &str {
+        let start = query.find("nodes{").expect("nodes selection") + "nodes{".len();
+        let mut depth = 1;
+        for (i, c) in query[start..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &query[start..start + i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced nodes selection: {query}");
+    }
+
+    /// `PR_LIST_FIELDS` members missing from the node selection, matched as whole
+    /// tokens so `states:[CLOSED]` outside it can't stand in for `state`.
+    fn closed_pr_missing_fields(query: &str) -> Vec<&'static str> {
+        let selection = closed_pr_node_selection(query);
+        let tokens: Vec<&str> = selection
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        PR_LIST_FIELDS
+            .split(',')
+            .filter(|f| !tokens.contains(f))
+            .collect()
+    }
+
+    #[test]
+    fn closed_pr_list_query_selects_every_list_field() {
+        let query = closed_pr_list_query(100);
+        assert!(closed_pr_missing_fields(&query).is_empty(), "{query}");
+        assert!(query.contains("states:[CLOSED]"), "{query}");
+        assert!(
+            query.contains("orderBy:{field:CREATED_AT, direction:DESC}"),
+            "{query}"
+        );
+        assert!(query.contains("first:100, after:$after"), "{query}");
+        assert!(
+            query.starts_with("query($owner:String!, $name:String!, $after:String)"),
+            "{query}"
+        );
+        assert!(
+            query.contains("repository(owner:$owner, name:$name)"),
+            "{query}"
+        );
+        // Mutation control: dropping `state` from the selection must be caught even
+        // though `states:[CLOSED]` still sits in the query.
+        let mutated = query.replacen(" isDraft state author", " isDraft author", 1);
+        assert_ne!(mutated, query);
+        assert_eq!(closed_pr_missing_fields(&mutated), ["state"]);
+    }
+
+    fn gql_pr_node(number: u64) -> serde_json::Value {
+        serde_json::json!({
+            "number": number,
+            "url": format!("https://github.com/o/r/pull/{number}"),
+            "title": format!("PR {number}"),
+            "baseRefName": "main",
+            "headRefName": format!("feat-{number}"),
+            "isDraft": false,
+            "state": "CLOSED",
+            "author": {"login": "octo"},
+            "labels": {"nodes": [{"name": "bug"}]},
+            "createdAt": "2026-11-01T00:00:00Z",
+            "isCrossRepository": false,
+            "headRefOid": "a".repeat(40),
+        })
+    }
+
+    fn gql_pr_page(
+        numbers: impl IntoIterator<Item = u64>,
+        has_next: bool,
+        cursor: Option<&str>,
+    ) -> String {
+        serde_json::json!({"data": {"repository": {"pullRequests": {
+            "pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
+            "nodes": numbers.into_iter().map(gql_pr_node).collect::<Vec<_>>(),
+        }}}})
+        .to_string()
+    }
+
+    #[test]
+    fn parse_closed_pr_page_matches_the_argv_wire() {
+        let node = serde_json::json!({
+            "number": 7,
+            "url": "https://github.com/o/r/pull/7",
+            "title": "Seven",
+            "baseRefName": "main",
+            "headRefName": "feat",
+            "isDraft": true,
+            "state": "CLOSED",
+            "author": {"login": "octo"},
+            "labels": {"nodes": [{"name": "bug"}, null, {"name": "ui"}]},
+            "createdAt": "2026-11-01T00:00:00Z",
+            "isCrossRepository": true,
+            "headRefOid": "b".repeat(40),
+        });
+        let mut ghost = node.clone();
+        ghost["number"] = serde_json::json!(8);
+        ghost["author"] = serde_json::Value::Null;
+        ghost["labels"] = serde_json::Value::Null;
+        // GraphQL spells a GitHub App's login bare; gh's JSON spells it `app/<login>`.
+        let mut bot = node.clone();
+        bot["number"] = serde_json::json!(9);
+        bot["author"] = serde_json::json!({"login": "dependabot", "__typename": "Bot"});
+        let body = serde_json::json!({"data": {"repository": {"pullRequests": {
+            "pageInfo": {"hasNextPage": false, "endCursor": "c9"},
+            "nodes": [node, null, ghost, bot],
+        }}}})
+        .to_string();
+        let (prs, next) = parse_closed_pr_page(&body).unwrap();
+        assert_eq!(next, None);
+        assert_eq!(prs.iter().map(|p| p.number).collect::<Vec<_>>(), [7, 8, 9]);
+        // The same rows as `gh pr list --json` would print them.
+        let argv_rows: Vec<PrInfo> = serde_json::from_value(serde_json::json!([
+            {
+                "number": 7, "url": "https://github.com/o/r/pull/7", "title": "Seven",
+                "baseRefName": "main", "headRefName": "feat", "isDraft": true,
+                "state": "CLOSED", "author": {"login": "octo"},
+                "labels": [{"name": "bug"}, {"name": "ui"}],
+                "createdAt": "2026-11-01T00:00:00Z", "isCrossRepository": true,
+                "headRefOid": "b".repeat(40),
+            },
+            {
+                "number": 8, "url": "https://github.com/o/r/pull/7", "title": "Seven",
+                "baseRefName": "main", "headRefName": "feat", "isDraft": true,
+                "state": "CLOSED", "author": null, "labels": [],
+                "createdAt": "2026-11-01T00:00:00Z", "isCrossRepository": true,
+                "headRefOid": "b".repeat(40),
+            },
+            {
+                "number": 9, "url": "https://github.com/o/r/pull/7", "title": "Seven",
+                "baseRefName": "main", "headRefName": "feat", "isDraft": true,
+                "state": "CLOSED", "author": {"login": "app/dependabot"},
+                "labels": [{"name": "bug"}, {"name": "ui"}],
+                "createdAt": "2026-11-01T00:00:00Z", "isCrossRepository": true,
+                "headRefOid": "b".repeat(40),
+            },
+        ]))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&prs).unwrap(),
+            serde_json::to_value(&argv_rows).unwrap()
+        );
+    }
+
+    #[test]
+    fn parse_closed_pr_page_reads_cursors_and_empty_connections() {
+        let (prs, next) = parse_closed_pr_page(&gql_pr_page([1, 2], true, Some("c1"))).unwrap();
+        assert_eq!(prs.len(), 2);
+        assert_eq!(next.as_deref(), Some("c1"));
+        let (prs, next) = parse_closed_pr_page(&gql_pr_page([], false, None)).unwrap();
+        assert!(prs.is_empty());
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn parse_closed_pr_page_rejects_unreadable_bodies() {
+        let unreadable = |body: &str| {
+            let Err(err) = parse_closed_pr_page(body) else {
+                panic!("{body}: parsed");
+            };
+            assert!(
+                matches!(err, AppError::Gh(ref m) if m.starts_with("Couldn't read pull requests from GitHub.\n")),
+                "{body}: {err}"
+            );
+        };
+        unreadable("not json");
+        unreadable(
+            r#"{"errors":[{"message":"Could not resolve to a Repository"}],"data":{"repository":null}}"#,
+        );
+        unreadable(r#"{"data":{"repository":{}}}"#);
+        unreadable(r#"{"data":{"repository":{"pullRequests":{"nodes":[]}}}}"#);
+        // A positional array would deserialize as a connection; only an object is one.
+        let positional = r#"{"data":{"repository":{"pullRequests":[{"hasNextPage":false,"endCursor":null},[]]}}}"#;
+        unreadable(positional);
+        assert!(
+            matches!(parse_closed_pr_page(positional), Err(AppError::Gh(ref m)) if m.contains("the closed PR list carried no pullRequests"))
+        );
+        // The `nodes` list itself is required; an explicit `[]` is an empty page.
+        let page_info = r#""pageInfo":{"hasNextPage":false,"endCursor":null}"#;
+        unreadable(&format!(
+            r#"{{"data":{{"repository":{{"pullRequests":{{{page_info}}}}}}}}}"#
+        ));
+        unreadable(&format!(
+            r#"{{"data":{{"repository":{{"pullRequests":{{{page_info},"nodes":null}}}}}}}}"#
+        ));
+        assert!(parse_closed_pr_page(&gql_pr_page([], false, None))
+            .unwrap()
+            .0
+            .is_empty());
+        unreadable(&gql_pr_page([1], true, None));
+        unreadable(&gql_pr_page([1], true, Some("")));
+        let mut node = gql_pr_node(1);
+        node.as_object_mut().unwrap().remove("state");
+        unreadable(
+            &serde_json::json!({"data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": [node],
+            }}}})
+            .to_string(),
+        );
+    }
+
+    /// Drives [`closed_pr_pages_with`] over canned pages, recording each `(first, after)`.
+    async fn closed_pages(
+        limit: Option<u32>,
+        pages: Vec<crate::error::AppResult<String>>,
+    ) -> (
+        crate::error::AppResult<(Vec<PrInfo>, bool)>,
+        Vec<(u32, Option<String>)>,
+    ) {
+        let pages = std::sync::Mutex::new(pages.into_iter());
+        let calls = std::sync::Mutex::new(Vec::new());
+        let result = closed_pr_pages_with(limit, |first, after| {
+            calls.lock().unwrap().push((first, after));
+            let page = pages
+                .lock()
+                .unwrap()
+                .next()
+                .expect("an unplanned page request");
+            async move { page }
+        })
+        .await;
+        (result, calls.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn closed_pr_pages_honour_the_limit() {
+        let (prs, calls) = closed_pages(
+            Some(130),
             vec![
-                "api",
-                "--method",
-                "PATCH",
-                "repos/o/r/pulls/7",
-                "-f",
-                "title=T",
-                "-f",
-                "body=B",
-            ]
+                Ok(gql_pr_page(1..=100, true, Some("c1"))),
+                Ok(gql_pr_page(101..=130, true, Some("c2"))),
+            ],
+        )
+        .await;
+        let (prs, capped) = prs.unwrap();
+        assert_eq!(prs.len(), 130);
+        assert!(!capped);
+        assert_eq!(calls, [(100, None), (30, Some("c1".to_string()))]);
+
+        let (prs, calls) = closed_pages(
+            Some(250),
+            vec![
+                Ok(gql_pr_page(1..=100, true, Some("c1"))),
+                Ok(gql_pr_page(101..=200, true, Some("c2"))),
+                Ok(gql_pr_page(201..=250, true, Some("c3"))),
+            ],
+        )
+        .await;
+        let (prs, capped) = prs.unwrap();
+        assert_eq!(
+            prs.iter().map(|p| p.number).collect::<Vec<_>>(),
+            (1..=250).collect::<Vec<_>>()
+        );
+        assert!(!capped);
+        assert_eq!(
+            calls.iter().map(|c| c.0).collect::<Vec<_>>(),
+            [100, 100, 50]
         );
 
-        let retarget = pr_edit_args("repos/o/r/pulls/7", "T", "B", Some("main"));
-        assert_eq!(retarget[..plain.len()], plain[..]);
-        assert_eq!(retarget[plain.len()..], ["-f", "base=main"]);
+        let (prs, calls) =
+            closed_pages(None, vec![Ok(gql_pr_page(1..=30, true, Some("c1")))]).await;
+        let (prs, capped) = prs.unwrap();
+        assert_eq!(prs.len(), 30);
+        assert!(!capped);
+        assert_eq!(calls, [(30, None)]);
+
+        let (prs, calls) =
+            closed_pages(Some(0), vec![Ok(gql_pr_page(1..=5, true, Some("c1")))]).await;
+        let (prs, capped) = prs.unwrap();
+        assert_eq!(prs.len(), 1);
+        assert!(!capped);
+        assert_eq!(calls, [(1, None)]);
+
+        // A page answering more rows than asked is cut back to the limit.
+        let (prs, _) = closed_pages(Some(3), vec![Ok(gql_pr_page(1..=5, false, None))]).await;
+        let (prs, capped) = prs.unwrap();
+        assert_eq!(prs.len(), 3);
+        assert!(!capped);
+    }
+
+    #[tokio::test]
+    async fn closed_pr_pages_stop_at_the_last_page_and_the_page_cap() {
+        let (prs, calls) =
+            closed_pages(Some(200), vec![Ok(gql_pr_page(1..=40, false, None))]).await;
+        let (prs, capped) = prs.unwrap();
+        assert_eq!(prs.len(), 40);
+        assert!(!capped);
+        assert_eq!(calls.len(), 1);
+
+        // Pages that come back short keep the walk going only up to ten requests, and a
+        // walk the cap stopped with a cursor pending says so.
+        let short_pages = |last_next: bool| -> Vec<crate::error::AppResult<String>> {
+            (0..10)
+                .map(|i| {
+                    let cursor = format!("c{i}");
+                    let next = i < 9 || last_next;
+                    Ok(gql_pr_page(
+                        [i * 2 + 1, i * 2 + 2],
+                        next,
+                        next.then_some(cursor.as_str()),
+                    ))
+                })
+                .collect()
+        };
+        let (prs, calls) = closed_pages(Some(1000), short_pages(true)).await;
+        let (prs, capped) = prs.unwrap();
+        assert_eq!(prs.len(), 20);
+        assert!(capped);
+        assert_eq!(calls.len(), 10);
+
+        // The tenth page ends the list: complete, not capped.
+        let (prs, calls) = closed_pages(Some(1000), short_pages(false)).await;
+        let (prs, capped) = prs.unwrap();
+        assert_eq!(prs.len(), 20);
+        assert!(!capped);
+        assert_eq!(calls.len(), 10);
+
+        // The limit fills exactly on the tenth page with a cursor pending: not capped.
+        let (prs, calls) = closed_pages(Some(20), short_pages(true)).await;
+        let (prs, capped) = prs.unwrap();
+        assert_eq!(prs.len(), 20);
+        assert!(!capped);
+        assert_eq!(calls.len(), 10);
+    }
+
+    /// The Closed route's first return after its read hands that read's flag on.
+    fn closed_route_reports_capped(body: &str) -> bool {
+        let bind = "let (mut prs, capped) = gh_closed_pr_list(";
+        let Some(at) = body.find(bind) else {
+            return false;
+        };
+        body[at..]
+            .split("return ")
+            .nth(1)
+            .is_some_and(|ret| ret.starts_with("Ok((prs, capped));"))
+    }
+
+    /// No seam reaches `gh_pr_list_page` without spawning gh, so its Closed route is
+    /// pinned by shape.
+    #[test]
+    fn gh_pr_list_page_reports_the_closed_list_cap() {
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = flat(&crate::github::repo_meta::tests::wiring_body(
+            include_str!("pr.rs"),
+            "gh_pr_list_page",
+        ));
+        assert!(closed_route_reports_capped(&body), "{body}");
+        let dropped = body.replacen("return Ok((prs, capped));", "return Ok((prs, false));", 1);
+        assert_ne!(dropped, body);
+        assert!(!closed_route_reports_capped(&dropped));
+        let unbound = body.replacen("let (mut prs, capped) =", "let (mut prs, _) =", 1);
+        assert_ne!(unbound, body);
+        assert!(!closed_route_reports_capped(&unbound));
+    }
+
+    #[tokio::test]
+    async fn closed_pr_pages_fail_whole_on_a_repeated_cursor() {
+        let (prs, calls) = closed_pages(
+            Some(200),
+            vec![
+                Ok(gql_pr_page(1..=2, true, Some("c1"))),
+                Ok(gql_pr_page(3..=4, true, Some("c1"))),
+            ],
+        )
+        .await;
+        assert_eq!(calls.len(), 2);
+        assert!(
+            matches!(prs, Err(AppError::Gh(ref m)) if m == "Couldn't read pull requests from GitHub.\nthe closed PR list repeated a page cursor"),
+            "{:?}",
+            prs.err().map(|e| e.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_pr_pages_fail_whole() {
+        let limited = "GraphQL: API rate limit exceeded for user ID 1.";
+        let (prs, calls) = closed_pages(
+            Some(200),
+            vec![
+                Ok(gql_pr_page(1..=100, true, Some("c1"))),
+                Err(AppError::Gh(limited.into())),
+            ],
+        )
+        .await;
+        assert_eq!(calls.len(), 2);
+        assert!(
+            matches!(prs, Err(AppError::Gh(ref m)) if m == limited),
+            "a failed run keeps the runner's error: {:?}",
+            prs.err().map(|e| e.to_string())
+        );
+
+        let (prs, calls) =
+            closed_pages(Some(200), vec![Ok(gql_pr_page(1..=100, true, None))]).await;
+        assert_eq!(calls.len(), 1);
+        assert!(
+            matches!(prs, Err(AppError::Gh(ref m)) if m.starts_with("Couldn't read pull requests from GitHub.\n")),
+            "{:?}",
+            prs.err().map(|e| e.to_string())
+        );
+    }
+
+    /// A row that shifts onto the next page keeps its first sighting, and the limit
+    /// is still filled from the pages after it.
+    #[tokio::test]
+    async fn closed_pr_pages_skip_a_repeated_number_and_read_on() {
+        let (prs, calls) = closed_pages(
+            Some(150),
+            vec![
+                Ok(gql_pr_page(1..=100, true, Some("c1"))),
+                Ok(gql_pr_page(96..=145, true, Some("c2"))),
+                Ok(gql_pr_page(146..=150, true, Some("c3"))),
+            ],
+        )
+        .await;
+        let (prs, capped) = prs.unwrap();
+        assert_eq!(
+            prs.iter().map(|p| p.number).collect::<Vec<_>>(),
+            (1..=150).collect::<Vec<_>>()
+        );
+        assert!(!capped);
+        assert_eq!(
+            calls,
+            [
+                (100, None),
+                (50, Some("c1".to_string())),
+                (5, Some("c2".to_string())),
+            ]
+        );
+    }
+
+    /// A limit above 1000 reads as 1000: a page answering more rows than that is cut
+    /// back to it.
+    #[tokio::test]
+    async fn closed_pr_pages_clamp_the_limit_to_1000() {
+        for limit in [1001, 5000, u32::MAX] {
+            let (prs, calls) =
+                closed_pages(Some(limit), vec![Ok(gql_pr_page(1..=1001, false, None))]).await;
+            let (prs, capped) = prs.unwrap();
+            assert_eq!(prs.len(), 1000, "{limit}");
+            assert!(!capped, "{limit}");
+            assert_eq!(calls, [(100, None)], "{limit}");
+        }
+    }
+
+    #[test]
+    fn closed_pr_page_args_send_the_cursor_raw_and_only_after_page_one() {
+        let query = format!("query={}", closed_pr_list_query(100));
+        let args = closed_pr_page_args("o", "r", 100, None);
+        assert_eq!(
+            args,
+            [
+                "api",
+                "graphql",
+                "-f",
+                query.as_str(),
+                "-f",
+                "owner=o",
+                "-f",
+                "name=r"
+            ]
+        );
+        // Owner and name ride raw `-f` variables, so no argv element holds a quote.
+        assert!(!args.iter().any(|a| a.contains('"')), "{args:?}");
+        assert!(!args.iter().any(|a| a == "-F"), "{args:?}");
+        let query = format!("query={}", closed_pr_list_query(30));
+        assert_eq!(
+            closed_pr_page_args("o", "r", 30, Some("@c1")),
+            [
+                "api",
+                "graphql",
+                "-f",
+                query.as_str(),
+                "-f",
+                "owner=o",
+                "-f",
+                "name=r",
+                "-f",
+                "after=@c1"
+            ]
+        );
+    }
+
+    /// The PR edit PATCH body carries `base` only when retargeting: the no-base form
+    /// must stay the title/body-only request. Every value is a JSON string, and a long
+    /// text with quotes, backslashes and line breaks round-trips whole.
+    #[test]
+    fn pr_edit_payload_carries_base_only_when_given() {
+        let parse = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap();
+        let plain = parse(pr_edit_payload("T", "B", None));
+        assert_eq!(plain, serde_json::json!({ "title": "T", "body": "B" }));
+
+        let retarget = parse(pr_edit_payload("T", "B", Some("main")));
+        assert_eq!(
+            retarget,
+            serde_json::json!({ "title": "T", "body": "B", "base": "main" })
+        );
+        let members = retarget.as_object().unwrap();
+        assert!(members.values().all(serde_json::Value::is_string));
+
+        let line = "say \"hi\" \\\" %PATH% & ^ | \u{1F600}\r\n";
+        let body = line.repeat(200_000 / line.chars().count() + 1);
+        assert!(body.chars().count() >= 200_000);
+        let long = parse(pr_edit_payload("T", &body, None));
+        assert_eq!(long["body"].as_str(), Some(body.as_str()));
+    }
+
+    /// A failed `gh api` write reads BOTH streams (the stacked-base reason is in the
+    /// response body); a successful one returns stdout.
+    #[test]
+    fn a_gh_api_write_result_reads_both_streams_on_failure() {
+        let out = |code: i32, stdout: &str, stderr: &str| crate::github::runner::GhOutput {
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.to_string(),
+            code,
+        };
+        let ok = gh_api_write_result(out(0, r#"{"number":7}"#, "")).unwrap();
+        assert_eq!(ok, r#"{"number":7}"#);
+
+        let stderr = "gh: Validation Failed (HTTP 422)\n";
+        let stdout = r#"{"message":"Validation Failed","errors":[{"message":"Cannot change the base branch because the pull request is part of a stack.","resource":"PullRequest","field":"base","code":"invalid"}]}"#;
+        let Err(AppError::Gh(message)) = gh_api_write_result(out(1, stdout, stderr)) else {
+            panic!("expected AppError::Gh");
+        };
+        assert_eq!(message, gh_api_error_message(stderr, stdout, 1));
+        assert!(message.contains("part of a stack"), "{message}");
+    }
+
+    /// The REST PR edit sends its text in the JSON body, and its write keeps the
+    /// both-streams error reading.
+    #[test]
+    fn the_rest_pr_edit_sends_its_text_as_a_json_body() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let source = include_str!("pr.rs");
+        let flat = |name: &str| {
+            let body = wiring_body(source, name);
+            body.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let no_argv_text = |body: &str| !body.contains("\"-f\"") && !body.contains("body=");
+        let edit = flat("gh_pr_edit");
+        assert!(no_argv_text(&edit), "{edit}");
+        let restored = edit.replacen("let payload", "let f = [\"-f\"]; let payload", 1);
+        assert!(!no_argv_text(&restored), "the control must flip");
+
+        let write = flat("run_gh_api_write_json");
+        assert!(write.contains("run_gh_api_json("), "{write}");
+        assert!(write.contains("gh_api_write_result("), "{write}");
+        assert!(!write.contains("gh_output_ok("), "{write}");
+    }
+
+    /// The three GraphQL edits send `{"query": DOC, "variables": {"id", "body"}}` on
+    /// stdin, text byte-for-byte.
+    #[test]
+    fn id_body_input_carries_the_text_as_a_variable() {
+        let text = hostile_text();
+        for doc in [
+            super::EDIT_COMMENT_MUTATION,
+            super::EDIT_REVIEW_COMMENT_MUTATION,
+            super::REPLY_THREAD_MUTATION,
+        ] {
+            assert!(doc.starts_with("mutation("), "{doc}");
+            let sent: serde_json::Value =
+                serde_json::from_str(&super::id_body_input(doc, "C_1", &text)).unwrap();
+            assert_eq!(
+                sent,
+                serde_json::json!({"query": doc, "variables": {"id": "C_1", "body": text}})
+            );
+        }
+    }
+
+    /// Each GraphQL edit sends its own mutation document, and each document names
+    /// the mutation its edit means.
+    #[test]
+    fn each_graphql_edit_sends_its_own_mutation() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let source = include_str!("pr.rs");
+        let source = source.split("\nmod tests {").next().unwrap();
+        let docs = [
+            "EDIT_COMMENT_MUTATION",
+            "EDIT_REVIEW_COMMENT_MUTATION",
+            "REPLY_THREAD_MUTATION",
+        ];
+        let sends_only = |body: &str, own: &str| {
+            docs.iter()
+                .all(|d| body.contains(&format!("id_body_input({d},")) == (*d == own))
+        };
+        let rows = [
+            ("edit_comment", "EDIT_COMMENT_MUTATION"),
+            ("edit_review_comment", "EDIT_REVIEW_COMMENT_MUTATION"),
+            ("gh_pr_reply_review_thread", "REPLY_THREAD_MUTATION"),
+        ];
+        for (name, own) in rows {
+            let body = wiring_body(source, name);
+            assert!(sends_only(&body, own), "{name}: {body}");
+        }
+        let swapped = wiring_body(source, "edit_comment").replacen(
+            "EDIT_COMMENT_MUTATION",
+            "EDIT_REVIEW_COMMENT_MUTATION",
+            1,
+        );
+        assert!(
+            !sends_only(&swapped, "EDIT_COMMENT_MUTATION"),
+            "a swapped constant must flip"
+        );
+        assert!(super::EDIT_COMMENT_MUTATION.contains("{updateIssueComment("));
+        assert!(super::EDIT_REVIEW_COMMENT_MUTATION.contains("{updatePullRequestReviewComment("));
+        assert!(super::REPLY_THREAD_MUTATION.contains("{addPullRequestReviewThreadReply("));
+    }
+
+    /// Every GitHub GraphQL text write in this file sends one JSON body on stdin (no
+    /// `-f` field, no argv spawn) and maps its timeout to the hedge exactly once.
+    #[test]
+    fn every_github_graphql_text_write_sends_one_json_body() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let source = include_str!("pr.rs");
+        let source = source.split("\nmod tests {").next().unwrap();
+        let sends_json = |body: &str| {
+            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            flat.contains("&GRAPHQL_INPUT_ARGS")
+                && flat.contains("run_gh_input(")
+                && !flat.contains("\"-f\"")
+                && !flat.contains("body=")
+                && !flat.contains("run_gh(")
+                && flat.matches("timed_out_write(").count() == 1
+        };
+        for name in [
+            "edit_comment",
+            "edit_review_comment",
+            "gh_pr_reply_review_thread",
+        ] {
+            let body = wiring_body(source, name);
+            assert!(sends_json(&body), "{name}: {body}");
+            let argv = format!(
+                "{body}\nrun_gh(Some(repo_path), &[\"-f\", &format!(\"body={{body}}\")], t)"
+            );
+            assert!(!sends_json(&argv), "{name}: an argv field must flip");
+        }
+    }
+
+    /// The porcelain text flag and the stdin text are decided in one place.
+    #[test]
+    fn text_flag_argv_adds_the_file_flag_only_with_text() {
+        let args = ["pr", "review", "7", "--comment", "--repo", "o/r"];
+        let text = hostile_text();
+        let argv = super::text_flag_argv(&args, "--body-file", &text);
+        assert_eq!(argv[..args.len()], args);
+        assert_eq!(argv[args.len()..], ["--body-file", "-"]);
+        assert_eq!(argv.iter().filter(|a| **a == "--body-file").count(), 1);
+        assert!(argv.iter().all(|a| !a.contains("dash")), "{argv:?}");
+        assert_eq!(super::text_flag_argv(&args, "--body-file", ""), args);
+
+        use crate::github::repo_meta::tests::wiring_body;
+        let source = include_str!("pr.rs");
+        let source = source.split("\nmod tests {").next().unwrap();
+        // Empty text runs the plain call; any other text takes the flag and stdin.
+        let one_choke_point = |body: &str| {
+            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            flat.contains(
+                "if text.is_empty() { return run_gh(Some(repo_path), args, GH_NETWORK_TIMEOUT)\
+                 .await; } let argv = text_flag_argv(args, flag, text); \
+                 run_gh_input(Some(repo_path), &argv, text, GH_NETWORK_TIMEOUT).await",
+            )
+        };
+        let helper = wiring_body(source, "run_gh_text_write");
+        assert!(one_choke_point(&helper), "{helper}");
+        let bypass = helper.replacen("text_flag_argv(args, flag, text)", "args.to_vec()", 1);
+        assert!(!one_choke_point(&bypass), "a flagless stdin arm must flip");
+        let inverted = helper.replacen("if text.is_empty()", "if !text.is_empty()", 1);
+        assert!(!one_choke_point(&inverted), "an inverted guard must flip");
+
+        let on_stdin = |body: &str| {
+            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            flat.contains("run_gh_text_write(")
+                && flat.contains("\"--body-file\", body.trim())")
+                && !flat.contains("\"--body\"")
+                && !flat.contains("run_gh(")
+                && flat.matches("timed_out_write(").count() == 1
+        };
+        let review = wiring_body(source, "gh_pr_review");
+        assert!(on_stdin(&review), "{review}");
+        let argv = format!("{review}\nargs.push(\"--body\"); run_gh(Some(&repo_path), &args, t)");
+        assert!(!on_stdin(&argv), "an argv body must flip");
+        let untrimmed = review.replacen("body.trim()", "body", 1);
+        assert!(!on_stdin(&untrimmed), "an untrimmed body must flip");
     }
 
     /// gh puts only the top-level message on stderr and the REASON in the body's
@@ -9609,7 +14817,10 @@ mod tests {
             r#"{"errors":[{"message":"Base branch was invalid"}]}"#,
             1,
         );
-        assert_eq!(echoed, "gh: Validation Failed (HTTP 422) — Base branch was invalid");
+        assert_eq!(
+            echoed,
+            "gh: Validation Failed (HTTP 422) — Base branch was invalid"
+        );
 
         // Unparseable stdout degrades to today's stderr-only message.
         assert_eq!(
@@ -9627,10 +14838,7 @@ mod tests {
             r#"{"errors":[{"message":"First."},{"message":"Second."}]}"#,
             1,
         );
-        assert_eq!(
-            multi,
-            "gh: Validation Failed (HTTP 422) — First. — Second."
-        );
+        assert_eq!(multi, "gh: Validation Failed (HTTP 422) — First. — Second.");
     }
 
     /// The list join's tri-state. A FAILED probe must mark every row unknown: an
@@ -9698,7 +14906,11 @@ mod tests {
     #[tokio::test]
     async fn stack_probe_marks_members_unknown_only_when_the_member_fetch_failed() {
         use crate::github::runner::GhOutput;
-        let info = || PrStackInfo { id: "22".to_string(), position: 1, size: 2 };
+        let info = || PrStackInfo {
+            id: "22".to_string(),
+            position: 1,
+            size: 2,
+        };
         let output = |code: i32, body: &str| GhOutput {
             stdout: body.as_bytes().to_vec(),
             stderr: String::new(),
@@ -9796,7 +15008,27 @@ mod tests {
         )
         .unwrap();
         assert!(!same.cross_repository);
-        assert_eq!(serde_json::to_value(&same).unwrap()["crossRepository"], false);
+        assert_eq!(
+            serde_json::to_value(&same).unwrap()["crossRepository"],
+            false
+        );
+    }
+
+    /// `head_sha` reads gh's `headRefOid` but ships as `headSha`, so both directions
+    /// are pinned: without the alias the field silently stays "".
+    #[test]
+    fn pr_info_reads_gh_head_ref_oid_and_ships_head_sha() {
+        let row: PrInfo = serde_json::from_str(
+            r#"{"number":21,"url":"","title":"t","baseRefName":"main","headRefName":"f",
+                "isDraft":false,"state":"MERGED",
+                "headRefOid":"0123456789abcdef0123456789abcdef01234567"}"#,
+        )
+        .unwrap();
+        assert_eq!(row.head_sha, "0123456789abcdef0123456789abcdef01234567");
+        let v = serde_json::to_value(&row).unwrap();
+        assert_eq!(v["headSha"], "0123456789abcdef0123456789abcdef01234567");
+        assert!(v.get("headRefOid").is_none());
+        assert!(v.get("head_sha").is_none());
     }
 
     /// The list query must actually ASK for the fork marker — the field defaults to
@@ -9804,7 +15036,12 @@ mod tests {
     #[test]
     fn pr_list_fields_request_the_fork_marker() {
         let fields: Vec<&str> = PR_LIST_FIELDS.split(',').collect();
-        assert!(fields.contains(&"isCrossRepository"), "got: {PR_LIST_FIELDS}");
+        assert!(
+            fields.contains(&"isCrossRepository"),
+            "got: {PR_LIST_FIELDS}"
+        );
+        // So must the head sha: `head_sha` defaults to "" too.
+        assert!(fields.contains(&"headRefOid"), "got: {PR_LIST_FIELDS}");
         // The line-continuation join must not have leaked whitespace into a field name.
         assert!(
             fields.iter().all(|f| f.trim() == *f && !f.is_empty()),
@@ -9929,7 +15166,7 @@ mod tests {
                 &divergence_refs("main", "feature/x", Some("contrib"))
             )
             .expect("valid refs"),
-            "repos/octo/proj/compare/main...contrib:feature/x"
+            "repos/octo/proj/compare/main...contrib%3Afeature/x"
         );
         // A cross-repo PR with an absent or empty owner refuses: a bare head would
         // resolve against the BASE repo and count divergence against a same-named
@@ -9951,6 +15188,33 @@ mod tests {
             build_divergence_compare_path("octo/proj", &same_repo).expect("valid refs"),
             "repos/octo/proj/compare/main...dev"
         );
+    }
+
+    /// Heads `gh api`'s legacy `:owner`/`:repo`/`:branch` rewrite would replace
+    /// after a literal colon, plus an ordinary name.
+    const COLON_PLACEHOLDER_HEADS: [&str; 5] =
+        ["repo-fix", "owner", "branch-x", "repo/x", "feature"];
+
+    #[test]
+    fn divergence_compare_path_encodes_the_fork_colon() {
+        for head in COLON_PLACEHOLDER_HEADS {
+            let fork = build_divergence_compare_path(
+                "octo/proj",
+                &divergence_refs("main", head, Some("contrib")),
+            )
+            .expect("valid refs");
+            assert_eq!(
+                fork.strip_prefix("repos/octo/proj/compare/main...contrib%3A"),
+                Some(head),
+                "{fork}"
+            );
+            let same_repo =
+                build_divergence_compare_path("octo/proj", &divergence_refs("main", head, None))
+                    .expect("valid refs");
+            for path in [&fork, &same_repo] {
+                assert!(!path.contains(':'), "a literal colon reached {path}");
+            }
+        }
     }
 
     #[test]
@@ -9997,7 +15261,10 @@ mod tests {
         );
         // `missing` for an object this clone never fetched.
         assert_eq!(
-            batch_check_present(&format!("{sha} commit 131\n{other}^{{commit}} missing\n"), 2),
+            batch_check_present(
+                &format!("{sha} commit 131\n{other}^{{commit}} missing\n"),
+                2
+            ),
             Some(vec![true, false])
         );
         // `ambiguous` — git's answer for a short rev with several candidates. Our
@@ -10024,7 +15291,11 @@ mod tests {
             format!("{sha} commit"),
             "refs/heads/main commit 131".to_string(),
         ] {
-            assert_eq!(batch_check_present(&bad, 1), Some(vec![false]), "line: {bad}");
+            assert_eq!(
+                batch_check_present(&bad, 1),
+                Some(vec![false]),
+                "line: {bad}"
+            );
         }
     }
 
@@ -10040,6 +15311,7 @@ mod tests {
             head_ref_name: "feat".to_string(),
             head_repo_owner: owner.to_string(),
             head_repo_name: "proj".to_string(),
+            head_repo_host: "github.com".to_string(),
             maintainer_can_modify: false,
             ahead_count,
         };
@@ -10049,8 +15321,14 @@ mod tests {
         assert_eq!(pick(vec![m(1, "contrib", 3)]), Some(1));
         // The deeper head wins regardless of list order — a newer shadowing PR sits
         // first in the response and must not win on position.
-        assert_eq!(pick(vec![m(9, "attacker", 40), m(3, "contrib", 2)]), Some(3));
-        assert_eq!(pick(vec![m(3, "contrib", 2), m(9, "attacker", 40)]), Some(3));
+        assert_eq!(
+            pick(vec![m(9, "attacker", 40), m(3, "contrib", 2)]),
+            Some(3)
+        );
+        assert_eq!(
+            pick(vec![m(3, "contrib", 2), m(9, "attacker", 40)]),
+            Some(3)
+        );
         // Tied at the minimum across DIFFERENT forks: no answer, rather than aiming a
         // push at whichever one happened to sort first.
         assert_eq!(pick(vec![m(9, "attacker", 2), m(3, "contrib", 2)]), None);
@@ -10082,7 +15360,7 @@ mod tests {
     #[tokio::test]
     async fn origin_reachable_oids_are_not_distinctive_contributor_work() {
         async fn run(repo: &str, args: &[&str]) -> String {
-            run_git(Some(repo), args, DEFAULT_TIMEOUT)
+            run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
                 .await
                 .unwrap()
                 .stdout_lossy()
@@ -10102,15 +15380,32 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "one\n").unwrap();
         run(&repo_s, &["add", "-A"]).await;
         run(&repo_s, &["commit", "-qm", "c1"]).await;
-        let upstream_oid = run(&repo_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let upstream_oid = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
         std::fs::write(repo.join("a.txt"), "two\n").unwrap();
         run(&repo_s, &["add", "-A"]).await;
         run(&repo_s, &["commit", "-qm", "c2"]).await;
-        let local_oid = run(&repo_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let local_oid = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+
+        let outside = |oid: String, tips: Vec<String>| {
+            let repo_s = repo_s.clone();
+            async move { oid_outside_origin_graph(&repo_s, &oid, &tips).await }
+        };
+        let tips = || async { origin_tracking_tips(&repo_s).await.expect("tips read") };
+
+        // A folder git can't read as a repository gives no snapshot, never an empty one.
+        let not_repo = dir.path().to_string_lossy().into_owned();
+        assert_eq!(origin_tracking_tips(&not_repo).await, None);
 
         // Before any origin ref exists there is nothing to exclude, so both oids read
         // as outside origin's graph — the pre-fetch repo keeps its candidates.
-        assert!(oid_outside_origin_graph(&repo_s, &upstream_oid).await);
+        assert_eq!(tips().await, Vec::<String>::new());
+        assert!(outside(upstream_oid.clone(), tips().await).await);
 
         // origin/main reaches c1 (and only c1).
         run(
@@ -10119,11 +15414,11 @@ mod tests {
         )
         .await;
         assert!(
-            !oid_outside_origin_graph(&repo_s, &upstream_oid).await,
+            !outside(upstream_oid.clone(), tips().await).await,
             "a commit origin already has is upstream's work, never a match anchor"
         );
         assert!(
-            oid_outside_origin_graph(&repo_s, &local_oid).await,
+            outside(local_oid.clone(), tips().await).await,
             "a commit no origin ref reaches is a legitimate candidate"
         );
 
@@ -10134,17 +15429,61 @@ mod tests {
         )
         .await;
         assert!(
-            oid_outside_origin_graph(&repo_s, &local_oid).await,
+            outside(local_oid.clone(), tips().await).await,
             "only origin's refs decide this"
         );
 
-        // Once origin advances onto c2, the same oid stops being distinctive.
+        // origin advancing onto c2 after the snapshot (the guarded publish's own push)
+        // leaves the snapshot's verdict standing; a fresh snapshot sees the move.
+        let before = tips().await;
         run(
             &repo_s,
             &["update-ref", "refs/remotes/origin/main", &local_oid],
         )
         .await;
-        assert!(!oid_outside_origin_graph(&repo_s, &local_oid).await);
+        assert!(
+            outside(local_oid.clone(), before).await,
+            "a tip that moved after the snapshot must not veto the match"
+        );
+        assert!(!outside(local_oid.clone(), tips().await).await);
+    }
+
+    /// The fork match's head host is origin's host as `remote_host` spells it, the
+    /// spelling the frontend's `forgeUrlHost` compares against; no origin host is empty.
+    #[test]
+    fn the_fork_head_host_is_origins_remote_host() {
+        for (url, host) in [
+            (Some("https://host:8443/o/r.git"), "host"),
+            (Some("git@host:o/r.git"), "host"),
+            (Some("ssh://git@host:22/o/r.git"), "host"),
+            (Some("https://GitHub.COM/o/r"), "github.com"),
+            (Some("git@GitHub.COM:o/r.git"), "github.com"),
+            (Some("https://[2001:DB8::1]:8443/o/r"), "[2001:db8::1]"),
+            (Some("ssh://git@[2001:db8::1]:22/o/r"), "[2001:db8::1]"),
+            (Some("git@[2001:db8::1]:o/r.git"), "[2001:db8::1]"),
+            (None, ""),
+        ] {
+            assert_eq!(fork_head_host(url), host, "{url:?}");
+        }
+    }
+
+    /// The fork match crosses IPC with `headRepoHost` in camelCase.
+    #[test]
+    fn the_fork_match_wire_shape_carries_the_head_host() {
+        let m = ForkPrMatch {
+            number: 1,
+            title: String::new(),
+            url: String::new(),
+            head_ref_name: "feat".into(),
+            head_repo_owner: "me".into(),
+            head_repo_name: "proj".into(),
+            head_repo_host: "github.com".into(),
+            maintainer_can_modify: true,
+            ahead_count: 0,
+        };
+        let wire = serde_json::to_value(&m).unwrap();
+        assert_eq!(wire["headRepoHost"], "github.com");
+        assert!(wire.get("head_repo_host").is_none(), "{wire}");
     }
 
     /// The no-lens arm resolves purely from `origin` — real repo, no `gh` spawn —
@@ -10159,7 +15498,7 @@ mod tests {
     #[tokio::test]
     async fn repo_url_no_lens_arm_resolves_from_origin_without_gh() {
         async fn run(repo: &str, args: &[&str]) {
-            let _ = run_git(Some(repo), args, DEFAULT_TIMEOUT).await;
+            let _ = run_git(Some(repo), args, TEST_GIT_HANG_GUARD).await;
         }
 
         async fn repo_with_origin(tag: &str, remote: &str) -> (tempfile::TempDir, String) {
@@ -10179,13 +15518,23 @@ mod tests {
         // `is_canonical_github_remote_admits_only_the_literal_host` below, which
         // pins that it takes the OTHER branch without needing a live `gh` call.
         for (tag, remote, want) in [
-            ("https", "https://github.com/theBGuy/biome.git", "https://github.com/theBGuy/biome"),
-            ("scp", "git@github.com:theBGuy/biome.git", "https://github.com/theBGuy/biome"),
+            (
+                "https",
+                "https://github.com/theBGuy/biome.git",
+                "https://github.com/theBGuy/biome",
+            ),
+            (
+                "scp",
+                "git@github.com:theBGuy/biome.git",
+                "https://github.com/theBGuy/biome",
+            ),
         ] {
             let (_dir, repo_s) = repo_with_origin(tag, remote).await;
             assert_eq!(gh_repo_url(repo_s.clone(), None).await.unwrap(), want);
             assert_eq!(
-                gh_repo_url(repo_s.clone(), Some("origin".into())).await.unwrap(),
+                gh_repo_url(repo_s.clone(), Some("origin".into()))
+                    .await
+                    .unwrap(),
                 want
             );
         }
@@ -10193,7 +15542,8 @@ mod tests {
         // No `upstream` remote exists — the lens arm still goes through
         // `gh_lens_slug`, which resolves the remote via `git remote get-url` first;
         // that fails (AppError::Git) before any `gh` spawn.
-        let (_dir, repo_s) = repo_with_origin("no-upstream", "https://github.com/theBGuy/biome.git").await;
+        let (_dir, repo_s) =
+            repo_with_origin("no-upstream", "https://github.com/theBGuy/biome.git").await;
         let err = gh_repo_url(repo_s.clone(), Some("upstream".into()))
             .await
             .unwrap_err();
@@ -10216,7 +15566,10 @@ mod tests {
             "git@github.com:theBGuy/biome.git",
             "ssh://git@github.com/theBGuy/biome.git",
         ] {
-            assert!(is_canonical_github_remote(remote), "{remote} should be canonical");
+            assert!(
+                is_canonical_github_remote(remote),
+                "{remote} should be canonical"
+            );
         }
         for remote in [
             // GitHub Enterprise — cannot be confirmed as GHE without asking `gh`.
@@ -10229,7 +15582,10 @@ mod tests {
             // "gh:"`) — `git remote get-url` returns the UNREWRITTEN value.
             "gh:theBGuy/biome",
         ] {
-            assert!(!is_canonical_github_remote(remote), "{remote} should NOT be canonical");
+            assert!(
+                !is_canonical_github_remote(remote),
+                "{remote} should NOT be canonical"
+            );
         }
     }
 
@@ -10278,6 +15634,67 @@ mod tests {
         assert_eq!(local_github_repo("https://github.com/a/b/c"), None);
     }
 
+    /// gh's wording for a field its build lacks, as issue.rs measured it for `issueType`.
+    #[test]
+    fn only_a_base_ref_oid_refusal_reruns_the_view_without_it() {
+        let refused = |field: &str| -> crate::error::AppResult<crate::github::runner::GhOutput> {
+            Err(AppError::Gh(format!(
+                "Unknown JSON field: \"{field}\"\nAvailable fields:\n  additions\n  baseRefName"
+            )))
+        };
+        assert!(super::refuses_base_ref_oid(&refused("baseRefOid")));
+        assert!(!super::refuses_base_ref_oid(&refused("issueType")));
+        assert!(!super::refuses_base_ref_oid(&Err(AppError::Gh(
+            "HTTP 502: baseRefOid".into()
+        ))));
+        assert!(!super::refuses_base_ref_oid(&Ok(
+            crate::github::runner::GhOutput {
+                stdout: b"{}".to_vec(),
+                stderr: String::new(),
+                code: 0,
+            }
+        )));
+        let fields = super::pr_view_fields_without_base_oid();
+        let mut expected: Vec<&str> = PR_VIEW_FIELDS.split(',').collect();
+        expected.retain(|f| *f != "baseRefOid");
+        assert_eq!(fields.split(',').collect::<Vec<_>>(), expected);
+        assert!(PR_VIEW_FIELDS.split(',').any(|f| f == "baseRefOid"));
+    }
+
+    /// An older gh's refusal, then its answer to the narrowed view: two runs, the second
+    /// without `baseRefOid`, and the view reads its base sha as unknown.
+    #[tokio::test]
+    async fn an_old_gh_view_is_read_again_without_the_base_oid() {
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut answers = vec![
+            Err(AppError::Gh(
+                "Unknown JSON field: \"baseRefOid\"\nAvailable fields:\n  additions".into(),
+            )),
+            Ok(crate::github::runner::GhOutput {
+                stdout: br#"{"number":7,"state":"OPEN","baseRefName":"main"}"#.to_vec(),
+                stderr: String::new(),
+                code: 0,
+            }),
+        ];
+        let out = super::pr_view_retrying_base_oid("7", "o/r", |argv| {
+            calls.push(argv);
+            let answer = answers.remove(0);
+            async move { answer }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0][6], PR_VIEW_FIELDS);
+        assert_eq!(
+            calls[1][..6],
+            ["pr", "view", "7", "--repo", "o/r", "--json"]
+        );
+        assert_eq!(calls[1][6], super::pr_view_fields_without_base_oid());
+        let raw: RawPr = serde_json::from_str(&out.stdout_lossy()).unwrap();
+        assert_eq!(super::stored_base_sha(raw.base_ref_oid), None);
+        assert_eq!(super::stored_base_sha("b".repeat(40)), Some("b".repeat(40)));
+    }
+
     /// The detail view's mergeability rides the SAME `gh pr view` call, so the
     /// projection must ask for it; the LIST projection must keep NOT asking —
     /// `mergeable` measured 3–5s of extra latency there, which is why the list
@@ -10290,6 +15707,7 @@ mod tests {
             "mergeStateStatus",
             "isCrossRepository",
             "headRefOid",
+            "headRepositoryOwner",
         ] {
             assert!(view.contains(&f), "{f} missing from: {PR_VIEW_FIELDS}");
         }
@@ -10332,7 +15750,10 @@ mod tests {
         assert!(q.contains("pullRequest(number:42)"), "got: {q}");
         assert!(q.contains(" headRefName "), "got: {q}");
         assert!(q.contains("headRepository{ nameWithOwner }"), "got: {q}");
-        assert!(q.contains(r#"repository(owner:"owner", name:"repo")"#), "got: {q}");
+        assert!(
+            q.contains(r#"repository(owner:"owner", name:"repo")"#),
+            "got: {q}"
+        );
     }
 
     #[test]
@@ -10354,13 +15775,15 @@ mod tests {
         assert_eq!(head.head_repo_full_name, "");
 
         // A PR GitHub didn't return at all degrades the same way, both fields.
-        let missing = serde_json::json!({"data": {"repository": {"pullRequest": serde_json::Value::Null}}});
+        let missing =
+            serde_json::json!({"data": {"repository": {"pullRequest": serde_json::Value::Null}}});
         let head = pr_head_ref_from_value(&missing);
         assert_eq!(head.head_ref_name, "");
         assert_eq!(head.head_repo_full_name, "");
 
         // And so does an envelope carrying only errors.
-        let errors = serde_json::json!({"errors": [{"message": "Could not resolve to a Repository"}]});
+        let errors =
+            serde_json::json!({"errors": [{"message": "Could not resolve to a Repository"}]});
         let head = pr_head_ref_from_value(&errors);
         assert_eq!(head.head_ref_name, "");
         assert_eq!(head.head_repo_full_name, "");
@@ -10376,10 +15799,7 @@ mod tests {
             }}}
         })))
         .expect("PrHeadRef serializes");
-        assert_eq!(
-            v.get("headRefName").and_then(|x| x.as_str()),
-            Some("topic")
-        );
+        assert_eq!(v.get("headRefName").and_then(|x| x.as_str()), Some("topic"));
         assert_eq!(
             v.get("headRepoFullName").and_then(|x| x.as_str()),
             Some("contrib/repo")
@@ -10434,8 +15854,14 @@ mod tests {
         ] {
             assert!(v.get(key).is_some(), "{key} missing from: {v}");
         }
-        assert_eq!(v.get("lastReviewId").and_then(|x| x.as_str()), Some("PRR_kwDO"));
-        assert_eq!(v.get("checksUnconfirmed").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(
+            v.get("lastReviewId").and_then(|x| x.as_str()),
+            Some("PRR_kwDO")
+        );
+        assert_eq!(
+            v.get("checksUnconfirmed").and_then(|x| x.as_bool()),
+            Some(true)
+        );
     }
 
     #[test]
@@ -10504,6 +15930,44 @@ mod tests {
             map_gh_mergeability(&raw.state, &raw.mergeable, &raw.merge_state_status).state,
             "checking"
         );
+    }
+
+    /// The head owner rides the shared view parse, so no owner shape may fail it.
+    #[test]
+    fn raw_pr_head_owner_tolerates_null_and_blank_logins() {
+        let owner = |body: &str| {
+            let raw: RawPr = serde_json::from_str(body).unwrap();
+            head_owner_login(raw.head_repository_owner.as_ref()).map(str::to_string)
+        };
+        for v in ["null", "{}", r#"{"login":null}"#, r#"{"login":"  "}"#] {
+            let body = format!(r#"{{"number":7,"state":"OPEN","headRepositoryOwner":{v}}}"#);
+            assert_eq!(owner(&body), None, "{v}");
+        }
+        assert_eq!(owner(r#"{"number":7,"state":"OPEN"}"#), None);
+        assert_eq!(
+            owner(r#"{"number":7,"state":"OPEN","headRepositoryOwner":{"login":" alice "}}"#),
+            Some("alice".to_string())
+        );
+        // A deleted fork: gh nulls the owner while still reporting cross-repository.
+        let raw: RawPr = serde_json::from_str(
+            r#"{"number":7,"state":"OPEN","isCrossRepository":true,"headRepositoryOwner":null}"#,
+        )
+        .unwrap();
+        assert!(raw.is_cross_repository);
+        assert!(head_owner_login(raw.head_repository_owner.as_ref()).is_none());
+    }
+
+    /// The wire key the frontend reads: always present, `null` when unknown.
+    #[test]
+    fn head_repository_owner_serializes_camel_case() {
+        let mut details = details_with_stack(None, Vec::new(), false, false);
+        let v = serde_json::to_value(&details).unwrap();
+        assert!(v.get("headRepositoryOwner").is_some_and(|o| o.is_null()));
+        assert!(v.get("head_repository_owner").is_none());
+        details.head_repository_owner = Some("alice".to_string());
+        let v = serde_json::to_value(&details).unwrap();
+        assert_eq!(v["headRepositoryOwner"], "alice");
+        assert!(v.get("head_repository_owner").is_none());
     }
 
     /// The narrow poll projections take the same null tolerance as the shared
@@ -10693,8 +16157,7 @@ mod tests {
 
         // A mixed-case host folds down, so the `github.com` default check (which
         // decides whether `--hostname` is passed to gh) recognizes it.
-        let (host, _, _) =
-            parse_pr_url_repo("https://GitHub.COM/biomejs/biome/pull/1").unwrap();
+        let (host, _, _) = parse_pr_url_repo("https://GitHub.COM/biomejs/biome/pull/1").unwrap();
         assert_eq!(host, "github.com");
 
         // A `-`-led host would ride the `--hostname` argv slot → Err, and a host
@@ -10887,11 +16350,7 @@ mod tests {
 
     #[test]
     fn reconstructs_added_file() {
-        let out = reconstruct_pr_diff(&[file(
-            "added",
-            "new.txt",
-            Some("@@ -0,0 +1 @@\n+hello\n"),
-        )]);
+        let out = reconstruct_pr_diff(&[file("added", "new.txt", Some("@@ -0,0 +1 @@\n+hello\n"))]);
         assert!(out.contains("diff --git a/new.txt b/new.txt\n"));
         assert!(out.contains("new file mode 100644\n"));
         assert!(out.contains("--- /dev/null\n"));
@@ -10900,11 +16359,8 @@ mod tests {
 
     #[test]
     fn reconstructs_removed_file() {
-        let out = reconstruct_pr_diff(&[file(
-            "removed",
-            "gone.txt",
-            Some("@@ -1 +0,0 @@\n-bye\n"),
-        )]);
+        let out =
+            reconstruct_pr_diff(&[file("removed", "gone.txt", Some("@@ -1 +0,0 @@\n-bye\n"))]);
         assert!(out.contains("diff --git a/gone.txt b/gone.txt\n"));
         assert!(out.contains("deleted file mode 100644\n"));
         assert!(out.contains("--- a/gone.txt\n"));
@@ -11226,10 +16682,12 @@ github.acme.com
   ✓ Logged in to github.com as alice (oauth_token)
   X Timeout trying to log in to github.acme.com account bob (keyring)";
         let err = fallback_auth_outcome(1, timed_out).err().expect("rejects");
-        assert_eq!(err.to_string(), "Couldn't reach GitHub to check the sign-in.");
+        assert_eq!(
+            err.to_string(),
+            "Couldn't reach GitHub to check the sign-in."
+        );
         // A genuine sign-out still resolves false.
-        let signed_out =
-            "You are not logged into any GitHub hosts. To log in, run: gh auth login";
+        let signed_out = "You are not logged into any GitHub hosts. To log in, run: gh auth login";
         let (authed, accounts) = fallback_auth_outcome(1, signed_out).unwrap();
         assert!(!authed);
         assert!(accounts.is_empty());
@@ -11253,9 +16711,13 @@ github.acme.com
         ] {
             assert!(!fallback_auth_outcome(1, report).unwrap().0, "{report}");
         }
-        let report = "X Failed to log in to timeout.acme.corp account proxy (keyring)\nconnection refused";
+        let report =
+            "X Failed to log in to timeout.acme.corp account proxy (keyring)\nconnection refused";
         let err = fallback_auth_outcome(1, report).err().expect("rejects");
-        assert_eq!(err.to_string(), "Couldn't reach GitHub to check the sign-in.");
+        assert_eq!(
+            err.to_string(),
+            "Couldn't reach GitHub to check the sign-in."
+        );
     }
 
     #[test]
@@ -12516,7 +17978,10 @@ github.acme.com
             "submittedAt": "0001-01-01T00:00:00Z",
         }))
         .expect("Go-zero submittedAt must deserialize");
-        assert_eq!(sentinel.submitted_at.as_deref(), Some("0001-01-01T00:00:00Z"));
+        assert_eq!(
+            sentinel.submitted_at.as_deref(),
+            Some("0001-01-01T00:00:00Z")
+        );
         assert_eq!(mapped(sentinel), "");
 
         // A submitted review's real timestamp passes straight through.
@@ -12566,7 +18031,10 @@ github.acme.com
             "LOCKED_EVENT",
             "UNLOCKED_EVENT",
         ] {
-            assert!(item_types.contains(&item_type), "itemTypes missing {item_type}");
+            assert!(
+                item_types.contains(&item_type),
+                "itemTypes missing {item_type}"
+            );
         }
         assert!(query.contains("timelineItems(last:100,"));
 
@@ -12642,7 +18110,12 @@ github.acme.com
             "createdAt": "d",
             "label": {"name": "bug", "color": "d73a4a"},
         })) {
-            Some(ForgeTimelineEventOut::Labeled { label, color, added, .. }) => {
+            Some(ForgeTimelineEventOut::Labeled {
+                label,
+                color,
+                added,
+                ..
+            }) => {
                 assert_eq!((label, color, added), ("bug".into(), "d73a4a".into(), true));
             }
             _ => panic!("expected Labeled"),
@@ -12813,7 +18286,11 @@ github.acme.com
                 "__typename": "DisconnectedEvent", "actor": {"login": "a"}, "createdAt": "d",
                 "source": {"__typename": "Issue", "number": 7, "title": "the issue"},
             })),
-            Some(ForgeTimelineEventOut::Connected { source_number: 7, added: false, .. })
+            Some(ForgeTimelineEventOut::Connected {
+                source_number: 7,
+                added: false,
+                ..
+            })
         ));
 
         // Pin / unpin, lock / unlock.
@@ -12970,38 +18447,44 @@ github.acme.com
         }
     }
 
+    /// The upstream probe's filter rides raw `-f` fields under an explicit GET, so a
+    /// hostile refname can't add a query parameter and gh's `:owner`/`:repo`/`:branch`
+    /// rewrite never reaches it: the endpoint path is the slug alone.
     #[test]
-    fn upstream_pulls_endpoint_encodes_hostile_refnames() {
-        // Plain refname: nothing to escape but the reserved `:` separator stays literal.
+    fn upstream_pulls_args_keep_hostile_refnames_out_of_the_path() {
         assert_eq!(
-            upstream_pulls_endpoint("biomejs/biome", "PhoenixMputu", "feat/x"),
-            "repos/biomejs/biome/pulls?head=PhoenixMputu:feat%2Fx&state=open",
+            upstream_pulls_args("biomejs/biome", "PhoenixMputu", "feat/x"),
+            [
+                "api",
+                "--method",
+                "GET",
+                "repos/biomejs/biome/pulls",
+                "-f",
+                "head=PhoenixMputu:feat/x",
+                "-f",
+                "state=open"
+            ],
         );
-        // A legal refname carrying `&` can't inject a second query parameter — the
-        // `&` is encoded, so `state=all` lands inside the head VALUE, not as a param.
-        let ep = upstream_pulls_endpoint("o/r", "me", "feat&state=all");
-        assert_eq!(ep, "repos/o/r/pulls?head=me:feat%26state%3Dall&state=open");
-        // Exactly one `&` (the real separator) and one `state=` (the real filter).
-        assert_eq!(ep.matches('&').count(), 1);
-        assert_eq!(ep.matches("state=").count(), 1);
-        // `%` and space are escaped too (no half-open percent-escape, no raw space).
-        assert_eq!(
-            upstream_pulls_endpoint("o/r", "me", "a b%c"),
-            "repos/o/r/pulls?head=me:a%20b%25c&state=open",
-        );
-        // A hostile FORK OWNER is encoded the same way (defense in depth, though a
-        // real login is alphanumeric).
-        assert_eq!(
-            upstream_pulls_endpoint("o/r", "ev&il", "b"),
-            "repos/o/r/pulls?head=ev%26il:b&state=open",
-        );
+        for head in [
+            "feat&state=all",
+            "a b%c",
+            "branch-x",
+            "repo/x",
+            "owner",
+            "x#y",
+        ] {
+            let args = upstream_pulls_args("o/r", "me", head);
+            assert_eq!(args[3], "repos/o/r/pulls", "{head}");
+            assert_eq!(args[5], format!("head=me:{head}"), "{head}");
+            assert_eq!(args.len(), 8, "{head}");
+        }
+        assert_eq!(upstream_pulls_args("o/r", "ev&il", "b")[5], "head=ev&il:b");
     }
 
     #[test]
     fn scrape_pr_ref_reads_the_last_url_line() {
         // gh prints the new PR's URL as the last stdout line.
-        let (number, url) =
-            scrape_pr_ref("Warning: something\nhttps://github.com/o/r/pull/42\n");
+        let (number, url) = scrape_pr_ref("Warning: something\nhttps://github.com/o/r/pull/42\n");
         assert_eq!(number, 42);
         assert_eq!(url, "https://github.com/o/r/pull/42");
         // No URL line → number 0, empty url (create still returns Ok elsewhere).
@@ -13230,5 +18713,1746 @@ github.acme.com
             parse_publish_owners(r#"{"data":{"viewer":{"login":""}}}"#),
             Err(AppError::Gh(_))
         ));
+    }
+
+    mod worktree_checkout {
+        use super::super::{
+            classifiable, gh_version_at_least, head_oid, head_owner, is_full_lowercase_oid,
+            parse_gh_version, pr_head_from, pr_is_fork, pr_local_branch, refuse_non_github,
+            refuse_plain_checkout_session_names, refuse_session_head, update_guard_branch,
+            worktree_checkout_args, worktree_not_empty, PrHeadView, GH_WORKTREE_FLOOR,
+        };
+        use crate::error::AppError;
+        use crate::forge::model::Provider;
+
+        fn view(json: &str) -> PrHeadView {
+            serde_json::from_str(json).unwrap()
+        }
+
+        fn invalid_argument<T: std::fmt::Debug>(result: Result<T, AppError>) -> String {
+            match result {
+                Err(AppError::InvalidArgument(message)) => message,
+                other => panic!("expected InvalidArgument, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn parse_gh_version_reads_the_first_line_token() {
+            assert_eq!(
+                parse_gh_version(
+                    "gh version 2.103.3 (2026-10-26)\nhttps://github.com/cli/cli/releases/tag/v2.103.3\n"
+                ),
+                "2.103.3"
+            );
+            assert_eq!(parse_gh_version(""), "");
+            assert_eq!(parse_gh_version("gh version"), "");
+        }
+
+        #[test]
+        fn gh_version_at_least_compares_numerically() {
+            for v in [
+                "2.98.0",
+                "2.98",
+                "2.98.1",
+                "2.100.0",
+                "3",
+                "3.0.0",
+                "2.98.0-rc1",
+            ] {
+                assert!(gh_version_at_least(v, GH_WORKTREE_FLOOR), "{v:?} passes");
+            }
+            for v in [
+                "2.97.9", "2.97", "2.9.99", "1.200.0", "", "DEV", "2.x", "2..1",
+            ] {
+                assert!(!gh_version_at_least(v, GH_WORKTREE_FLOOR), "{v:?} fails");
+            }
+        }
+
+        /// The negative control: below the floor no argv exists, so `--worktree` can't
+        /// reach a spawn on a gh that would misread it.
+        #[test]
+        fn worktree_checkout_args_never_carry_worktree_below_the_floor() {
+            for v in ["2.97.0", "2.97.9"] {
+                assert_eq!(
+                    invalid_argument(worktree_checkout_args(v, "7", "o/r", "C:/wt", "feat", false)),
+                    format!(
+                        "Checking out into a worktree needs GitHub CLI 2.98 or newer (you have {v})."
+                    )
+                );
+            }
+            for v in ["", "DEV"] {
+                let message =
+                    invalid_argument(worktree_checkout_args(v, "7", "o/r", "C:/wt", "feat", true));
+                assert_eq!(
+                    message,
+                    "Checking out into a worktree needs GitHub CLI 2.98 or newer (your gh version could not be read)."
+                );
+                assert!(!message.contains("you have )"), "{message}");
+            }
+            // The local name rides every argv, spelled exactly as pr_local_branch makes it.
+            for (json, local) in [
+                (
+                    r#"{"headRefName":"feat","isCrossRepository":false,"headRepositoryOwner":{"login":"base"}}"#,
+                    "feat",
+                ),
+                (
+                    r#"{"headRefName":"main","isCrossRepository":true,"headRepositoryOwner":{"login":"alice"}}"#,
+                    "alice/main",
+                ),
+                (
+                    r#"{"headRefName":"main","isCrossRepository":true,"headRepositoryOwner":null}"#,
+                    "main",
+                ),
+            ] {
+                let pr = pr_head_from(json, "7").unwrap();
+                assert_eq!(pr_local_branch(&pr), local, "{json}");
+                let pinned = [
+                    "pr",
+                    "checkout",
+                    "7",
+                    "--repo",
+                    "o/r",
+                    "--branch",
+                    local,
+                    "--worktree",
+                    "C:/wt",
+                ];
+                assert_eq!(
+                    worktree_checkout_args("2.98.0", "7", "o/r", "C:/wt", local, false).unwrap(),
+                    pinned
+                );
+                let mut forced = pinned.to_vec();
+                forced.push("--force");
+                assert_eq!(
+                    worktree_checkout_args("2.98.0", "7", "o/r", "C:/wt", local, true).unwrap(),
+                    forced
+                );
+            }
+        }
+
+        /// The gate gets the command's own derivations (`pr_local_branch`, `pr_is_fork`):
+        /// a linked worktree on the bare head passes only for a same-repo PR, so a
+        /// null-owner fork, whose local name is that bare head, still refuses.
+        #[test]
+        fn every_fork_refuses_a_worktree_on_its_bare_head() {
+            for (json, local, refused) in [
+                (
+                    r#"{"headRefName":"feat","isCrossRepository":false,"headRepositoryOwner":{"login":"base"}}"#,
+                    "feat",
+                    false,
+                ),
+                (
+                    r#"{"headRefName":"main","isCrossRepository":true,"headRepositoryOwner":{"login":"alice"}}"#,
+                    "alice/main",
+                    true,
+                ),
+                (
+                    r#"{"headRefName":"main","isCrossRepository":true,"headRepositoryOwner":null}"#,
+                    "main",
+                    true,
+                ),
+            ] {
+                let pr = pr_head_from(json, "7").unwrap();
+                assert_eq!(pr_local_branch(&pr), local, "{json}");
+                let own = crate::git::worktree::WtEntry {
+                    is_main: false,
+                    branch: pr.head.clone(),
+                    head: "1".repeat(40),
+                    detached: false,
+                    path: "C:/wt".to_string(),
+                };
+                let gate = crate::git::worktree::refuse_own_head_namesake(
+                    Some(&own),
+                    "C:/wt",
+                    &pr.head,
+                    local,
+                    pr_is_fork(&pr),
+                );
+                assert_eq!(gate.is_err(), refused, "{json}");
+            }
+        }
+
+        /// A fork PR is always owner-prefixed, whatever gh's own default naming would
+        /// pick; a same-repo PR, an unstated isCrossRepository and a deleted fork (no
+        /// owner) keep the bare head.
+        #[test]
+        fn pr_local_branch_prefixes_only_a_fork_with_a_known_owner() {
+            for (json, local) in [
+                (
+                    r#"{"headRefName":"feat","isCrossRepository":true,"headRepositoryOwner":{"login":" alice "}}"#,
+                    "alice/feat",
+                ),
+                (
+                    r#"{"headRefName":"feat","isCrossRepository":false,"headRepositoryOwner":{"login":"alice"}}"#,
+                    "feat",
+                ),
+                (
+                    r#"{"headRefName":"feat","headRepositoryOwner":{"login":"alice"}}"#,
+                    "feat",
+                ),
+                (
+                    r#"{"headRefName":"feat","isCrossRepository":true,"headRepositoryOwner":{"login":""}}"#,
+                    "feat",
+                ),
+                (r#"{"headRefName":"feat","isCrossRepository":true}"#, "feat"),
+            ] {
+                assert_eq!(
+                    pr_local_branch(&pr_head_from(json, "7").unwrap()),
+                    local,
+                    "{json}"
+                );
+            }
+            // The prefix can spell a reserved name the head alone doesn't; the command
+            // runs the session refusal on the composed name too.
+            let pr = pr_head_from(
+                r#"{"headRefName":"session/x","isCrossRepository":true,"headRepositoryOwner":{"login":"gd"}}"#,
+                "7",
+            )
+            .unwrap();
+            assert!(refuse_session_head(&pr.head).is_ok());
+            assert!(refuse_session_head(&pr_local_branch(&pr)).is_err());
+        }
+
+        /// The plain checkout refuses when either spelling gh might pick is reserved:
+        /// the bare head, or the `<owner>/<head>` it composes for a fork's default branch.
+        #[test]
+        fn plain_checkout_refuses_a_session_name_gh_could_compose() {
+            let pr = |json: &str| pr_head_from(json, "7").unwrap();
+            let composed = pr(
+                r#"{"headRefName":"session/x","isCrossRepository":true,"headRepositoryOwner":{"login":"gd"}}"#,
+            );
+            assert_eq!(
+                invalid_argument(refuse_plain_checkout_session_names(&composed)),
+                "\"gd/session/x\" is in gd/session/, which is reserved for agent sessions, so this pull request's branch can't be checked out."
+            );
+            let bare = pr(r#"{"headRefName":"GD/Session/x","isCrossRepository":false}"#);
+            assert!(refuse_plain_checkout_session_names(&bare).is_err());
+            for json in [
+                r#"{"headRefName":"session/x","isCrossRepository":false,"headRepositoryOwner":{"login":"gd"}}"#,
+                r#"{"headRefName":"session/x","isCrossRepository":true,"headRepositoryOwner":{"login":"alice"}}"#,
+                r#"{"headRefName":"feat","isCrossRepository":true,"headRepositoryOwner":{"login":"gd"}}"#,
+            ] {
+                assert!(
+                    refuse_plain_checkout_session_names(&pr(json)).is_ok(),
+                    "{json}"
+                );
+            }
+        }
+
+        #[test]
+        fn update_guard_branch_names_only_same_repo_heads() {
+            assert_eq!(update_guard_branch(None), None);
+            let absent = view(r#"{"headRefName":"feat"}"#);
+            assert_eq!(update_guard_branch(Some(&absent)), None);
+            let cross = view(r#"{"headRefName":"feat","isCrossRepository":true}"#);
+            assert_eq!(update_guard_branch(Some(&cross)), None);
+            let blank = view(r#"{"headRefName":"  ","isCrossRepository":false}"#);
+            assert_eq!(update_guard_branch(Some(&blank)), None);
+            let padded = view(r#"{"headRefName":" feat ","isCrossRepository":false}"#);
+            assert_eq!(update_guard_branch(Some(&padded)), Some("feat"));
+        }
+
+        #[test]
+        fn pr_head_view_tolerates_missing_and_null_fields() {
+            for json in [
+                "{}",
+                r#"{"headRefName":null,"isCrossRepository":null,"headRefOid":null,"headRepositoryOwner":null}"#,
+                r#"{"headRepositoryOwner":{}}"#,
+                r#"{"headRepositoryOwner":{"login":null}}"#,
+                r#"{"headRepositoryOwner":{"login":"  "}}"#,
+            ] {
+                let v = view(json);
+                assert!(v.head_ref_name.is_none() && v.is_cross_repository.is_none());
+                assert_eq!(head_oid(&v), None, "{json}");
+                assert_eq!(head_owner(&v), None, "{json}");
+            }
+            let v = view(r#"{"headRepositoryOwner":{"login":" alice ","id":"x"},"extra":1}"#);
+            assert_eq!(head_owner(&v), Some("alice"));
+        }
+
+        #[test]
+        fn head_oid_accepts_full_lowercase_hex_only() {
+            let sha1 = "0123456789abcdef0123456789abcdef01234567";
+            let sha256 = "a".repeat(64);
+            for ok in [sha1, sha256.as_str()] {
+                assert!(is_full_lowercase_oid(ok), "{ok}");
+                let v = view(&format!(r#"{{"headRefOid":"{ok}"}}"#));
+                assert_eq!(head_oid(&v), Some(ok));
+            }
+            let bad = [
+                "0123456789ABCDEF0123456789ABCDEF01234567".to_string(),
+                "0123456789abcdef".to_string(),
+                format!("-x{}", "a".repeat(38)),
+                "g".repeat(40),
+                "a".repeat(41),
+                String::new(),
+            ];
+            for bad in &bad {
+                assert!(!is_full_lowercase_oid(bad), "{bad}");
+                let v = view(&format!(r#"{{"headRefOid":"{bad}"}}"#));
+                assert_eq!(head_oid(&v), None, "{bad}");
+            }
+        }
+
+        #[test]
+        fn session_head_refusal_is_case_insensitive_and_names_the_branch() {
+            for head in ["GD/Session/x", "gd/session/x"] {
+                let message = invalid_argument(refuse_session_head(head));
+                assert_eq!(
+                    message,
+                    format!("\"{head}\" is in gd/session/, which is reserved for agent sessions, so this pull request's branch can't be checked out.")
+                );
+            }
+            assert!(refuse_session_head("feat/gd/session").is_ok());
+        }
+
+        #[test]
+        fn provider_guard_refuses_only_detected_gitlab_and_bitbucket() {
+            assert!(refuse_non_github(None).is_ok());
+            assert!(refuse_non_github(Some(Provider::GitHub)).is_ok());
+            for (provider, name) in [
+                (Provider::GitLab, "GitLab"),
+                (Provider::Bitbucket, "Bitbucket"),
+            ] {
+                assert_eq!(
+                    invalid_argument(refuse_non_github(Some(provider))),
+                    format!(
+                        "Checking out with the GitHub CLI isn't available for a {name} repository."
+                    )
+                );
+            }
+        }
+
+        /// Both checkout commands refuse before any guard or spawn when the view can't
+        /// name the head: no fail-open fallback to a repo-scoped guard remains.
+        #[test]
+        fn a_checkout_refuses_an_unreadable_view_or_a_blank_head() {
+            let refused = "Couldn't read pull request #7's branch from GitHub.";
+            for body in [
+                "",
+                "not json",
+                "null",
+                "{}",
+                r#"{"headRefName":null}"#,
+                r#"{"headRefName":"  ","isCrossRepository":false}"#,
+                r#"{"headRefName":7}"#,
+            ] {
+                match pr_head_from(body, "7") {
+                    Err(AppError::Gh(message)) => assert_eq!(message, refused, "{body:?}"),
+                    Err(other) => panic!("{body:?}: {other:?}"),
+                    Ok(pr) => panic!("{body:?} read head {:?}", pr.head),
+                }
+            }
+            let pr =
+                pr_head_from(r#"{"headRefName":" feat ","isCrossRepository":false}"#, "7").unwrap();
+            assert_eq!(pr.head, "feat");
+            assert_eq!(update_guard_branch(Some(&pr.view)), Some("feat"));
+        }
+
+        /// gh's raw refusal leads nothing: the app's sentence is the headline, and
+        /// the raw line stays in the message for Details.
+        #[test]
+        fn a_non_empty_folder_refusal_reads_as_the_apps_sentence() {
+            let raw = "--worktree path must be empty: C:\\wt\\pr-7";
+            let Some(AppError::Gh(message)) =
+                worktree_not_empty(&AppError::Gh(raw.into()), "C:/wt/pr-7")
+            else {
+                panic!("the refusal is mapped");
+            };
+            assert_eq!(
+                message,
+                format!("C:/wt/pr-7 isn't empty — pick a new or empty folder.\n\n{raw}")
+            );
+            for other in [
+                AppError::Gh("fatal: 'x' is already used by worktree at 'C:/wt'".into()),
+                AppError::InvalidArgument("--worktree path must be empty".into()),
+                AppError::Timeout(120),
+            ] {
+                assert!(worktree_not_empty(&other, "C:/wt").is_none(), "{other:?}");
+            }
+        }
+
+        /// gh 2.98 has no empty-folder check of its own, so git's refusal reaches the
+        /// user; it maps to the same sentence with the raw lines kept below.
+        #[test]
+        fn gits_existing_folder_refusal_reads_as_the_apps_sentence() {
+            let raw = "Preparing worktree (new branch 'feat')\r\nfatal: 'C:\\wt\\pr-7' already exists\r\n";
+            let Some(AppError::Gh(message)) =
+                worktree_not_empty(&AppError::Gh(raw.into()), "C:/wt/pr-7")
+            else {
+                panic!("git's refusal is mapped");
+            };
+            assert_eq!(
+                message,
+                format!("C:/wt/pr-7 isn't empty — pick a new or empty folder.\n\n{raw}")
+            );
+        }
+
+        /// A branch-name collision means the claim layer was bypassed, so it keeps
+        /// git's own loud error rather than the folder sentence.
+        #[test]
+        fn a_branch_name_collision_is_not_read_as_a_non_empty_folder() {
+            for raw in [
+                "fatal: a branch named 'feat' already exists",
+                "Preparing worktree (new branch 'feat')\nfatal: a branch named 'feat' already exists\n",
+                "fatal: A branch named 'feat' already exists.",
+                "fatal: '' already exists",
+                "error: 'C:/wt' already exists",
+            ] {
+                assert!(
+                    worktree_not_empty(&AppError::Gh(raw.into()), "C:/wt").is_none(),
+                    "{raw:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn classifiable_excludes_only_rate_limited_and_not_found() {
+            let gh = |s: &str| AppError::Gh(s.to_string());
+            for (err, expected) in [
+                (gh("API rate limit exceeded for user ID 1."), false),
+                (gh("HTTP 404: Not Found (https://api.github.com/repos/o/r/pulls/7)"), false),
+                (gh("dial tcp: lookup api.github.com: no such host"), true),
+                (gh("gh exited with code 1"), true),
+                (
+                    gh(" * branch fix/proxy-timeout -> FETCH_HEAD\nfatal: Not possible to fast-forward, aborting."),
+                    true,
+                ),
+                (AppError::Timeout(120), false),
+                (AppError::GhNotFound, false),
+                (AppError::InvalidArgument("x".to_string()), false),
+            ] {
+                assert_eq!(classifiable(&err), expected, "{err:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod checkout_source_tests {
+    use super::*;
+    use crate::git::pr_checkout::{FetchFrom, SourceRef};
+
+    fn head(body: &str) -> PrHead {
+        pr_head_from(body, "7").unwrap()
+    }
+
+    /// The fetch remote follows the lens, and the flags map onto naming and proof.
+    #[test]
+    fn gh_checkout_source_fetches_from_the_lens_remote() {
+        let pull_head = |r: &SourceRef| matches!(r, SourceRef::PullHead(7));
+        let same = r#"{"headRefName":" feat ","isCrossRepository":false}"#;
+        for (lens, remote) in [
+            (None, "origin"),
+            (Some("origin"), "origin"),
+            (Some("upstream"), "upstream"),
+        ] {
+            let src = gh_checkout_source_from(head(same), lens, 7).unwrap();
+            assert!(
+                matches!(src.from, FetchFrom::Remote(r) if r == remote),
+                "{lens:?}"
+            );
+            assert_eq!(src.head, "feat");
+            assert!(!src.fork && src.same_repo);
+            assert!(pull_head(&src.source_ref), "{lens:?}");
+        }
+        // The pin rejects the other namespaces, which the fixtures publish at one commit.
+        assert!(!pull_head(&SourceRef::MergeRequestHead(7)));
+        assert!(!pull_head(&SourceRef::Branch("feat".into())));
+        assert!(gh_checkout_source_from(head(same), Some("junk"), 7).is_err());
+
+        let fork = r#"{"headRefName":"feat","isCrossRepository":true,"headRepositoryOwner":{"login":"alice"}}"#;
+        let src = gh_checkout_source_from(head(fork), None, 7).unwrap();
+        assert!(src.fork && !src.same_repo);
+        assert_eq!(src.owner.as_deref(), Some("alice"));
+
+        // An absent flag is named bare but never proven same-repo.
+        let unknown = r#"{"headRefName":"feat"}"#;
+        let src = gh_checkout_source_from(head(unknown), None, 7).unwrap();
+        assert!(!src.fork && !src.same_repo);
+    }
+
+    /// The view is read through the same lens the fetch remote follows.
+    #[test]
+    fn gh_checkout_source_reads_the_view_through_the_lens() {
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("pr.rs"),
+            "gh_pr_checkout_source",
+        );
+        assert!(body.contains("gh_lens_slug(repo_path, lens)"), "{body}");
+        assert!(
+            body.contains("gh_checkout_source_from(pr, lens, number)"),
+            "{body}"
+        );
+    }
+}
+
+/// Test fixture text shared by this file's and `discussion.rs`'s write pins.
+#[cfg(test)]
+pub(crate) mod hostile_input {
+    /// A 200,000-character multi-line text past every argv cap, carrying what a
+    /// command line or a shell would mangle: quotes, a backslash run before a quote,
+    /// CRLF, a 4-byte emoji, `%PATH%`, `& ^ |`, a leading `-`, a leading `@`, U+0000.
+    pub(crate) fn hostile_text() -> String {
+        let emoji = char::from_u32(0x1F600).unwrap();
+        let nul = char::from(0);
+        let line = format!("@at \"q\" \\\\\\\" %PATH% & ^ | {emoji} {nul} end\r\n");
+        let text = format!("-dash\n{}", line.repeat(200_000 / line.chars().count() + 1));
+        assert!(text.chars().count() > 200_000);
+        text
+    }
+}
+
+#[cfg(test)]
+mod merge_message_tests {
+    use super::*;
+    use crate::forge::{MergeMessage, MergeMessages, NoMergeMessageReason};
+
+    fn msg(title: &str, body: &str) -> MergeMessage {
+        MergeMessage {
+            title: title.into(),
+            body: body.into(),
+        }
+    }
+
+    const BASE: [&str; 6] = ["pr", "merge", "7", "--squash", "--repo", "o/r"];
+    const BANNED: [&str; 6] = ["--body", "-b", "-t", "--subject", "--delete-branch", "-d"];
+
+    /// The elements after the unchanged base, with no banned flag anywhere.
+    fn extra(argv: &[String]) -> Vec<&str> {
+        assert_eq!(&argv[..BASE.len()], &BASE[..]);
+        for el in argv {
+            assert!(!BANNED.contains(&el.as_str()), "{el}");
+        }
+        argv[BASE.len()..].iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn gh_merge_request_puts_the_title_in_one_element_and_the_body_on_stdin() {
+        let (argv, stdin) = gh_merge_request(&BASE, None, None).unwrap();
+        assert_eq!(argv, BASE.map(String::from).to_vec());
+        assert_eq!(stdin, "");
+        assert!(!argv.iter().any(|a| a == "--body-file"));
+
+        let head = "3b04ca7".repeat(5) + "3b04c";
+        let bound = |subject: &'static str| {
+            [
+                "--match-head-commit",
+                head.as_str(),
+                subject,
+                "--body-file",
+                "-",
+            ]
+        };
+        let m = msg("  feat: x ", "");
+        let (argv, stdin) = gh_merge_request(&BASE, Some(&m), Some(&head)).unwrap();
+        assert_eq!(extra(&argv), bound("--subject=feat: x"));
+        assert_eq!(stdin, "");
+
+        let m = msg("feat: x", "the body");
+        let (argv, stdin) = gh_merge_request(&BASE, Some(&m), Some(&head)).unwrap();
+        assert_eq!(extra(&argv), bound("--subject=feat: x"));
+        assert_eq!(stdin, "the body");
+
+        let m = msg("feat: x", "\r\n\r\nline 1\r\nline 2  \r\n\r\n");
+        let (argv, stdin) = gh_merge_request(&BASE, Some(&m), Some(&head)).unwrap();
+        assert_eq!(extra(&argv), bound("--subject=feat: x"));
+        assert_eq!(stdin, "line 1\nline 2");
+
+        let m = msg("-d --admin", "");
+        let (argv, _) = gh_merge_request(&BASE, Some(&m), Some(&head)).unwrap();
+        assert_eq!(extra(&argv), bound("--subject=-d --admin"));
+    }
+
+    /// A message always binds to a full head id; one that can't is refused, never sent
+    /// unbound.
+    #[test]
+    fn gh_merge_request_refuses_a_message_without_a_full_head_id() {
+        let head = "3b04ca7".repeat(5) + "3b04c";
+        assert_eq!(head.len(), 40);
+        let m = msg("feat: x", "b");
+        let (argv, stdin) = gh_merge_request(&BASE, Some(&m), Some(&head)).unwrap();
+        assert_eq!(
+            extra(&argv),
+            [
+                "--match-head-commit",
+                head.as_str(),
+                "--subject=feat: x",
+                "--body-file",
+                "-"
+            ]
+        );
+        assert_eq!(stdin, "b");
+        let sha256 = "a".repeat(64);
+        let not_hex = "g".repeat(40);
+        for sha in [
+            None,
+            Some("3b04ca7"),
+            Some(""),
+            Some(sha256.as_str()),
+            Some(&head[..39]),
+            Some(not_hex.as_str()),
+        ] {
+            match gh_merge_request(&BASE, Some(&m), sha) {
+                Err(AppError::InvalidArgument(t)) => assert_eq!(
+                    t,
+                    "This edited message couldn't be tied to the pull request's current commits, so nothing was merged. Reload it and merge again.",
+                    "{sha:?}"
+                ),
+                other => panic!("{sha:?}: {other:?}"),
+            }
+        }
+        // An untouched merge keeps the base argv whatever sha it is handed.
+        for sha in [None, Some(head.as_str()), Some("3b04ca7")] {
+            let (argv, stdin) = gh_merge_request(&BASE, None, sha).unwrap();
+            assert_eq!(argv, BASE.map(String::from).to_vec(), "{sha:?}");
+            assert_eq!(stdin, "");
+        }
+    }
+
+    #[test]
+    fn head_moved_refusal_gets_one_sentence_and_base_moved_keeps_githubs() {
+        let moved =
+            "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)\n";
+        assert_eq!(
+            classify_gh_merge_refusal(moved).as_deref(),
+            Some("This pull request got new commits after its commit message was loaded, so nothing was merged. Check the message and merge again.")
+        );
+        assert_eq!(
+            classify_gh_merge_refusal("GraphQL: Base branch was modified\n").as_deref(),
+            Some("Base branch was modified")
+        );
+        let short = "GraphQL: Variable $input of type MergePullRequestInput! was provided invalid value for expectedHeadOid (Could not coerce value \"3b04ca7\" to GitObjectID)\n";
+        assert_ne!(
+            classify_gh_merge_refusal(short).as_deref(),
+            Some(HEAD_MOVED_REFUSAL)
+        );
+        assert_eq!(classify_gh_merge_refusal("some other failure\n"), None);
+    }
+
+    #[test]
+    fn an_already_merged_answer_fails_a_merge_that_sent_a_message() {
+        let measured = "! Pull request o/r#5 was already merged\n";
+        let echoed = "--subject=Pull request o/r#5 was already merged\n";
+        for (sent, stderr, expected) in [
+            (true, measured, true),
+            (true, "! Pull request o/r#5 was already merged\r\n", true),
+            (true, "! Pull request o/r#5 was already merged\r", true),
+            (true, "! Pull request o/r#4 was already merged\n", false),
+            (true, "! Pull request o/r#15 was already merged\n", false),
+            (true, "Pull request o/r#5 was already merged\n", true),
+            (true, "* Pull request o/r#5 was already merged\n", true),
+            (
+                true,
+                "--subject=Explain how Pull request o/r#5 was already merged\n",
+                false,
+            ),
+            (true, echoed, false),
+            (true, "", false),
+            (true, "! warning: something unrelated\n", false),
+            (false, measured, false),
+        ] {
+            assert_eq!(
+                merged_before_with_message(sent, 5, stderr),
+                expected,
+                "{sent} {stderr:?}"
+            );
+        }
+        let gh = "! Pull request Octo-Org/Hello-World#147 was already merged\r\n";
+        assert!(merged_before_with_message(true, 147, gh));
+    }
+
+    const ALREADY_MERGED: &str =
+        "if merged_before_with_message(message.is_some(), number, &out.stderr) {";
+
+    /// The already-merged check runs on the plain branch after gh answered, before the
+    /// cleanup that would delete the head branch.
+    fn already_merged_before_cleanup(f: &str) -> bool {
+        match (
+            f.find("run_gh_input_raw_on_host("),
+            f.find(ALREADY_MERGED),
+            f.find("(false, false)"),
+            f.find("gh_delete_remote_head_branch("),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d)) => a < b && b < c && c < d,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn gh_pr_merge_fails_an_already_merged_answer_before_its_cleanup() {
+        let body =
+            crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), "gh_pr_merge");
+        let f = flat(&body);
+        assert!(already_merged_before_cleanup(&f), "{f}");
+        let gone = f.replacen(ALREADY_MERGED, "", 1);
+        assert!(!already_merged_before_cleanup(&gone));
+        let late = gone.replacen(
+            "Ok(PrMergeOutcome {",
+            &format!("{ALREADY_MERGED} Ok(PrMergeOutcome {{"),
+            1,
+        );
+        assert!(late.contains(ALREADY_MERGED), "{late}");
+        assert!(!already_merged_before_cleanup(&late));
+    }
+
+    /// All 16 input rows. A delete is decided only for a ticked delete with no queue flag,
+    /// and only the plain path waits for a merged read first.
+    #[test]
+    fn merge_cleanup_deletes_only_a_ticked_unqueued_merge() {
+        use MergeCleanup::{ConfirmThenDelete, DeleteConfirmed, Nothing, Notice};
+        use QueueNotice::{QueueNamed, StackQueued};
+        // (queued, queue_named, stacked, delete_branch) -> cleanup
+        let rows = [
+            (false, false, false, false, Nothing),
+            (false, false, false, true, ConfirmThenDelete),
+            (false, false, true, false, Nothing),
+            (false, false, true, true, DeleteConfirmed),
+            (false, true, false, false, Notice(QueueNamed)),
+            (false, true, false, true, Notice(QueueNamed)),
+            (false, true, true, false, Notice(QueueNamed)),
+            (false, true, true, true, Notice(QueueNamed)),
+            (true, false, false, false, Notice(StackQueued)),
+            (true, false, false, true, Notice(StackQueued)),
+            (true, false, true, false, Notice(StackQueued)),
+            (true, false, true, true, Notice(StackQueued)),
+            (true, true, false, false, Notice(QueueNamed)),
+            (true, true, false, true, Notice(QueueNamed)),
+            (true, true, true, false, Notice(QueueNamed)),
+            (true, true, true, true, Notice(QueueNamed)),
+        ];
+        let inputs: std::collections::HashSet<_> =
+            rows.iter().map(|&(a, b, c, d, _)| (a, b, c, d)).collect();
+        assert_eq!(inputs.len(), 16);
+        for (queued, queue_named, stacked, delete_branch, expected) in rows {
+            let row = format!(
+                "queued={queued} named={queue_named} stacked={stacked} delete={delete_branch}"
+            );
+            let cleanup = merge_cleanup(queued, queue_named, stacked, delete_branch);
+            assert_eq!(cleanup, expected, "{row}");
+            let deletes = matches!(cleanup, ConfirmThenDelete | DeleteConfirmed);
+            assert_eq!(deletes, delete_branch && !queued && !queue_named, "{row}");
+        }
+    }
+
+    /// Only a body GitHub answered merged, or a stack `Merged`, mints the witness, and it
+    /// carries the target and number it was read under.
+    #[test]
+    fn merged_pull_mints_only_from_merged_evidence() {
+        for target in [
+            GhTarget {
+                host: Some("ghe.example.com".into()),
+                slug: "o/r".into(),
+            },
+            GhTarget {
+                host: None,
+                slug: "o/r".into(),
+            },
+        ] {
+            let carries = |merged: MergedPull| merged.target() == &target && merged.number() == 7;
+            for body in [
+                r#"{"state":"closed","merged":true,"merged_at":null}"#,
+                r#"{"state":"open","merged":false,"merged_at":"2026-11-19T00:00:00Z"}"#,
+            ] {
+                let merged = MergedPull::from_merged_read(&target, 7, body.as_bytes());
+                assert!(merged.is_some_and(carries), "{body}");
+            }
+            for body in [
+                OPEN_PULL,
+                r#"{"state":"closed","merged":false,"merged_at":null}"#,
+                r#"{"state":"closed","merged":"true","merged_at":" "}"#,
+                r#"{"state":"open""#,
+                "not json",
+                "",
+                "[]",
+                "null",
+                r#""merged""#,
+                &format!("[{MERGED_PULL}]"),
+            ] {
+                assert!(
+                    MergedPull::from_merged_read(&target, 7, body.as_bytes()).is_none(),
+                    "{body}"
+                );
+            }
+            let stacked = MergedPull::from_stack_merged(&target, 7, StackedMergeResult::Merged);
+            assert!(stacked.is_some_and(carries));
+            assert!(
+                MergedPull::from_stack_merged(&target, 7, StackedMergeResult::Queued).is_none()
+            );
+        }
+    }
+
+    /// Every gh call of the merge flow runs on the target `gh_pr_merge` built from one read
+    /// of each remote URL: no runner that resolves `GH_HOST` per call, no second URL, slug
+    /// or host resolve, and every pinned call passes the target's host.
+    #[test]
+    fn merge_flow_runs_every_gh_call_on_its_one_target() {
+        // runner.rs's runners that resolve the host from the repo on every call.
+        const PER_CALL: [&str; 7] = [
+            "run_gh(",
+            "run_gh_raw(",
+            "run_gh_input(",
+            "run_gh_input_raw(",
+            "run_gh_raw_in_dir(",
+            "run_gh_cached_get(",
+            "run_gh_cached_get_raw(",
+        ];
+        // Whatever re-reads a remote or re-derives a slug or host.
+        const RESOLVERS: [&str; 6] = [
+            "git_remote_url(",
+            "slug_from_remote_url(",
+            "gh_host_for_url(",
+            "gh_host_for_repo(",
+            "gh_lens_slug(",
+            "gh_origin_slug(",
+        ];
+        // gh_pr_merge's one read of the lens remote's URL, and of origin's only for upstream.
+        const LENS_READ: &str = "let url = crate::git::remote::git_remote_url(repo_path.clone(), remote.to_string()).await?;";
+        const ORIGIN_READ: &str = "let origin_url = if remote == \"origin\" { Some(url) } else { crate::git::remote::git_remote_url(repo_path.clone(), \"origin\".to_string()) .await .ok() };";
+        const MERGE_RESOLVES: [(&str, usize); 6] = [
+            ("git_remote_url(", 2),
+            ("slug_from_remote_url(remote, &url)?", 1),
+            ("gh_host_for_url(&origin_url)", 1),
+            ("gh_host_for_repo(", 0),
+            ("gh_lens_slug(", 0),
+            ("gh_origin_slug(", 0),
+        ];
+        let resolves_once = |name: &str, body: &str| {
+            if name == "gh_pr_merge" {
+                body.matches(LENS_READ).count() == 1
+                    && body.matches(ORIGIN_READ).count() == 1
+                    && MERGE_RESOLVES
+                        .iter()
+                        .all(|&(call, n)| body.matches(call).count() == n)
+            } else {
+                RESOLVERS.iter().all(|call| !body.contains(call))
+            }
+        };
+        // Each `_on_host(` call's host argument is `host`, bound once from the target.
+        let passes_target_host = |name: &str, body: &str| {
+            let binding = if name == "gh_delete_remote_head_branch" {
+                "let host = merged.target().host.as_deref();"
+            } else {
+                "let host = target.host.as_deref();"
+            };
+            body.matches("let host = ").count() == 1
+                && body.contains(binding)
+                && body.match_indices("_on_host(").all(|(at, call)| {
+                    let args = body[at + call.len()..].trim_start();
+                    args.starts_with("Some(repo_path), host,")
+                        || args.starts_with("Some(&repo_path), host,")
+                })
+        };
+        let pinned = |name: &str, body: &str| {
+            let runs_on_host = body.match_indices("run_gh").all(|(at, _)| {
+                let ident: String = body[at..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                ident.ends_with("_on_host")
+            });
+            runs_on_host
+                && body.contains("_on_host(")
+                && !PER_CALL.iter().any(|runner| body.contains(runner))
+                && resolves_once(name, body)
+                && passes_target_host(name, body)
+        };
+        let source = include_str!("pr.rs");
+        for name in [
+            "gh_pr_merge",
+            "gh_merge_precheck",
+            "gh_pr_merge_async",
+            "gh_reports_merged_within",
+            "gh_delete_remote_head_branch",
+        ] {
+            let body = flat(&crate::github::repo_meta::tests::wiring_body(source, name));
+            assert!(pinned(name, &body), "{name}: {body}");
+            let per_call = body.replacen("_on_host(", "(", 1);
+            assert_ne!(per_call, body, "{name}");
+            assert!(!pinned(name, &per_call), "{name}: per-call runner");
+            for resolve in [
+                "gh_host_for_repo(repo_path)",
+                "gh_lens_slug(repo_path, None)",
+                "crate::git::remote::git_remote_url(repo_path.clone(), remote.to_string())",
+            ] {
+                let again = format!("{body} {resolve}");
+                assert!(!pinned(name, &again), "{name}: second resolve {resolve}");
+            }
+            // The last pinned call (the ref DELETE in the cleanup) loses the target's host.
+            let last = body.rfind("_on_host(").unwrap();
+            let unpinned = format!(
+                "{}{}",
+                &body[..last],
+                body[last..].replacen(", host,", ", None,", 1)
+            );
+            assert_ne!(unpinned, body, "{name}");
+            assert!(!pinned(name, &unpinned), "{name}: host dropped");
+        }
+        let runner = include_str!("runner.rs");
+        for (name, call) in [
+            (
+                "run_gh_raw_on_host",
+                "run_gh_raw_resolved(&gh, repo_path, host, args, timeout)",
+            ),
+            (
+                "run_gh_input_raw_on_host",
+                "run_gh_gated(&gh, host, args, rate_gate(), epoch,",
+            ),
+        ] {
+            let body = flat(&crate::github::repo_meta::tests::wiring_body(runner, name));
+            assert!(
+                body.contains(call) && !body.contains("gh_host_for_repo("),
+                "{name}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn stack_probe_outcome_keeps_an_inconclusive_read_apart() {
+        let out = |code: i32, stdout: &str, stderr: &str| -> AppResult<GhOutput> {
+            Ok(GhOutput {
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.into(),
+                code,
+            })
+        };
+        let stacked = r#"{"number":7,"stack":{"id":1,"number":7,"position":2,"size":3}}"#;
+        assert!(
+            pull_stack_ref(stacked).is_some(),
+            "fixture must read as stacked"
+        );
+        assert!(stack_probe_outcome(out(0, stacked, "")).unwrap());
+        assert!(!stack_probe_outcome(out(0, r#"{"number":7}"#, "")).unwrap());
+        assert!(!stack_probe_outcome(out(0, r#"{"number":7,"stack":null}"#, "")).unwrap());
+        let unreadable = |body: &str| match stack_probe_outcome(out(0, body, "")) {
+            Err(AppError::Gh(t)) => t.starts_with("Couldn't read the pull request stack"),
+            _ => false,
+        };
+        for body in [
+            "not json",
+            "",
+            r#"{"number":7,"stack":{"id":1,"number":7,"position":2}}"#,
+            r#"{"number":7,"stack":{}}"#,
+            r#"{"number":7,"stack":"7"}"#,
+            r#"{"number":7,"stack":[]}"#,
+            r#"{"number":7,"stack":[7,2,3]}"#,
+        ] {
+            assert!(unreadable(body), "{body}");
+        }
+        // A positional array never reads as a stack, in the detail view either.
+        assert_eq!(pull_stack_ref(r#"{"number":7,"stack":[7,2,3]}"#), None);
+        for body in ["null", "[]", "\"text\"", &format!("[{stacked}]")] {
+            assert!(
+                matches!(
+                    stack_probe_outcome(out(0, body, "")),
+                    Err(AppError::Gh(t))
+                        if t.starts_with("Couldn't read the pull request stack")
+                            && t.contains("the answer was not a JSON object")
+                ),
+                "{body}"
+            );
+        }
+        assert!(matches!(
+            stack_probe_outcome(out(1, "", "gh: Not Found (HTTP 404)")),
+            Err(AppError::Gh(t)) if t == "gh: Not Found (HTTP 404)"
+        ));
+        assert!(matches!(
+            stack_probe_outcome(out(1, stacked, "")),
+            Err(AppError::Gh(t)) if t == "gh exited with code 1"
+        ));
+        assert!(matches!(
+            stack_probe_outcome(Err(AppError::Timeout(30))),
+            Err(AppError::Timeout(30))
+        ));
+    }
+
+    /// The defaults read propagates an inconclusive probe; the merge's own read treats an
+    /// inconclusive `stack` as not stacked.
+    #[test]
+    fn defaults_read_fails_on_an_inconclusive_stack_probe() {
+        const PROBE: &str = "if gh_pr_stack_probe(repo_path, &slug, number).await? {";
+        let pinned = |b: &str| b.contains(PROBE) && !b.contains("unwrap_or(false)");
+        let body = flat(&crate::github::repo_meta::tests::wiring_body(
+            include_str!("pr.rs"),
+            "gh_pr_merge_message_defaults",
+        ));
+        assert!(pinned(&body), "{body}");
+        let collapsed = body.replacen(
+            PROBE,
+            "if gh_pr_stack_probe(repo_path, &slug, number).await.unwrap_or(false) {",
+            1,
+        );
+        assert_ne!(collapsed, body);
+        assert!(!pinned(&collapsed));
+    }
+
+    fn gh_read(code: i32, stdout: &str, stderr: &str) -> AppResult<GhOutput> {
+        Ok(GhOutput {
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.into(),
+            code,
+        })
+    }
+
+    /// The merge's own read: a readable object with an incomplete or positional `stack`
+    /// is not stacked, a complete one is.
+    #[test]
+    fn merge_precheck_reads_an_inconclusive_stack_as_not_stacked() {
+        let stacked =
+            r#"{"number":7,"state":"open","stack":{"id":1,"number":7,"position":2,"size":3}}"#;
+        assert!(gh_merge_precheck_outcome(gh_read(0, stacked, "")).unwrap());
+        for body in [
+            r#"{"number":7,"state":"open","stack":{"id":1,"number":7,"position":2}}"#,
+            r#"{"number":7,"state":"open","stack":{}}"#,
+            r#"{"number":7,"state":"open","stack":"7"}"#,
+            r#"{"number":7,"state":"open","stack":[7,2,3]}"#,
+            r#"{"number":7,"state":"open","stack":null}"#,
+            r#"{"number":7,"state":"open"}"#,
+        ] {
+            assert!(
+                !gh_merge_precheck_outcome(gh_read(0, body, "")).unwrap(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn pull_reports_merged_reads_the_flag_or_a_merge_time() {
+        for (body, expected) in [
+            (
+                r#"{"state":"closed","merged":true,"merged_at":null}"#,
+                Some(true),
+            ),
+            (
+                r#"{"state":"open","merged_at":"2026-11-19T00:00:00Z"}"#,
+                Some(true),
+            ),
+            (
+                r#"{"state":"open","merged":false,"merged_at":null}"#,
+                Some(false),
+            ),
+            (
+                r#"{"state":"closed","merged":false,"merged_at":null}"#,
+                Some(false),
+            ),
+            (
+                r#"{"state":"closed","merged":"true","merged_at":" "}"#,
+                Some(false),
+            ),
+            (r#"{"state":"open""#, None),
+            ("", None),
+            ("[]", None),
+            ("null", None),
+            (r#""merged""#, None),
+        ] {
+            assert_eq!(pull_reports_merged(body.as_bytes()), expected, "{body}");
+        }
+        assert_eq!(
+            pull_reports_merged(b"{\"merged\":true,\"x\":\"\xff\"}"),
+            None
+        );
+    }
+
+    /// Runs the confirm wait over scripted reads with no real delay; returns its verdict
+    /// and how many reads it took.
+    fn confirm_over(reads: Vec<AppResult<GhOutput>>) -> (bool, usize) {
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let reads = std::sync::Mutex::new(std::collections::VecDeque::from(reads));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let target = GhTarget {
+            host: Some("github.com".into()),
+            slug: "o/r".into(),
+        };
+        let delays = [std::time::Duration::ZERO; 4];
+        let merged = rt.block_on(merged_within(&target, 7, &delays, || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let next = reads.lock().unwrap().pop_front();
+            async move { next.expect("read past the script") }
+        }));
+        let carries = |m: &MergedPull| m.target() == &target && m.number() == 7;
+        assert!(merged.as_ref().is_none_or(carries));
+        (merged.is_some(), count.into_inner())
+    }
+
+    const OPEN_PULL: &str = r#"{"state":"open","merged":false,"merged_at":null}"#;
+    const MERGED_PULL: &str =
+        r#"{"state":"closed","merged":true,"merged_at":"2026-11-19T00:00:00Z"}"#;
+
+    #[test]
+    fn merge_confirm_deletes_once_github_reports_merged() {
+        assert_eq!(confirm_over(vec![gh_read(0, MERGED_PULL, "")]), (true, 1));
+        assert_eq!(
+            confirm_over(vec![
+                gh_read(0, OPEN_PULL, ""),
+                Err(AppError::Timeout(5)),
+                gh_read(0, MERGED_PULL, ""),
+            ]),
+            (true, 3)
+        );
+    }
+
+    #[test]
+    fn merge_confirm_leaves_the_branch_when_never_reported_merged() {
+        assert_eq!(
+            confirm_over((0..4).map(|_| gh_read(0, OPEN_PULL, "")).collect()),
+            (false, 4)
+        );
+    }
+
+    #[test]
+    fn merge_confirm_leaves_the_branch_when_every_read_fails() {
+        let failed = || -> Vec<AppResult<GhOutput>> {
+            vec![
+                Err(AppError::Gh("HTTP 502".into())),
+                gh_read(1, MERGED_PULL, "gh: rate limit"),
+                gh_read(0, "not json", ""),
+                Err(AppError::GhNotFound),
+            ]
+        };
+        assert_eq!(confirm_over(failed()), (false, 4));
+    }
+
+    #[test]
+    fn gh_names_merge_queue_matches_only_gh_queue_lines() {
+        for (stderr, expected) in [
+            (
+                "! The merge strategy for main is set by the merge queue\n",
+                true,
+            ),
+            (
+                "! The merge strategy for release/1.x is set by the merge queue\r\n",
+                true,
+            ),
+            ("! Pull request o/r#5 is already queued to merge\n", true),
+            ("! Pull request o/r#55 is already queued to merge\n", false),
+            ("! Pull request o/r#5 was already merged\n", false),
+            (
+                "--subject=The merge strategy for main is set by the merge queue\n",
+                false,
+            ),
+            (
+                "✓ Pull request o/r#5 will be added to the merge queue for main when ready\n",
+                false,
+            ),
+            ("", false),
+        ] {
+            assert_eq!(gh_names_merge_queue(5, stderr), expected, "{stderr:?}");
+        }
+    }
+
+    #[test]
+    fn merge_precheck_outcome_refuses_all_but_an_open_or_unknown_pull_request() {
+        let outcome = |body: &str| gh_merge_precheck_outcome(gh_read(0, body, ""));
+        let refused = |body: &str| match outcome(body) {
+            Err(AppError::Gh(t)) => t,
+            other => panic!("{body}: {other:?}"),
+        };
+        assert!(
+            !outcome(r#"{"number":7,"state":"open","merged":false,"merged_at":null}"#).unwrap()
+        );
+        assert!(outcome(
+            r#"{"number":7,"state":"open","stack":{"id":1,"number":7,"position":2,"size":3}}"#
+        )
+        .unwrap());
+        assert_eq!(
+            refused(r#"{"state":"closed","merged":false,"merged_at":null}"#),
+            GH_CLOSED_REFUSAL
+        );
+        for merged in [
+            r#"{"state":"closed","merged":true,"merged_at":"2026-11-19T00:00:00Z"}"#,
+            r#"{"state":"closed","merged_at":"2026-11-19T00:00:00Z"}"#,
+            r#"{"state":"closed","merged":true}"#,
+            r#"{"state":"open","merged":true}"#,
+        ] {
+            assert_eq!(refused(merged), GH_MERGED_REFUSAL, "{merged}");
+        }
+        // Not merged: a false flag, a blank or non-string `merged_at`, a non-bool flag.
+        for body in [
+            r#"{"state":"closed","merged":"true","merged_at":""}"#,
+            r#"{"state":"closed","merged":false,"merged_at":" "}"#,
+            r#"{"state":"closed","merged":false,"merged_at":5}"#,
+        ] {
+            assert_eq!(refused(body), GH_CLOSED_REFUSAL, "{body}");
+        }
+        // Unknown state goes to the forge.
+        for body in [
+            r#"{"number":7}"#,
+            r#"{"state":5}"#,
+            r#"{"state":null}"#,
+            "{}",
+            r#"{"state":"Closed"}"#,
+            r#"{"state":"draft"}"#,
+        ] {
+            assert!(!outcome(body).unwrap(), "{body}");
+        }
+        // Not an object, or not JSON: the read didn't answer.
+        for body in ["[]", "\"x\"", "null", "5", "not json", ""] {
+            let text = refused(body);
+            assert_eq!(text.lines().next(), Some(GH_UNCONFIRMED_LEAD), "{body}");
+            assert!(text.lines().nth(1).is_some_and(|l| !l.is_empty()), "{body}");
+        }
+    }
+
+    /// An invalid UTF-8 byte anywhere in the body, the state value included, is a failed
+    /// read, never an unknown state that proceeds.
+    #[test]
+    fn merge_precheck_outcome_refuses_a_body_that_is_not_utf8() {
+        for body in [
+            &b"{\"state\":\"clos\xFFed\"}"[..],
+            b"{\"state\":\"open\",\"title\":\"\xC3\"}",
+        ] {
+            let read = Ok(GhOutput {
+                stdout: body.to_vec(),
+                stderr: String::new(),
+                code: 0,
+            });
+            match gh_merge_precheck_outcome(read) {
+                Err(AppError::Gh(t)) => {
+                    assert_eq!(t.lines().next(), Some(GH_UNCONFIRMED_LEAD), "{body:?}")
+                }
+                other => panic!("{body:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn merge_precheck_outcome_splits_unreachable_from_unconfirmed() {
+        let refused = |read: AppResult<GhOutput>| match gh_merge_precheck_outcome(read) {
+            Err(AppError::Gh(t)) => t,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            refused(Err(AppError::Timeout(30))),
+            format!("{GH_UNREACHABLE_LEAD}\nGitHub CLI timed out after 30s.")
+        );
+        let offline = "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com";
+        assert_eq!(
+            refused(gh_read(1, "", &format!("  {offline}\n"))),
+            format!("{GH_UNREACHABLE_LEAD}\n{offline}")
+        );
+        let refused_conn = r#"Get "https://api.github.com/": dial tcp 140.82.112.6:443: connect: connection refused"#;
+        assert_eq!(
+            refused(Err(AppError::Gh(refused_conn.into()))),
+            format!("{GH_UNREACHABLE_LEAD}\n{refused_conn}")
+        );
+        // A status-like number inside the quoted request URL is not an HTTP answer.
+        for number in [401, 403] {
+            let url_conn = format!(
+                r#"Get "https://api.github.com/repos/o/r/pulls/{number}": dial tcp 140.82.112.6:443: connect: connection refused"#
+            );
+            assert_eq!(
+                refused(gh_read(1, "", &url_conn)),
+                format!("{GH_UNREACHABLE_LEAD}\n{url_conn}")
+            );
+        }
+        // A real 401 answer stays unconfirmed, network words beside it or not.
+        for denied in [
+            "HTTP 401: Bad credentials (https://api.github.com/repos/o/r/pulls/7)",
+            "HTTP 401: Bad credentials (https://api.github.com/repos/o/r/pulls/7)\nerror connecting to api.github.com",
+        ] {
+            assert_eq!(
+                refused(gh_read(1, "", denied)),
+                format!("{GH_UNCONFIRMED_LEAD}\n{denied}")
+            );
+        }
+        // A rate limit that also carries network words is not a transport failure.
+        let limited = "gh: API rate limit exceeded (HTTP 403)\nerror connecting to api.github.com";
+        assert_eq!(
+            refused(gh_read(1, "", limited)),
+            format!("{GH_UNCONFIRMED_LEAD}\n{limited}")
+        );
+        assert_eq!(
+            refused(gh_read(1, "", "gh: Not Found (HTTP 404)")),
+            format!("{GH_UNCONFIRMED_LEAD}\ngh: Not Found (HTTP 404)")
+        );
+        assert_eq!(
+            refused(gh_read(1, "", " ")),
+            format!("{GH_UNCONFIRMED_LEAD}\ngh exited with code 1")
+        );
+        assert_eq!(
+            refused(Err(AppError::InvalidArgument("bad".into()))),
+            format!("{GH_UNCONFIRMED_LEAD}\nbad")
+        );
+        assert!(matches!(
+            gh_merge_precheck_outcome(Err(AppError::GhNotFound)),
+            Err(AppError::GhNotFound)
+        ));
+    }
+
+    /// Pins the refusal copy; the help guide's merge paragraph paraphrases it.
+    #[test]
+    fn merge_refusal_consts_keep_their_text() {
+        assert_eq!(GH_CLOSED_REFUSAL, "This pull request was closed on GitHub, so nothing was merged. Reopen it if you still want to merge it.");
+        assert_eq!(
+            GH_MERGED_REFUSAL,
+            "This pull request was already merged on GitHub, so there was nothing left to merge."
+        );
+        assert_eq!(GH_UNREACHABLE_LEAD, "Couldn't reach GitHub to confirm this pull request is still open, so nothing was merged. Try again.");
+        assert_eq!(GH_UNCONFIRMED_LEAD, "Couldn't confirm this pull request is still open on GitHub, so nothing was merged. Try again.");
+        assert_eq!(GH_TOO_OLD_FOR_MESSAGE, "Merging with an edited message needs GitHub CLI 2.13 or newer, so nothing was merged. Update gh, then merge again.");
+    }
+
+    #[test]
+    fn merge_refusal_names_a_gh_too_old_for_match_head_commit() {
+        let too_old = Some(GH_TOO_OLD_FOR_MESSAGE.to_string());
+        assert_eq!(
+            classify_gh_merge_refusal("unknown flag: --match-head-commit"),
+            too_old
+        );
+        assert_eq!(
+            classify_gh_merge_refusal(
+                "unknown flag: --match-head-commit\n\nUsage:  gh pr merge [<number> | <url> | <branch>] [flags]\n\nFlags:\n  -d, --delete-branch   Delete the local and remote branch after merge\n"
+            ),
+            too_old
+        );
+        assert_eq!(
+            classify_gh_merge_refusal("  unknown flag: --match-head-commit \r\n"),
+            too_old
+        );
+        for other in [
+            "unknown flag: --merge",
+            "unknown flag: --subject",
+            "Usage: see unknown flag: --match-head-commit for details",
+            "unknown flag: --match-head-commits",
+        ] {
+            assert_eq!(classify_gh_merge_refusal(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn merge_defaults_query_asks_both_fields_for_its_own_type_and_the_head() {
+        for (want, other) in [("SQUASH", "MERGE"), ("MERGE", "SQUASH")] {
+            let q = merge_defaults_query(want);
+            assert!(
+                q.contains(&format!("viewerMergeHeadlineText(mergeType:{want})")),
+                "{q}"
+            );
+            assert!(
+                q.contains(&format!("viewerMergeBodyText(mergeType:{want})")),
+                "{q}"
+            );
+            assert!(!q.contains(&format!("mergeType:{other}")), "{q}");
+            assert!(
+                q.contains("pullRequest(number:$number){ headRefOid viewerMergeHeadlineText"),
+                "{q}"
+            );
+            assert!(!q.contains('"'), "{q}");
+        }
+    }
+
+    /// The production read asks for its own strategy's merge type and reports the head
+    /// that answer carried.
+    #[test]
+    fn defaults_read_queries_its_strategys_type_and_returns_the_parsed_head() {
+        let body = flat(&crate::github::repo_meta::tests::wiring_body(
+            include_str!("pr.rs"),
+            "gh_pr_merge_message_defaults",
+        ));
+        for wired in [
+            r#""squash" => (MergeCommitKind::Squash, "SQUASH"),"#,
+            r#""merge" => (MergeCommitKind::Merge, "MERGE"),"#,
+            r#"let query = format!("query={}", merge_defaults_query(merge_type));"#,
+            "let stdout = out.stdout_lossy();",
+            "head_sha: merge_defaults_head_from(&stdout),",
+        ] {
+            assert!(body.contains(wired), "{wired}\n{body}");
+        }
+        assert_eq!(body.matches("merge_defaults_query(").count(), 1, "{body}");
+        assert_eq!(body.matches("head_sha:").count(), 3, "{body}");
+        assert_eq!(body.matches("head_sha: None").count(), 2, "{body}");
+    }
+
+    #[test]
+    fn merge_defaults_head_from_reads_only_a_full_id() {
+        let head = "c3bcab13".repeat(5);
+        let body = |field: &str| {
+            format!(
+                r#"{{"data":{{"repository":{{"pullRequest":{{{field}"viewerMergeHeadlineText":"t","viewerMergeBodyText":"b"}}}}}}}}"#
+            )
+        };
+        assert_eq!(
+            merge_defaults_head_from(&body(&format!(r#""headRefOid":"{head}","#))),
+            Some(head.clone())
+        );
+        for field in [
+            String::new(),
+            r#""headRefOid":null,"#.to_string(),
+            r#""headRefOid":"","#.to_string(),
+            r#""headRefOid":"c3bcab1","#.to_string(),
+            format!(r#""headRefOid":"{}","#, "a".repeat(64)),
+            format!(r#""headRefOid":"{}","#, "z".repeat(40)),
+            r#""headRefOid":42,"#.to_string(),
+        ] {
+            assert_eq!(merge_defaults_head_from(&body(&field)), None, "{field}");
+        }
+        assert_eq!(merge_defaults_head_from("not json"), None);
+        assert_eq!(
+            merge_defaults_head_from(r#"{"data":{"repository":{"pullRequest":null}}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn gh_merge_stdin_normalises_the_body() {
+        assert_eq!(gh_merge_stdin(None), "");
+        assert_eq!(
+            gh_merge_stdin(Some(&msg("t", "\r\n\nb\r\nc \t\r\n"))),
+            "b\nc"
+        );
+        assert_eq!(gh_merge_stdin(Some(&msg("t", ""))), "");
+    }
+
+    #[test]
+    fn stacked_message_refusal_refuses_only_a_stacked_message() {
+        let m = msg("t", "");
+        assert!(stacked_message_refusal(false, None).is_ok());
+        assert!(stacked_message_refusal(false, Some(&m)).is_ok());
+        assert!(stacked_message_refusal(true, None).is_ok());
+        match stacked_message_refusal(true, Some(&m)) {
+            Err(AppError::InvalidArgument(text)) => assert_eq!(
+                text,
+                "A stacked pull request merges through its stack and can land several pull requests, so it can't take a custom commit message. Merge it without one."
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn github_refuses_an_unknown_strategy_before_any_slot_row() {
+        let messages = MergeMessages {
+            squash: Some(msg("t", "")),
+            merge: None,
+        };
+        match gh_pr_merge(
+            "C:/nonexistent".into(),
+            1,
+            "fast_forward".into(),
+            false,
+            None,
+            None,
+            messages,
+        )
+        .await
+        .map(|_| ())
+        {
+            Err(AppError::InvalidArgument(text)) => {
+                assert_eq!(text, "unknown merge strategy: fast_forward")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn defaults_read_answers_rebase_without_a_call_and_refuses_unknown_names() {
+        let d = gh_pr_merge_message_defaults("C:/nonexistent", 1, "rebase", None)
+            .await
+            .unwrap();
+        assert!(d.commits.is_empty());
+        assert_eq!(d.reason, Some(NoMergeMessageReason::Rebase));
+        assert!(matches!(
+            gh_pr_merge_message_defaults("C:/nonexistent", 1, "octopus", None).await,
+            Err(AppError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn merge_message_default_outcome_keeps_failures_apart_from_unknown() {
+        let ok = r#"{"data":{"repository":{"pullRequest":{"viewerMergeHeadlineText":" feat: x (#7) ","viewerMergeBodyText":"* one\n* two\n"}}}}"#;
+        assert_eq!(
+            merge_message_default_outcome(0, ok, "").unwrap(),
+            Some(msg("feat: x (#7)", "* one\n* two"))
+        );
+        let empty = r#"{"data":{"repository":{"pullRequest":{"viewerMergeHeadlineText":"  ","viewerMergeBodyText":"b"}}}}"#;
+        assert_eq!(merge_message_default_outcome(0, empty, "").unwrap(), None);
+        let null = r#"{"data":{"repository":{"pullRequest":{"viewerMergeHeadlineText":null,"viewerMergeBodyText":"b"}}}}"#;
+        assert_eq!(merge_message_default_outcome(0, null, "").unwrap(), None);
+        // A body that isn't a string is unknown, never an exact blank body.
+        for body in [
+            "",
+            r#","viewerMergeBodyText":null"#,
+            r#","viewerMergeBodyText":42"#,
+            r#","viewerMergeBodyText":["b"]"#,
+        ] {
+            let stdout = format!(
+                r#"{{"data":{{"repository":{{"pullRequest":{{"viewerMergeHeadlineText":"t"{body}}}}}}}}}"#
+            );
+            assert_eq!(
+                merge_message_default_outcome(0, &stdout, "").unwrap(),
+                None,
+                "{stdout}"
+            );
+        }
+        let blank = r#"{"data":{"repository":{"pullRequest":{"viewerMergeHeadlineText":"t","viewerMergeBodyText":""}}}}"#;
+        assert_eq!(
+            merge_message_default_outcome(0, blank, "").unwrap(),
+            Some(msg("t", ""))
+        );
+        // A rate limit that also names the missing field stays a failure.
+        let limited = "gh: Too Many Requests (HTTP 429)\ngh: Field 'viewerMergeHeadlineText' doesn't exist on type 'PullRequest'";
+        assert!(matches!(
+            merge_message_default_outcome(1, "", limited),
+            Err(AppError::Gh(_))
+        ));
+        let null_pr = r#"{"data":{"repository":{"pullRequest":null}}}"#;
+        assert!(matches!(
+            merge_message_default_outcome(0, null_pr, ""),
+            Err(AppError::Gh(t)) if t == "GitHub returned no pull request for the default commit message."
+        ));
+        assert!(matches!(
+            merge_message_default_outcome(0, "not json", ""),
+            Err(AppError::Gh(_))
+        ));
+        // The one non-zero exit that answers: a server without the viewer-merge fields.
+        let old = "gh: Field 'viewerMergeHeadlineText' doesn't exist on type 'PullRequest'";
+        assert_eq!(merge_message_default_outcome(1, "", old).unwrap(), None);
+        // The exemption needs both halves: either one alone stays a failure.
+        for half in [
+            "gh: Field 'headRefOid' doesn't exist on type 'PullRequest'",
+            "gh: Resource not accessible by integration (viewerMergeHeadlineText)",
+        ] {
+            assert!(
+                matches!(classify_gh_failure(half), GhFailure::Answered),
+                "{half}"
+            );
+            assert!(
+                matches!(
+                    merge_message_default_outcome(1, "", half),
+                    Err(AppError::Gh(ref t)) if t == half.trim()
+                ),
+                "{half}"
+            );
+        }
+        for stderr in [
+            "gh: Too Many Requests (HTTP 429)",
+            "error connecting to api.github.com: dial tcp: lookup api.github.com: no such host",
+            "gh: Bad credentials (HTTP 401)",
+        ] {
+            assert!(
+                matches!(
+                    merge_message_default_outcome(1, "", stderr),
+                    Err(AppError::Gh(_))
+                ),
+                "{stderr}"
+            );
+        }
+        assert!(matches!(
+            merge_message_default_outcome(1, "", ""),
+            Err(AppError::Gh(t)) if t == "gh exited with code 1"
+        ));
+    }
+
+    fn flat(body: &str) -> String {
+        body.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    const RUN: &str =
+        "run_gh_input_raw_on_host(Some(&repo_path), host, &argv, &stdin, GH_NETWORK_TIMEOUT)";
+
+    /// The run is the one stdin runner, fed both halves of the built request.
+    fn run_takes_the_request(body: &str) -> bool {
+        let f = flat(body);
+        let (Some(req), Some(run)) = (
+            f.find("let (argv, stdin) = gh_merge_request("),
+            f.find("run_gh_input_raw_on_host("),
+        ) else {
+            return false;
+        };
+        !f.contains("\"--body\"")
+            && !f.contains("\"-b\"")
+            && !f.contains("\"--delete-branch\"")
+            && f.matches("run_gh_input_raw_on_host(").count() == 1
+            && !f.contains("run_gh_raw(")
+            && req < run
+            && f.contains(RUN)
+    }
+
+    const SLOT: &str =
+        "let message = crate::forge::single_commit_message(&strategy, &[\"rebase\"], messages)?;";
+
+    fn slot_after_strategy(body: &str) -> bool {
+        let f = flat(body);
+        match (
+            f.find("\"--rebase\""),
+            f.find("single_commit_message(&strategy, &[\"rebase\"], messages)?"),
+            f.find("lens_remote("),
+        ) {
+            (Some(a), Some(b), Some(c)) => a < b && b < c,
+            _ => false,
+        }
+    }
+
+    const REFUSAL: &str = "stacked_message_refusal(true, message.as_ref())?;";
+
+    fn stacked_refused_before_async(body: &str) -> bool {
+        let f = flat(body);
+        match (
+            f.find("gh_merge_precheck("),
+            f.find(REFUSAL),
+            f.find("gh_pr_merge_async("),
+        ) {
+            (Some(a), Some(b), Some(c)) => a < b && b < c,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn gh_pr_merge_sends_the_message_through_stdin_after_its_checks() {
+        let body =
+            crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), "gh_pr_merge");
+        assert!(run_takes_the_request(&body), "{body}");
+        assert!(slot_after_strategy(&body), "{body}");
+        assert!(stacked_refused_before_async(&body), "{body}");
+
+        let f = flat(&body);
+        let at = f.find("run_gh_input_raw_on_host(").unwrap();
+        let leaked = format!("{}\"--body\", &body, {}", &f[..at], &f[at..]);
+        assert!(!run_takes_the_request(&leaked));
+        assert!(!run_takes_the_request(&f.replacen(
+            "run_gh_input_raw_on_host(",
+            "run_gh_raw_on_host(",
+            1
+        )));
+        assert!(!run_takes_the_request(&f.replacen(
+            "&stdin, GH_NETWORK_TIMEOUT",
+            "\"\", GH_NETWORK_TIMEOUT",
+            1
+        )));
+
+        assert!(f.contains(SLOT), "{f}");
+        let moved = f.replacen(SLOT, "", 1).replacen(
+            "let method = match",
+            &format!("{SLOT} let method = match"),
+            1,
+        );
+        assert!(!slot_after_strategy(&moved));
+
+        let moved = f.replacen(REFUSAL, "", 1);
+        let at = moved.find("gh_pr_merge_async(").unwrap() + "gh_pr_merge_async(".len();
+        let moved = format!("{}{REFUSAL} {}", &moved[..at], &moved[at..]);
+        assert!(moved.contains("gh_pr_merge_async("), "{moved}");
+        assert!(!stacked_refused_before_async(&moved));
+        assert!(!stacked_refused_before_async(&f.replacen(
+            "stacked_message_refusal(true,",
+            "stacked_message_refusal(false,",
+            1
+        )));
+
+        assert!(f.contains(REQUEST), "{f}");
+        for slot in ["message.as_ref(),", "sha.as_deref(),"] {
+            let dropped = f.replacen(REQUEST, &REQUEST.replace(slot, "None,"), 1);
+            assert_ne!(dropped, f, "{slot}");
+            assert!(!dropped.contains(REQUEST), "{slot}");
+        }
+
+        // `stacked` is true on the stack branch and false on the plain one.
+        assert!(stacked_on_its_branch(&f), "{f}");
+        let swapped = f
+            .replacen("(queued, true)", "(queued, @@)", 1)
+            .replacen("(false, false)", "(false, true)", 1)
+            .replacen("(queued, @@)", "(queued, false)", 1);
+        assert_ne!(swapped, f);
+        assert!(!stacked_on_its_branch(&swapped));
+    }
+
+    const PRECHECK: &str =
+        "let stacked_probe = gh_merge_precheck(&repo_path, &target, number).await?;";
+
+    /// The state read is the first statement of the captured attempt, ahead of both
+    /// merge runs, and its verdict alone picks the stack branch.
+    fn state_read_first(f: &str) -> bool {
+        const OPEN: &str = "let outcome = async { ";
+        let (Some(open), Some(read), Some(stack), Some(plain)) = (
+            f.find(OPEN),
+            f.find(PRECHECK),
+            f.find("gh_pr_merge_async("),
+            f.find("run_gh_input_raw_on_host("),
+        ) else {
+            return false;
+        };
+        read == open + OPEN.len()
+            && read < stack
+            && read < plain
+            && f.contains("let (queued, stacked) = if stacked_probe {")
+    }
+
+    #[test]
+    fn gh_pr_merge_reads_state_before_any_merge() {
+        let f = flat(&crate::github::repo_meta::tests::wiring_body(
+            include_str!("pr.rs"),
+            "gh_pr_merge",
+        ));
+        assert!(state_read_first(&f), "{f}");
+        let removed = f.replacen(&format!("{PRECHECK} "), "", 1);
+        let moved = {
+            let run = removed.find("run_gh_input_raw_on_host(").unwrap();
+            let at = run + removed[run..].find(';').unwrap() + 1;
+            format!("{} {PRECHECK}{}", &removed[..at], &removed[at..])
+        };
+        let fail_open = f.replacen(
+            PRECHECK,
+            "let stacked_probe = gh_merge_precheck(&repo_path, &target, number).await.unwrap_or(false);",
+            1,
+        );
+        for (what, mutant) in [
+            ("removed", removed),
+            ("moved", moved),
+            ("fail-open", fail_open),
+        ] {
+            assert_ne!(mutant, f, "{what}");
+            assert!(!state_read_first(&mutant), "{what}");
+        }
+    }
+
+    fn stacked_on_its_branch(f: &str) -> bool {
+        match (
+            f.find("gh_pr_merge_async("),
+            f.find("(queued, true)"),
+            f.find("gh_merge_request("),
+            f.find("(false, false)"),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d)) => {
+                a < b && b < c && c < d && f.contains("queued, stacked")
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn forge_pr_merge_hands_its_sha_to_the_github_arm() {
+        const ARM: &str = "crate::github::pr::gh_pr_merge( repo_path, number, strategy, delete_branch, sha, lens, messages, )";
+        let body = flat(&crate::github::repo_meta::tests::wiring_body(
+            include_str!("../forge/mod.rs"),
+            "forge_pr_merge",
+        ));
+        assert!(body.contains(ARM), "{body}");
+        let dropped = body.replacen(ARM, &ARM.replace(" sha,", " None,"), 1);
+        assert_ne!(dropped, body);
+        assert!(!dropped.contains(ARM));
+    }
+
+    /// The request is built from the slot the merge chose, never from nothing, and from
+    /// the sha the merge was handed.
+    const REQUEST: &str =
+        "gh_merge_request( &[\"pr\", \"merge\", &n, method, \"--repo\", &slug], message.as_ref(), sha.as_deref(), )";
+
+    #[test]
+    fn defaults_read_maps_each_strategy_to_its_own_merge_type() {
+        let body = flat(&crate::github::repo_meta::tests::wiring_body(
+            include_str!("pr.rs"),
+            "gh_pr_merge_message_defaults",
+        ));
+        let pairs = |b: &str| {
+            b.contains("\"squash\" => (MergeCommitKind::Squash, \"SQUASH\"),")
+                && b.contains("\"merge\" => (MergeCommitKind::Merge, \"MERGE\"),")
+        };
+        assert!(pairs(&body), "{body}");
+        let swapped = body
+            .replacen("\"SQUASH\"),", "\"TMP\"),", 1)
+            .replacen("\"MERGE\"),", "\"SQUASH\"),", 1)
+            .replacen("\"TMP\"),", "\"MERGE\"),", 1);
+        assert_ne!(swapped, body);
+        assert!(!pairs(&swapped));
     }
 }

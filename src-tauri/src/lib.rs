@@ -2,6 +2,7 @@ mod agent;
 mod agent_sandbox;
 mod app_menu;
 mod app_store;
+mod attachments;
 mod automation_claims;
 mod dependabot;
 mod error;
@@ -12,6 +13,7 @@ mod git;
 mod github;
 mod health;
 mod hooks;
+mod hosted_image;
 mod image_sniff;
 // Dev-only, like the cold-start mode it serves: gated so release builds carry no
 // unused reader (and no dead_code warning for it).
@@ -27,16 +29,24 @@ mod mcp;
 mod mcp_launcher;
 mod mcp_server;
 mod nav_guard;
+mod opencode2;
 mod oplog;
 mod path_launcher;
+mod proc_tree;
 mod pty;
 mod research;
 mod review_notes;
 mod secrets;
 mod sessions;
+#[cfg(test)]
+mod source_scan;
 mod state;
 mod store_lock;
 mod store_lock_commands;
+#[cfg(test)]
+mod test_exec;
+#[cfg(all(test, windows))]
+mod test_junction;
 mod tray;
 
 use state::AppState;
@@ -73,6 +83,9 @@ pub fn run() {
         )),
         None => builder,
     };
+    // The frontend calls it on Windows only (src/lib/clipboard.ts).
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
     builder
         .plugin(nav_guard::init())
         .plugin(tauri_plugin_opener::init())
@@ -134,6 +147,20 @@ pub fn run() {
                 tauri::async_runtime::spawn_blocking(|| {
                     git::compare::sweep_stale_persistent_review_worktrees();
                 });
+                // Remove image-staging sessions a day idle. Startup only, never at exit:
+                // a second instance's drafts may still point at their folders. Its root and
+                // the whitespace diff's live in the per-user cache dir; unresolved, both
+                // refuse instead.
+                match tauri::Manager::path(app).app_cache_dir() {
+                    Ok(cache) => {
+                        attachments::init_root(&cache);
+                        forge::pr_content::init_whitespace_root(&cache);
+                    }
+                    Err(e) => {
+                        eprintln!("gitdesktop: image staging and whitespace diffs unavailable: {e}")
+                    }
+                }
+                tauri::async_runtime::spawn_blocking(attachments::sweep_stale_sessions);
                 // Capture the login shell's PATH for children spawned through
                 // sanitize_child_env (a Finder/Dock launch inherits launchd's minimal
                 // one). Fire-and-forget: most spawns use the inherited PATH until it
@@ -171,6 +198,8 @@ pub fn run() {
             git::autostash::git_switch_autostash,
             git::branches::git_create_branch,
             git::branches::git_rename_branch,
+            git::branches::git_remote_rename_check,
+            git::branches::git_rename_branch_remote,
             git::branches::git_delete_branch,
             git::branches::git_delete_remote_branch,
             git::branches::git_default_branch,
@@ -179,6 +208,7 @@ pub fn run() {
             git::branches::git_branch_rewrite_status,
             git::branches::git_branch_reset_to_upstream,
             git::branches::git_set_branch_archived,
+            git::branches::git_set_branch_keep_local,
             git::branches::git_update_branch_from,
             git::branches::commit_on_remote,
             git::branches::git_unpushed_count,
@@ -190,6 +220,7 @@ pub fn run() {
             git::diff::git_apply_partial,
             git::diff::git_file_base64,
             git::blob_sizes::git_blob_sizes,
+            github::blob_sizes::github_blob_sizes,
             git::stage::git_stage,
             git::stage::git_unstage,
             git::commit::git_commit,
@@ -215,6 +246,7 @@ pub fn run() {
             git::history::git_commit_files,
             git::history::git_commit_file_diff,
             git::history::git_commit_diff,
+            git::history::git_refs_stamp,
             git::ops::git_discard_untracked_lines,
             git::ops::git_reset,
             git::worktree::git_worktree_create,
@@ -264,6 +296,7 @@ pub fn run() {
             git::ops::git_rewrite_commits,
             git::ops::git_rebase_edit,
             git::ops::git_unpushed_messages,
+            git::ops::git_amend_commit_dates,
             git::ops::git_tag,
             git::ops::git_push_tag,
             git::ops::git_delete_tag,
@@ -311,15 +344,22 @@ pub fn run() {
             git::ops::git_merge_local_pr,
             git::ops::git_finish_local_pr_merge,
             git::ops::git_abort_local_pr_merge,
+            git::ops::git_update_local_pr_head,
+            git::ops::git_finish_local_pr_update,
+            git::ops::git_discard_local_pr_update,
+            git::ops::git_close_abandoned_local_pr_updates,
             git::ops::git_cleanup_orphaned_resolve_worktrees,
             git::ops::git_merge_remote_pr,
             git::ops::git_finish_remote_pr_resolve,
             git::ops::git_abort_remote_pr_resolve,
             git::ops::git_find_remote_pr_resolve,
             git::ops::git_conflict_preview,
+            git::content_merged::git_content_check_base,
+            git::content_merged::git_branch_content_merged,
             git::ai_ignore::git_filter_ai_ignored,
             git::ai_ignore::git_ai_ignore_verdicts,
             git::conflict::git_conflict_sides,
+            git::conflict::git_conflict_marker_scan,
             git::conflict::git_resolve_conflict,
             git::conflict::git_checkout_conflict_side,
             git::conflict::git_diff_contents,
@@ -401,6 +441,7 @@ pub fn run() {
             forge::forge_pr_list_ci,
             forge::forge_pr_poll,
             forge::forge_prs_for_branch,
+            forge::forge_prs_on_remote_branch,
             forge::forge_pr_view,
             forge::forge_pr_mergeability,
             forge::forge_pr_list_mergeability,
@@ -409,6 +450,12 @@ pub fn run() {
             forge::forge_issue_timeline,
             forge::forge_pr_diff,
             forge::forge_pr_commit_diff,
+            forge::pr_content::forge_pr_content_revs,
+            forge::pr_content::forge_pr_diff_at,
+            forge::pr_content::forge_pr_head_proof,
+            forge::pr_content::forge_commit_first_parent,
+            forge::pr_content::forge_file_at_sha,
+            forge::pr_content::git_diff_bytes_ignoring_whitespace,
             forge::forge_commit_comments,
             forge::forge_commit_comment_create,
             forge::forge_commit_comment_edit,
@@ -420,6 +467,7 @@ pub fn run() {
             forge::forge_pr_review_submit,
             forge::forge_pr_thread_resolve,
             forge::forge_issue_list,
+            forge::forge_issue_list_page,
             forge::forge_issue_view,
             forge::forge_ci_run_list,
             forge::forge_ci_run_page,
@@ -436,12 +484,14 @@ pub fn run() {
             forge::forge_release_list,
             forge::forge_release_view,
             forge::forge_release_create,
-            forge::forge_release_edit,
+            forge::forge_release_save,
             forge::forge_release_sync_updater_notes,
             forge::forge_release_delete,
             forge::forge_release_upload_asset,
             forge::forge_release_delete_asset,
             forge::forge_issue_comment,
+            attachments::attachment_stage,
+            attachments::attachment_discard,
             forge::forge_issue_edit_comment,
             forge::forge_issue_delete_comment,
             forge::forge_issue_close,
@@ -526,6 +576,7 @@ pub fn run() {
             forge::forge_pr_set_reviewers,
             forge::forge_pr_reviewer_candidates,
             forge::forge_pr_merge,
+            forge::forge_pr_merge_message_defaults,
             forge::forge_repo_labels,
             forge::forge_assignable_users,
             forge::forge_edit_labels,
@@ -584,6 +635,9 @@ pub fn run() {
             github::pr::gh_pr_update_branch,
             github::pr::gh_pr_base_divergence,
             github::pr::gh_pr_checkout,
+            github::pr::gh_pr_checkout_worktree,
+            git::pr_checkout::native_pr_checkout,
+            git::pr_checkout::native_pr_checkout_worktree,
             github::pr::gh_repo_fork,
             github::issue::gh_issue_types,
             github::issue::gh_issue_set_type,
@@ -688,9 +742,12 @@ pub fn run() {
             dependabot::dependabot_set,
             dependabot::dependabot_delete,
             link_preview::fetch_link_preview,
+            hosted_image::github_hosted_image,
+            hosted_image::github_hosted_image_cancel,
             github::insights::gh_community_insights,
             github::insights::gh_repo_traffic,
             github::insights::gh_repo_dependencies,
+            github::insights::gh_star_history_page,
             github::insights::gh_repo_stats,
             github::mcp_search::gh_github_mcp_search,
             github::repo_settings::gh_hooks_list,
@@ -716,6 +773,8 @@ pub fn run() {
             fsops::delete_repo_folder,
             fsops::reveal_in_explorer,
             fsops::open_with_default,
+            fsops::path_kind,
+            fsops::open_nearest_folder,
             fsops::open_in_terminal,
             fsops::open_with_program,
             fsops::detect_editors,
@@ -742,6 +801,14 @@ pub fn run() {
             git::submodule::git_submodule_remove,
             git::submodule::git_submodule_set_url,
             git::submodule::git_submodule_set_branch,
+            git::submodule::git_submodule_changes,
+            git::submodule::git_submodule_conflict,
+            git::submodule::git_accept_submodule_conflict_side,
+            git::submodule::git_submodule_commits,
+            git::submodule::git_submodule_refs,
+            git::submodule::git_submodule_pick_plan,
+            git::submodule::git_submodule_set_commit,
+            git::submodule::git_submodule_fetch,
             secrets::set_secret,
             secrets::get_secret,
             secrets::delete_secret,
@@ -769,8 +836,12 @@ pub fn run() {
             hooks::git_hook_set_enabled,
             hooks::git_hook_delete,
             hooks::git_run_hook_manager,
+            hooks::git_keep_local_hook_status,
+            hooks::git_keep_local_hook_install,
+            hooks::git_keep_local_hook_remove,
             agent::agent_detect,
             agent::agent_models,
+            agent::agent_effort_levels,
             health::system_health,
             agent::agent_review,
             agent::agent_review_cancel,

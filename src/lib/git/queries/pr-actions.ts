@@ -2,18 +2,26 @@ import {
   type MutationCache,
   type QueryClient,
   type QueryKey,
+  QueryObserver,
   queryOptions,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { useCallback, useEffect } from "react";
 import { dropDraftsByReviewIds } from "@/lib/pulls/pending-review-threads";
-import { patchRowState } from "@/lib/remote-state-filter";
+import { cascadedStackNumbers, patchRowState } from "@/lib/remote-state-filter";
 import { useMutation } from "@/lib/started-mutation";
 import * as api from "../api";
+import {
+  type CheckoutFlavor,
+  type CheckoutRoute,
+  checkoutRoute,
+} from "../checkout-route";
 import type {
+  ForgeProvider,
   ForgeUserRef,
   IssueDetails,
+  MergeMessage,
   PrDetails,
   PrInfo,
   PrListPage,
@@ -21,6 +29,7 @@ import type {
   RemoteLens,
   ReviewThreadsOut,
 } from "../types";
+import { ghAccountsOptions } from "./accounts";
 import { invalidateRepoAfterWrite, repoKeys } from "./core";
 import {
   invalidateProjectBoards,
@@ -40,7 +49,12 @@ import {
   readPendingLocalPrWrite,
   readPendingPrWrite,
 } from "./pr-writes";
-import { prBaseDivergencePrefix, prReviewThreadsKey } from "./prs";
+import {
+  markMergeLanded,
+  prBaseDivergenceKey,
+  prDetailsOptions,
+  prReviewThreadsKey,
+} from "./prs";
 import {
   type RecheckFilter,
   recheckListsLater,
@@ -154,11 +168,19 @@ export function useApprovePr(repo: string, lens: RemoteLens) {
 
 /** A PR's task checklist (Bitbucket-only, gated on `implemented.prTasks`). Pass
  *  `null` when the panel isn't shown so the read doesn't fire (mirrors
- *  `usePrApprovals`). */
-export function usePrTasks(repo: string, number: number | null) {
+ *  `usePrApprovals`). `retryOnMount: false` is the Tasks section's: it mounts
+ *  its observer once the feed opens on a failed read, and a mount retry would
+ *  re-send that read at once. Other observers keep the default, so reopening the
+ *  pull request retries a failed read. */
+export function usePrTasks(
+  repo: string,
+  number: number | null,
+  { retryOnMount = true }: { retryOnMount?: boolean } = {},
+) {
   return useQuery({
     ...prTasksOptions(repo, number ?? 0),
     enabled: number !== null,
+    retryOnMount,
   });
 }
 
@@ -533,10 +555,67 @@ function patchPrListState(
   );
 }
 
+/** The merge dialog's default commit messages for one strategy. Under the PR
+ *  subtree so every PR settle refreshes it; no staleTime (each open re-reads, the
+ *  head may have moved) and no placeholder (another PR's default must never show). */
+export function mergeMessageDefaultsOptions(
+  repo: string,
+  number: number,
+  strategy: api.MergeStrategy,
+  lens: RemoteLens,
+) {
+  return queryOptions({
+    queryKey: [
+      "repo",
+      repo,
+      "pr",
+      lens,
+      number,
+      "merge-message-defaults",
+      strategy,
+    ] as const,
+    queryFn: () =>
+      api.forgePrMergeMessageDefaults(repo, number, strategy, lens),
+    retry: false,
+  });
+}
+
+/** Runs only while the merge dialog is open (`enabled`). */
+export function useMergeMessageDefaults(
+  repo: string,
+  number: number,
+  strategy: api.MergeStrategy,
+  lens: RemoteLens,
+  enabled: boolean,
+) {
+  return useQuery({
+    ...mergeMessageDefaultsOptions(repo, number, strategy, lens),
+    enabled,
+  });
+}
+
+/** The open stack layers below the PR a merge targets, from its cached details:
+ *  the set the merge dialog disclosed. Empty for an unstacked merge, a missing
+ *  entry, or an entry naming another stack. Runs before the merge is sent. */
+function stackLayersMergedWith(
+  queryClient: QueryClient,
+  repo: string,
+  args: { number: number; lens: RemoteLens; stack: number | null },
+): number[] {
+  if (args.stack === null) return [];
+  const details = queryClient.getQueryData<PrDetails>(
+    prDetailsOptions(repo, args.number, args.lens).queryKey,
+  );
+  if (details?.stack?.id !== String(args.stack)) return [];
+  return cascadedStackNumbers(details.stackMembers, details.stack?.position);
+}
+
 /** Merge a PR on the forge. The variables name the PR they target (`number` +
- *  `lens`), so the view can scope its busy hold to that PR. `stack` rides them only
- *  to name the native stack the merge cascades through (the forge call ignores it),
- *  so every member of that stack's view holds too while the stack lands. */
+ *  `lens`), so the view can scope its busy hold to that PR. `stack` names the
+ *  native stack the merge cascades through: every member's view holds while it
+ *  lands, and a landed (not queued) merge re-files the open layers below it as
+ *  merged (`stackLayersMergedWith`), only when the forge reports the stack path
+ *  (`stacked`). The forge call ignores it. */
 export function useMergePr(repo: string) {
   const queryClient = useQueryClient();
   return useRepoMutation(
@@ -547,9 +626,17 @@ export function useMergePr(repo: string) {
       stack: number | null;
       strategy: api.MergeStrategy;
       deleteBranch: boolean;
-      /** GitLab stale-view guard (the MR head sha); GitHub ignores it. */
+      /** The head the merge is bound to. GitLab checks it whenever one is sent;
+       *  GitHub only beside a custom message (a full commit id); Bitbucket ignores it. */
       sha?: string;
+      /** Absent = the forge writes its own default for that commit. */
+      squashMessage?: MergeMessage;
+      mergeMessage?: MergeMessage;
     }) => {
+      // The stack layers this merge takes with it, read before it is sent: a
+      // details refetch mid-merge can already report them merged, which the
+      // open-only filter would then drop. The cache is untrusted, so no read throws.
+      const cascaded = stackLayersMergedWith(queryClient, repo, args);
       const outcome = await api.forgePrMerge(
         repo,
         args.number,
@@ -557,6 +644,8 @@ export function useMergePr(repo: string) {
         args.deleteBranch,
         args.sha,
         args.lens,
+        args.squashMessage,
+        args.mergeMessage,
       );
       // The remote advanced but the local repo is now stale (ahead/behind, history,
       // tracking refs). Kick off a background pruning fetch so they catch up —
@@ -568,7 +657,7 @@ export function useMergePr(repo: string) {
         .gitFetch(repo)
         .then(() => invalidateRepoAfterWrite(queryClient, repo))
         .catch(() => undefined);
-      return outcome;
+      return { ...outcome, cascaded: outcome.stacked ? cascaded : [] };
     },
     {
       identity: prWriteKey("merge", repo),
@@ -577,16 +666,31 @@ export function useMergePr(repo: string) {
       // base, and Bitbucket's checks read that sha's statuses, so the PR's checks
       // are re-read too. This hook can't tell the provider, so for any other
       // merge that is a precaution of up to two reads. The run lists read
-      // origin, so an upstream-lens merge arms no run recheck. A queued merge
-      // has not landed yet, so it arms neither: its row stays where it is.
+      // origin, so an upstream-lens merge arms no run recheck. A queued outcome
+      // is not confirmed landed (a queue holds it, or GitHub hadn't reported it
+      // merged yet), so nothing is patched as merged and no run recheck is
+      // armed, but every outcome owes the one delayed re-read, the queued one
+      // with the PR's own details, so a late-reported merge corrects itself. The
+      // re-read also owes the lens's issue lists and issue details: the forge
+      // closes the issues a merge resolves after it answers.
       onSuccess: (data, args) => {
+        recheckListsLater(queryClient, repo, [
+          ...prStateRecheckKeys(repo, args.lens),
+          [...repoKeys.issueList(repo), args.lens],
+          ["repo", repo, "issue", args.lens],
+          // A landed merge's details are held by markMergeLanded instead.
+          ...(data.queued
+            ? [prDetailsOptions(repo, args.number, args.lens).queryKey]
+            : []),
+        ]);
         if (!data.queued) {
-          recheckListsLater(
-            queryClient,
-            repo,
-            prStateRecheckKeys(repo, args.lens),
-          );
+          // The details twin of the re-file below, for the merged request only:
+          // the cascaded layers come from cached stack membership, so they keep
+          // just the row re-file and its delayed re-read.
+          markMergeLanded(queryClient, repo, args.lens, args.number);
           patchPrListState(queryClient, repo, args.lens, args.number, "MERGED");
+          for (const n of data.cascaded)
+            patchPrListState(queryClient, repo, args.lens, n, "MERGED");
         }
         if (args.lens === "origin" && !data.queued)
           recheckRunsAfterPush(
@@ -664,7 +768,7 @@ export function usePrUpdateBranch(repo: string) {
     onSettled: (_d, _e, args) => {
       const keys: QueryKey[] = [
         ...prUpdateBranchKeys(repo, args.number, args.lens),
-        prBaseDivergencePrefix(repo, args.number),
+        prBaseDivergenceKey(repo, args.number, args.lens),
       ];
       return void Promise.all(
         keys.map((queryKey) => queryClient.invalidateQueries({ queryKey })),
@@ -743,6 +847,87 @@ export const glMrMergeStateOptions = (repo: string, number: number) =>
     retry: false,
   });
 
+/** The list align's mid-merge probe: the same read under its own entry per arm,
+ *  so no read requested before the arm (the view's poll, a prefetch) answers it.
+ *  `gcTime: 0` drops a retired arm's entry once it is idle and unobserved. */
+export const glMrMergeStateAlignOptions = (
+  repo: string,
+  number: number,
+  arm: number,
+) =>
+  queryOptions({
+    queryKey: [
+      ...glMrMergeStateOptions(repo, number).queryKey,
+      "align",
+      arm,
+    ] as const,
+    queryFn: () => api.forgeGlMrMergeState(repo, number),
+    retry: false,
+    gcTime: 0,
+  });
+
+/** The MERGING watch's cadence and per-episode budget: the align's lock ladder
+ *  cadence, with twice its reads since the view stays on screen longer. */
+export const WATCH_POLL_MS = 2_000;
+export const WATCH_POLLS = 10;
+
+/** While a GitLab MR's shown details read MERGING (pass `null` otherwise), polls the
+ *  view's own slim merge-state key until the lock ends. Only answers completed after
+ *  the episode started count, failures included. Every unlocked answer invalidates
+ *  the details, again per answer while they still read MERGING, joining a details
+ *  read already in flight; an unlocked MERGED also marks the merge landed (the
+ *  `/changes` details read can lag it). Never on a timer of its own, and by exact
+ *  key only: the align's arm keys share the prefix. */
+export function useGlMergingWatch(repo: string, number: number | null): void {
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    if (number === null) return;
+    const options = glMrMergeStateOptions(repo, number);
+    const detailsKey = prDetailsOptions(repo, number, "origin").queryKey;
+    const before = queryClient.getQueryCache().find({
+      queryKey: options.queryKey,
+      exact: true,
+    })?.state;
+    let seenData = before?.dataUpdateCount ?? 0;
+    let seenErrors = before?.errorUpdateCount ?? 0;
+    let reads = 0;
+    const observer = new QueryObserver(queryClient, {
+      ...options,
+      refetchInterval: WATCH_POLL_MS,
+      refetchIntervalInBackground: false,
+    });
+    const unsubscribe = observer.subscribe(() => {
+      const state = observer.getCurrentQuery().state;
+      // A reset (`resetQueries`) restarts the counts at zero, so every answer
+      // after it is new to the episode.
+      if (state.dataUpdateCount < seenData) seenData = 0;
+      if (state.errorUpdateCount < seenErrors) seenErrors = 0;
+      const newData = state.dataUpdateCount - seenData;
+      const newErrors = state.errorUpdateCount - seenErrors;
+      if (newData <= 0 && newErrors <= 0) return;
+      seenData = state.dataUpdateCount;
+      seenErrors = state.errorUpdateCount;
+      reads += Math.max(newData, 0) + Math.max(newErrors, 0);
+      const answered =
+        newData > 0 &&
+        (newErrors <= 0 || state.dataUpdatedAt >= state.errorUpdatedAt);
+      const answer = answered ? state.data : undefined;
+      if (answer && answer.locked !== true) {
+        if (answer.state === "MERGED")
+          markMergeLanded(queryClient, repo, "origin", number);
+        // Never cancels a slower details read in flight, which would keep the
+        // view MERGING until the budget runs out.
+        void queryClient.invalidateQueries(
+          { queryKey: detailsKey, exact: true },
+          { cancelRefetch: false },
+        );
+      }
+      if (reads >= WATCH_POLLS) unsubscribe();
+    });
+    return unsubscribe;
+  }, [queryClient, repo, number]);
+}
+
 /** Arm auto-merge (merge-when-pipeline-succeeds) on a GitLab MR. Default repo-wide
  *  invalidation is deliberate: an arm can race into an immediate merge when the
  *  pipeline just passed, so the whole MR view must refresh, and that merge's
@@ -760,6 +945,8 @@ export function useGlArmAutoMerge(repo: string) {
       deleteBranch: boolean;
       /** Stale-view guard (the MR head sha) — GitLab 409s if the head moved. */
       sha?: string;
+      squashMessage?: MergeMessage;
+      mergeMessage?: MergeMessage;
     }) =>
       api.forgeGlMrAutoMerge(
         repo,
@@ -767,6 +954,8 @@ export function useGlArmAutoMerge(repo: string) {
         args.strategy,
         args.deleteBranch,
         args.sha,
+        args.squashMessage,
+        args.mergeMessage,
       ),
     {
       identity: prWriteKey("gl-arm-auto-merge", repo),
@@ -1010,10 +1199,77 @@ export function useUnminimizeComment(repo: string) {
  *  checkout while any one runs; the variables still name the PR (`number` + `lens`)
  *  it is for, so only that PR's view claims it as its own. */
 export function useCheckoutPr(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (args: { number: number; lens: RemoteLens }) =>
-      api.ghPrCheckout(repo, args.number, args.lens),
+    (args: {
+      number: number;
+      lens: RemoteLens;
+      provider: ForgeProvider | null | undefined;
+      route?: CheckoutRoute;
+    }) =>
+      (args.route ??
+        resolveCheckoutRoute(queryClient, "plain", args.provider)) === "gh"
+        ? api.ghPrCheckout(repo, args.number, args.lens)
+        : api.nativePrCheckout(repo, args.number, args.lens),
     { identity: prWriteKey("checkout", repo) },
   );
+}
+
+/** Check out a PR's head into its own worktree, or re-sync the PR's existing one.
+ *  Shares the plain checkout's pending kind, so a view holds both flavors while
+ *  either runs; the variables name the PR (`number` + `lens`) as that one's do.
+ *  A run that retries passes the `route` its first attempt took, so a forced
+ *  retry reaches the engine that measured `expectedHead`. */
+export function useCheckoutPrWorktree(repo: string) {
+  const queryClient = useQueryClient();
+  return useRepoMutation(
+    repo,
+    (args: {
+      number: number;
+      lens: RemoteLens;
+      provider: ForgeProvider | null | undefined;
+      route?: CheckoutRoute;
+      path: string;
+      force: boolean;
+      expectedHead?: string;
+    }) => {
+      const route =
+        args.route ??
+        resolveCheckoutRoute(queryClient, "worktree", args.provider);
+      return route === "gh"
+        ? api.ghPrCheckoutWorktree(
+            repo,
+            args.number,
+            args.lens,
+            args.path,
+            args.force,
+            args.expectedHead,
+          )
+        : api.nativePrCheckoutWorktree(
+            repo,
+            args.number,
+            args.lens,
+            args.path,
+            args.force,
+            args.expectedHead,
+          );
+    },
+    { identity: prWriteKey("checkout", repo) },
+  );
+}
+
+/** The engine a checkout press takes, decided from the cache alone: a fetch
+ *  here could park offline and wedge the press. The worktree flavor reads the gh
+ *  version the popover's opening prefetched; nothing cached routes native. */
+export function resolveCheckoutRoute(
+  queryClient: QueryClient,
+  flavor: CheckoutFlavor,
+  provider: ForgeProvider | null | undefined,
+): CheckoutRoute {
+  const version =
+    flavor === "worktree" && provider === "github"
+      ? queryClient.getQueryData(ghAccountsOptions().queryKey)?.version
+      : undefined;
+  return checkoutRoute(flavor, provider, version);
 }

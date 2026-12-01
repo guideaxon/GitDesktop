@@ -117,10 +117,14 @@ pub struct PtyOpts {
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum PtyEvent {
-    Output { data: String },
+    Output {
+        data: String,
+    },
     /// The process exited; `code` is its exit status when known (surfaced in the
     /// UI so a silent/erroring exit is diagnosable, not just "exited").
-    Exit { code: Option<u32> },
+    Exit {
+        code: Option<u32>,
+    },
 }
 
 /// The host shell to run for a "host" terminal — `%COMSPEC%` (cmd.exe) on Windows,
@@ -178,7 +182,17 @@ fn task_interp(interpreter: &str) -> Option<(&'static [&'static str], &'static s
 
 /// Every interpreter key, for detection. Mirrors the frontend's `INTERPRETERS`.
 const INTERPRETER_KEYS: &[&str] = &[
-    "powershell", "cmd", "git-bash", "bash", "sh", "zsh", "node", "python", "deno", "bun", "ruby",
+    "powershell",
+    "cmd",
+    "git-bash",
+    "bash",
+    "sh",
+    "zsh",
+    "node",
+    "python",
+    "deno",
+    "bun",
+    "ruby",
 ];
 
 /// Locates Git Bash's `bash.exe` — a bare `bash` on Windows resolves to WSL, not
@@ -753,6 +767,8 @@ fn sh_quote(s: &str) -> String {
 
 /// The cmd interpreter's script reads %~N directly, so trailing backslashes stay undoubled.
 /// Other programs, including batch shims, need MSVC doubling at the receiving executable.
+/// The script ends with `exit`: `start` runs a batch file under `cmd /K`, whose
+/// console would otherwise stay open at a prompt.
 #[cfg(any(all(windows, debug_assertions), test))]
 fn task_terminal_script(
     cwd: &str,
@@ -772,7 +788,7 @@ fn task_terminal_script(
         line.push_str(&quote_arg(a)?);
     }
     Ok(format!(
-        "{}title GitDesktop task\r\ncd /d {cwd}\r\n{line}\r\necho.\r\necho (task exited) Press any key to close...\r\npause >nul\r\n",
+        "{}title GitDesktop task\r\ncd /d {cwd}\r\n{line}\r\necho.\r\necho (task exited) Press any key to close...\r\npause >nul\r\nexit\r\n",
         crate::agent_sandbox::CMD_SCRIPT_PRELUDE
     ))
 }
@@ -837,9 +853,7 @@ fn spawn_terminal(cwd: &str, bin: &str, argv: &[String]) -> AppResult<()> {
             return Ok(());
         }
     }
-    Err(AppError::Command(
-        "no terminal emulator found".to_string(),
-    ))
+    Err(AppError::Command("no terminal emulator found".to_string()))
 }
 
 /// Launches a task in the user's OS terminal — the dev fallback for the Windows
@@ -886,9 +900,8 @@ async fn task_open_terminal_impl(
             crate::agent_sandbox::cmd_script_quoted(arg)?;
         }
     }
-    let (names, ext, build_args) = task_interp(&interpreter).ok_or_else(|| {
-        AppError::Command(format!("unknown task interpreter '{interpreter}'"))
-    })?;
+    let (names, ext, build_args) = task_interp(&interpreter)
+        .ok_or_else(|| AppError::Command(format!("unknown task interpreter '{interpreter}'")))?;
     let bin = resolve_interpreter_run(&interpreter, names)
         .await
         .ok_or_else(|| {
@@ -1113,7 +1126,10 @@ mod tests {
     fn wait_for_drain(queued: &AtomicUsize) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while queued.load(Ordering::SeqCst) != 0 {
-            assert!(Instant::now() < deadline, "the writer never drained the queue");
+            assert!(
+                Instant::now() < deadline,
+                "the writer never drained the queue"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -1220,7 +1236,11 @@ mod tests {
                 let map = resizing.lock().unwrap();
                 map.get("t").map(Arc::clone)
             };
-            master.expect("the handle is registered").lock().unwrap().resize();
+            master
+                .expect("the handle is registered")
+                .lock()
+                .unwrap()
+                .resize();
         });
         entered
             .recv_timeout(Duration::from_secs(10))
@@ -1423,7 +1443,9 @@ mod tests {
 
     #[test]
     fn interpreters_pass_the_file_as_a_discrete_arg() {
-        for key in ["bash", "git-bash", "sh", "zsh", "node", "python", "bun", "ruby"] {
+        for key in [
+            "bash", "git-bash", "sh", "zsh", "node", "python", "bun", "ruby",
+        ] {
             let (_names, _ext, build) = task_interp(key).unwrap();
             let path = "/tmp/gd-task-x";
             let args = build(path);
@@ -1460,8 +1482,12 @@ mod tests {
             "echo.\r\n",
             "echo (task exited) Press any key to close...\r\n",
             "pause >nul\r\n",
+            "exit\r\n",
         );
-        assert_eq!(task_terminal_script(cwd, bin, &argv, "node").unwrap(), expected);
+        assert_eq!(
+            task_terminal_script(cwd, bin, &argv, "node").unwrap(),
+            expected
+        );
     }
 
     #[test]
@@ -1509,6 +1535,7 @@ mod tests {
             "echo.\r\n",
             "echo (task exited) Press any key to close...\r\n",
             "pause >nul\r\n",
+            "exit\r\n",
         );
         assert_eq!(
             task_terminal_script("C:\\repos", bin, &argv, "cmd").unwrap(),
@@ -1547,7 +1574,10 @@ mod tests {
                 args,
             )
             .await;
-            assert!(matches!(result, Err(AppError::InvalidArgument(_))), "{result:?}");
+            assert!(
+                matches!(result, Err(AppError::InvalidArgument(_))),
+                "{result:?}"
+            );
         }
     }
 }

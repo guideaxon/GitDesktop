@@ -4,8 +4,7 @@
 // loads, and every arm that draws retained data passes the shell its notice.
 // ImageDiff (ImageDiff.tsx) draws no path row of its own, leaving the shell's
 // row the only one over an image. Every pull request host hands the binary
-// size line its anchor commit, since an omitted one sizes ungated. Every
-// CommitComments host derives `selectedBinary`, which defaults to false.
+// size line its anchor commit, since an omitted one sizes ungated.
 //
 // Not testable here: rendered row height, where focus lands across an arm swap,
 // and the hold's promotion timing. Those need the live app.
@@ -177,25 +176,29 @@ export function diffShellViolations(surfaceRaw, imageRaw, rowRaw) {
       : (returns.find((r) => r > body.open + g.index) ?? -1);
   };
   const imageAt = armReturn(
-    /\bif\s*\(\s*repoPath\s*&&\s*imageRevs\s*&&\s*imageMime\s*\(\s*filePath\s*\)\s*\)/,
+    // A host anchoring typechange halves takes them over the image arm.
+    /\bif\s*\(\s*repoPath\s*&&\s*imageRevs\s*&&\s*imageMime\s*\(\s*filePath\s*\)\s*(?:&&\s*!\s*\(\s*typechangeAnchors\s*&&\s*halves\s*!==\s*null\s*\)\s*)?\)/,
   );
   const headerOnlyAt = armReturn(/\bif\s*\(\s*headerOnly\s*!==\s*null\s*\)/);
+  const typechangeAt = armReturn(/\bif\s*\(\s*halves\s*!==\s*null\s*\)/);
   const textAt = returns[returns.length - 1];
   const arms = [
     ["pending", armReturn(/\bif\s*\(\s*isPending\s*\)/), false],
-    [
-      "stale-path",
-      armReturn(/\bif\s*\(\s*data\s*&&\s*data\.filePath\s*!==\s*filePath\s*\)/),
-      false,
-    ],
+    ["stale-path", armReturn(/\bif\s*\(\s*retainedOther\s*\)/), false],
     ["no-data", armReturn(/\bif\s*\(\s*!\s*data\s*\)/), false],
     ["image", imageAt, true],
-    // The binary placeholder is the image guard's else branch.
+    // A typechange with one binary half stacks both halves after the image arm.
+    ["typechange", typechangeAt > imageAt ? typechangeAt : -1, true],
+    // The binary placeholder is the image guard's else branch, past the
+    // typechange arm's guard.
     [
       "binary placeholder",
-      imageAt < 0 ? -1 : (returns.find((r) => r > imageAt) ?? -1),
+      imageAt < 0 || typechangeAt < 0
+        ? -1
+        : (returns.find((r) => r > imageAt && r !== typechangeAt) ?? -1),
       true,
     ],
+    ["whitespace-only", armReturn(/\bif\s*\(\s*whitespaceOnly\s*\)/), true],
     ["empty", armReturn(/\bif\s*\(\s*emptyDiff\s*\)/), true],
     ["header-only", headerOnlyAt, true],
     ["text", headerOnlyAt >= 0 && textAt > headerOnlyAt ? textAt : -1, true],
@@ -204,7 +207,7 @@ export function diffShellViolations(surfaceRaw, imageRaw, rowRaw) {
     arms.every(([, at]) => at >= 0) &&
       new Set(arms.map(([, at]) => at)).size === arms.length &&
       returns.length === arms.length,
-    "every DiffContent return is one of the eight named arms",
+    "every DiffContent return is one of the ten named arms",
   );
   for (const [name, at, data] of arms) {
     if (at < 0) continue;
@@ -317,17 +320,30 @@ export function diffShellViolations(surfaceRaw, imageRaw, rowRaw) {
       flat(masked.slice(paOpen, paClose)).includes(":landing(null,true)"),
     "the blank pending body is busy",
   );
-  const staleArm =
-    /\bif\s*\(\s*data\s*&&\s*data\.filePath\s*!==\s*filePath\s*\)/g;
+  const staleArm = /\bif\s*\(\s*retainedOther\s*\)/g;
   staleArm.lastIndex = body.open;
   const sa = staleArm.exec(masked);
   need(
     sa !== null &&
       sa.index < body.close &&
       flat(masked.slice(sa.index, sa.index + 120)).startsWith(
-        "if(data&&data.filePath!==filePath)returnshell(landing(null,true));",
+        "if(retainedOther)returnshell(landing(null,true));",
       ),
     "the stale-path body is busy",
+  );
+  // The stale-path guard covers a retained whitespace-only answer with the
+  // mode off as well as another file's, so neither paints into the shown file.
+  const retainedDecl = /\bconst\s+retainedOther\s*=/g;
+  retainedDecl.lastIndex = body.open;
+  const rd = retainedDecl.exec(masked);
+  const rdEnd = rd === null ? -1 : masked.indexOf(";", rd.index);
+  need(
+    rd !== null &&
+      rd.index < body.close &&
+      rdEnd > rd.index &&
+      flat(masked.slice(rd.index, rdEnd + 1)) ===
+        "constretainedOther=data!==undefined&&(data.filePath!==filePath||modeStale);",
+    "the stale-path guard covers another file's and another mode's answer",
   );
 
   // A swap that drops both the toolbar and Preview lands on the new body: the
@@ -337,10 +353,13 @@ export function diffShellViolations(surfaceRaw, imageRaw, rowRaw) {
   const swaps = swapAt.map((at) =>
     flat(masked.slice(at, masked.indexOf(")", at) + 1)),
   );
+  // The arm rescue (any change of the drawn body) follows both; its landing
+  // is the toolbar rescue's, and the Preview rescue never flips with it.
   need(
-    swaps.length === 2 &&
+    swaps.length === 3 &&
       swaps[0] === "useFocusOnControlsSwap(showsToolbar,armRescueRef)" &&
-      swaps[1] === "useFocusOnControlsSwap(previewOn,previewRescueRef)",
+      swaps[1] === "useFocusOnControlsSwap(previewOn,previewRescueRef)" &&
+      swaps[2] === "useFocusOnControlsSwap(paneArm,armRescueRef)",
     "the toolbar's focus rescue runs before the Preview rescue",
   );
 
@@ -364,7 +383,7 @@ export function diffShellViolations(surfaceRaw, imageRaw, rowRaw) {
     const g = gate.code;
     need(
       g.includes(
-        "armRescueRef.current=held?(armLandingRef.current??controlsRef.current):null;",
+        "armRescueRef.current=held||lost?(armLandingRef.current??controlsRef.current):null;",
       ),
       "the toolbar rescue derives from the held record",
     );
@@ -373,8 +392,8 @@ export function diffShellViolations(surfaceRaw, imageRaw, rowRaw) {
       "the held-focus gate takes no dependency array",
     );
     need(
-      swapAt.length === 2 && swapAt.every((at) => gate.at < at),
-      "the held-focus gate is declared ahead of both swap rescues",
+      swapAt.length === 3 && swapAt.every((at) => gate.at < at),
+      "the held-focus gate is declared ahead of every swap rescue",
     );
     const sameAt = g.indexOf(
       "constsameToolbarFile=showsToolbar&&prevSwapRef.current.toolbar&&prevSwapRef.current.path===filePath;",
@@ -486,15 +505,16 @@ export function diffShellViolations(surfaceRaw, imageRaw, rowRaw) {
     "the held record has exactly two writes: the cleanup's true and the gate's reset",
   );
 
-  // The five nodes that can hold focus and leave on a watched flip: the text
-  // scroller, the Preview body, both toolbar clusters, and the notice. The
-  // scroller's capture rides its merged ref, shared with the line anchor.
+  // The seven nodes that can hold focus and leave on a watched flip: the text
+  // and typechange scrollers, the Preview body, both toolbar clusters, the
+  // options sheet's gear, and the notice. Each scroller's capture rides the
+  // merged ref, shared with the line anchor.
   need(
     codeOccurrences(surfaceRaw, masked, "ref={captureHeldRef}", body).length ===
-      4 &&
+      5 &&
       codeOccurrences(surfaceRaw, masked, "ref={scrollerCaptureRef}", body)
-        .length === 1,
-    "five capture nodes carry captureHeldRef, the scroller through its merged ref",
+        .length === 2,
+    "seven capture nodes carry captureHeldRef, the scrollers through their merged ref",
   );
   // Identity-stable, so a re-render never runs the capture's cleanup; its own
   // cleanup runs the capture's before the scroller stops being readable.
@@ -506,7 +526,7 @@ export function diffShellViolations(surfaceRaw, imageRaw, rowRaw) {
   need(
     mergedClose > 0 &&
       flat(masked.slice(mergedOpen, mergedClose + 1)) ===
-        "((node:HTMLDivElement|null)=>{scrollerRef.current=node;constcapture=captureHeldRef(node);return()=>{capture();scrollerRef.current=null;};},[captureHeldRef],)",
+        "((node:HTMLDivElement|null)=>{scrollerRef.current=node;setArmNode(node);constcapture=captureHeldRef(node);return()=>{capture();scrollerRef.current=null;setArmNode(null);};},[captureHeldRef],)",
     "the scroller's merged ref runs the capture's cleanup, identity-stable",
   );
   // Each capture node at its own placement, so a ref moved to another node
@@ -537,6 +557,14 @@ export function diffShellViolations(surfaceRaw, imageRaw, rowRaw) {
     ],
     [
       captureAt(
+        String.raw`<div\s+key="arm-typechange"\s+(?<ref>ref=\{scrollerCaptureRef\})\s+className="min-h-0 flex-1 overflow-auto"\s*>\s*(?<child>\{halves\.binaryFirst\b)`,
+        "{halves.binaryFirst",
+        "ref={scrollerCaptureRef}",
+      ),
+      "the typechange scroller is a capture node",
+    ],
+    [
+      captureAt(
         String.raw`${CONTENTS}(?<child><MarkdownDocPreview\b)`,
         "<MarkdownDocPreview",
       ),
@@ -551,12 +579,21 @@ export function diffShellViolations(surfaceRaw, imageRaw, rowRaw) {
     ],
     [
       // The lazy run stops at the picker wrapper's own close, so the capture
-      // span wraps both the picker and Unified/Split.
+      // span wraps the picker alone.
       captureAt(
-        String.raw`${CONTENTS}\{\/\*[\s\S]*?\*\/\}\s*(?<child><span\s+ref=\{langWrapRef\})[\s\S]*?<\/span>\s*<DiffModeToggle\b[^>]*\/>\s*<\/span>`,
+        String.raw`${CONTENTS}\{\/\*[\s\S]*?\*\/\}\s*(?<child><span\s+ref=\{langWrapRef\})[\s\S]*?<\/span>\s*<\/span>`,
         "<span",
       ),
-      "the language picker and mode toggle render inside a capture node",
+      "the language picker renders inside a capture node",
+    ],
+    [
+      // Its own node, mounted through every arm a whitespace flip passes
+      // through, so an open sheet survives the flip's settle.
+      captureAt(
+        String.raw`\{!previewOn\s*&&\s*\(showsToolbar\s*\|\|\s*whitespaceOnly\s*\|\|\s*modeStale\)\s*&&\s*\(\s*${CONTENTS}(?<child><DiffOptionsSheet\b)`,
+        "<DiffOptionsSheet",
+      ),
+      "the options sheet renders inside its own capture node, mounted across the whitespace arms",
     ],
     [
       captureAt(
@@ -585,11 +622,18 @@ export function diffShellViolations(surfaceRaw, imageRaw, rowRaw) {
   // reports.
   const reports = calls(masked, "useReportPaneSettled", body);
   need(reports.length === 1, "DiffContent calls useReportPaneSettled once");
-  if (reports.length === 1)
+  if (reports.length === 1) {
     need(
       reports[0] < returns[0],
       `DiffContent returns at line ${lineOf(surfaceRaw, returns[0])} before its settle report`,
     );
+    // A retained answer the stale-path arm blanks never reports settled.
+    need(
+      flat(masked.slice(reports[0], masked.indexOf(";", reports[0]) + 1)) ===
+        "useReportPaneSettled(!(isPending&&!isPaused)&&!retainedOther);",
+      "the settle report waits out a retained answer",
+    );
+  }
 
   // (d) Fails pre-fix. ImageDiff draws no path row of its own; its panes
   // still render inside it.
@@ -649,8 +693,8 @@ test("diff shell: negative controls trip the pin named beside them", () => {
   caught(
     swap(
       surface,
-      "if (data && data.filePath !== filePath) return shell(landing(null, true));",
-      "if (data && data.filePath !== filePath) return null;",
+      "if (retainedOther) return shell(landing(null, true));",
+      "if (retainedOther) return null;",
     ),
     image,
     UNSHELLED,
@@ -701,8 +745,8 @@ test("diff shell: negative controls trip the pin named beside them", () => {
   caught(
     swap(
       surface,
-      "  useReportPaneSettled(\n    !(isPending && !isPaused) &&",
-      "  if (isPaused) return shell(null);\n  useReportPaneSettled(\n    !(isPending && !isPaused) &&",
+      "  useReportPaneSettled(!(isPending && !isPaused) &&",
+      "  if (isPaused) return shell(null);\n  useReportPaneSettled(!(isPending && !isPaused) &&",
     ),
     image,
     "DiffContent returns at line",
@@ -721,11 +765,33 @@ test("diff shell: negative controls trip the pin named beside them", () => {
   caught(
     swap(
       surface,
-      "if (data && data.filePath !== filePath) return shell(landing(null, true));",
-      "if (data && data.filePath !== filePath) return shell(landing(null));",
+      "if (retainedOther) return shell(landing(null, true));",
+      "if (retainedOther) return shell(landing(null));",
     ),
     image,
     "the stale-path body is busy",
+  );
+  // The stale-path guard keyed on the path alone again: a retained
+  // whitespace-only answer would paint.
+  caught(
+    swap(
+      surface,
+      "(data.filePath !== filePath || modeStale);",
+      "data.filePath !== filePath;",
+    ),
+    image,
+    "the stale-path guard covers another file's and another mode's answer",
+  );
+  // The settle report keyed on the path alone: a retained whitespace-only
+  // answer would report settled while its arm is blank.
+  caught(
+    swap(
+      surface,
+      "!(isPending && !isPaused) && !retainedOther);",
+      "!(isPending && !isPaused) &&\n    !(data !== undefined && data.filePath !== filePath));",
+    ),
+    image,
+    "the settle report waits out a retained answer",
   );
   caught(
     swap(surface, ": landing(null, true),", ": landing(null),"),
@@ -789,7 +855,7 @@ test("diff shell: negative controls trip the pin named beside them", () => {
   caught(
     swap(
       surface,
-      "armRescueRef.current = held\n      ? (armLandingRef.current ?? controlsRef.current)\n      : null;",
+      "armRescueRef.current =\n      held || lost ? (armLandingRef.current ?? controlsRef.current) : null;",
       "armRescueRef.current = armLandingRef.current ?? controlsRef.current;",
     ),
     image,
@@ -799,8 +865,8 @@ test("diff shell: negative controls trip the pin named beside them", () => {
   caught(
     swap(
       surface,
-      "      ? (armLandingRef.current ?? controlsRef.current)\n",
-      "      ? armLandingRef.current\n",
+      "held || lost ? (armLandingRef.current ?? controlsRef.current) : null;",
+      "held || lost ? armLandingRef.current : null;",
     ),
     image,
     "the toolbar rescue derives from the held record",
@@ -830,7 +896,7 @@ test("diff shell: negative controls trip the pin named beside them", () => {
       `  useFocusOnControlsSwap(showsToolbar, armRescueRef);\n  useLayoutEffect(() => {\n${HELD_READ}`,
     ),
     image,
-    "the held-focus gate is declared ahead of both swap rescues",
+    "the held-focus gate is declared ahead of every swap rescue",
   );
   caught(
     swap(
@@ -896,7 +962,7 @@ test("diff shell: negative controls trip the pin named beside them", () => {
       '<div className="min-h-0 flex-1 overflow-auto">',
     ),
     image,
-    "five capture nodes carry captureHeldRef",
+    "seven capture nodes carry captureHeldRef",
   );
   // The merged ref dropping the capture's cleanup, or its stable identity.
   caught(
@@ -932,7 +998,7 @@ test("diff shell: negative controls trip the pin named beside them", () => {
     image,
     "the held record is consumed after its one read",
   );
-  // A capture ref moved to another node: the count holds at five, the
+  // A capture ref moved to another node: the count holds at six, the
   // placement trips.
   const unref = (raw, from) =>
     swap(raw, from, from.replace(" ref={captureHeldRef}", ""));
@@ -942,7 +1008,7 @@ test("diff shell: negative controls trip the pin named beside them", () => {
       '<span className="contents" ref={captureHeldRef}>\n            <MarkdownDocPreview',
     ),
     image,
-    "five capture nodes carry captureHeldRef",
+    "seven capture nodes carry captureHeldRef",
   );
   caught(
     swap(
@@ -991,7 +1057,28 @@ test("diff shell: negative controls trip the pin named beside them", () => {
       '<span aria-hidden ref={captureHeldRef} className="hidden shrink-0 @2xl/diff-pane:inline">',
     ),
     image,
-    "the language picker and mode toggle render inside a capture node",
+    "the language picker renders inside a capture node",
+  );
+  caught(
+    swap(
+      unref(
+        surface,
+        '<span className="contents" ref={captureHeldRef}>\n            <DiffOptionsSheet',
+      ),
+      '<span aria-hidden className="hidden shrink-0 @2xl/diff-pane:inline">',
+      '<span aria-hidden ref={captureHeldRef} className="hidden shrink-0 @2xl/diff-pane:inline">',
+    ),
+    image,
+    "the options sheet renders inside its own capture node, mounted across the whitespace arms",
+  );
+  caught(
+    swap(
+      surface,
+      "{!previewOn && (showsToolbar || whitespaceOnly || modeStale) && (",
+      "{!previewOn && (showsToolbar || whitespaceOnly) && (",
+    ),
+    image,
+    "the options sheet renders inside its own capture node, mounted across the whitespace arms",
   );
   // The record written from outside its two writers, by any right-hand side.
   caught(
@@ -1028,6 +1115,11 @@ test("diff shell: negative controls trip the pin named beside them", () => {
     ["image", "        </div>,\n        notice,\n", "        </div>,\n"],
     [
       "binary placeholder",
+      `      )${NOTICE_TAIL}  // Ahead of the empty and header-only arms`,
+      "      ),\n    );\n  }\n  // Ahead of the empty and header-only arms",
+    ],
+    [
+      "whitespace-only",
       `      )${NOTICE_TAIL}  if (emptyDiff)`,
       "      ),\n    );\n  }\n  if (emptyDiff)",
     ],
@@ -1079,7 +1171,7 @@ test("diff shell: negative controls trip the pin named beside them", () => {
       image,
       `the ${arm} arm passes the shell no notice`,
     );
-  // A ninth arm the pins above don't name.
+  // An eleventh arm the pins above don't name.
   caught(
     swap(
       surface,
@@ -1087,7 +1179,49 @@ test("diff shell: negative controls trip the pin named beside them", () => {
       "  if (narrowPane) return shell(null);\n  if (emptyDiff) {\n",
     ),
     image,
-    "every DiffContent return is one of the eight named arms",
+    "every DiffContent return is one of the ten named arms",
+  );
+  // The typechange arm returning outside the shell, or dropping its notice.
+  caught(
+    swap(
+      surface,
+      '      return shell(\n        <div\n          key="arm-typechange"',
+      '      return (\n        <div\n          key="arm-typechange"',
+    ),
+    image,
+    UNSHELLED,
+  );
+  caught(
+    swap(
+      surface,
+      "[textHalf, band]}\n        </div>,\n        notice,\n",
+      "[textHalf, band]}\n        </div>,\n",
+    ),
+    image,
+    "the typechange arm passes the notice to the shell",
+  );
+  // A third scroller capture, or the typechange scroller's moved to its band.
+  caught(
+    swap(
+      surface,
+      '<InfoNote className="shrink-0">',
+      '<InfoNote ref={scrollerCaptureRef} className="shrink-0">',
+    ),
+    image,
+    "seven capture nodes carry captureHeldRef",
+  );
+  caught(
+    swap(
+      swap(
+        surface,
+        '          key="arm-typechange"\n          ref={scrollerCaptureRef}\n',
+        '          key="arm-typechange"\n',
+      ),
+      '          key="band"\n',
+      '          key="band"\n          ref={scrollerCaptureRef}\n',
+    ),
+    image,
+    "the typechange scroller is a capture node",
   );
   // Fail closed on a component the scan can't find.
   caught(
@@ -1138,10 +1272,11 @@ test("diff shell: the shell and the lazy fallback root on one shared class", () 
   );
 });
 
-/** What the binary arm's `<BinaryFileSummary>` must be handed: the placeholder
+/** What each of the binary arm's two `<BinaryFileSummary>` tags (the
+ *  typechange band's and the placeholder's) must be handed: the placeholder
  *  flag as `held` (no lookup on another read's ids), the working-tree side
  *  from the image revs, the surface's anchor commit, and a mount only with a
- *  repo. */
+ *  repo. Only the band's is the band variant, which never offers actions. */
 function binaryArmViolations(surfaceRaw) {
   const masked = maskNonCode(surfaceRaw, true);
   const at = masked.indexOf("if (data.isBinary) {");
@@ -1149,32 +1284,59 @@ function binaryArmViolations(surfaceRaw) {
   const open = masked.indexOf("{", at);
   const close = matchBrace(masked, open);
   const tags = [...masked.slice(open, close).matchAll(/<BinaryFileSummary\b/g)];
-  if (tags.length !== 1 || masked.split("<BinaryFileSummary").length !== 2)
-    return ["the binary arm renders the file's one BinaryFileSummary"];
-  const from = open + tags[0].index;
-  const end = masked.indexOf("/>", from);
-  const attrs = flat(surfaceRaw.slice(from, end));
+  if (tags.length !== 2 || masked.split("<BinaryFileSummary").length !== 3)
+    return ["the binary arm renders the file's two BinaryFileSummary tags"];
+  const guard = /\bif\s*\(\s*halves\s*!==\s*null\s*\)\s*\{/.exec(
+    masked.slice(open, close),
+  );
+  const armOpen =
+    guard === null ? -1 : open + guard.index + guard[0].length - 1;
+  const armClose = armOpen < 0 ? -1 : matchBrace(masked, armOpen);
+  if (armClose < 0) return ["the typechange arm is not found"];
   const problems = [];
   const need = (ok, what) => {
     if (!ok) problems.push(what);
   };
-  need(
-    attrs.includes("held={dataIsPlaceholder===true}"),
-    "held is the placeholder flag",
+  const inBand = tags.map(
+    (tag) => open + tag.index > armOpen && open + tag.index < armClose,
   );
   need(
-    attrs.includes("worktreeNewSide={imageRevs?.new===null}"),
-    "worktreeNewSide reads the image revs' new side",
+    inBand.filter(Boolean).length === 1,
+    "one summary is the typechange band's, the other the placeholder's",
   );
-  need(
-    attrs.includes("anchorCommit={anchorCommit}"),
-    "anchorCommit passes through",
-  );
-  need(
-    flat(surfaceRaw.slice(open, from)).endsWith("repoPath!==undefined?(") &&
-      attrs.includes("repoPath={repoPath}"),
-    "the summary mounts only with a repo path",
-  );
+  for (const [i, tag] of tags.entries()) {
+    const from = open + tag.index;
+    const end = masked.indexOf("/>", from);
+    const attrs = flat(surfaceRaw.slice(from, end));
+    need(
+      attrs.includes("held={dataIsPlaceholder===true}"),
+      "held is the placeholder flag",
+    );
+    need(
+      attrs.includes("worktreeNewSide={imageRevs?.new===null}"),
+      "worktreeNewSide reads the image revs' new side",
+    );
+    need(
+      attrs.includes("anchorCommit={anchorCommit}"),
+      "anchorCommit passes through",
+    );
+    need(
+      flat(surfaceRaw.slice(open, from)).endsWith("repoPath!==undefined?(") &&
+        attrs.includes("repoPath={repoPath}"),
+      "the summary mounts only with a repo path",
+    );
+    if (inBand[i])
+      need(
+        attrs.includes('variant="band"'),
+        "the band's summary is the band variant",
+      );
+    // Any variant expression could evaluate to the band's.
+    else
+      need(
+        !attrs.includes("variant="),
+        "the placeholder's summary carries no variant",
+      );
+  }
   return problems;
 }
 
@@ -1200,6 +1362,33 @@ test("diff shell: the binary arm wires BinaryFileSummary's gates", () => {
       "the summary mounts only with a repo path",
       "repoPath !== undefined ? (\n              <BinaryFileSummary",
       "(\n              <BinaryFileSummary",
+    ],
+    // The anchors above hit the band's tag first; the placeholder's is
+    // checked on its own.
+    [
+      "held is the placeholder flag",
+      "                held={dataIsPlaceholder === true}\n              />",
+      "              />",
+    ],
+    [
+      "the band's summary is the band variant",
+      '              variant="band"\n',
+      "",
+    ],
+    [
+      "the placeholder's summary carries no variant",
+      "                held={dataIsPlaceholder === true}\n              />",
+      '                held={dataIsPlaceholder === true}\n                variant="band"\n              />',
+    ],
+    [
+      "the binary arm renders the file's two BinaryFileSummary tags",
+      "{TYPECHANGE_BAND_LABEL[halves.binaryEnd]}",
+      "{TYPECHANGE_BAND_LABEL[halves.binaryEnd]}<BinaryFileSummary />",
+    ],
+    [
+      "the binary arm renders the file's two BinaryFileSummary tags",
+      "function HeaderOnlyDetail(",
+      "const extra = <BinaryFileSummary />;\nfunction HeaderOnlyDetail(",
     ],
   ]) {
     const got = binaryArmViolations(swap(from, to));
@@ -1395,111 +1584,6 @@ test("pull request hosts hand every binary-size hop an anchor commit", () => {
     ],
   ]) {
     const got = prAnchorViolations(mutate(file, from, to));
-    assert.ok(
-      got.some((p) => p.includes(want)),
-      `expected "${want}", got ${JSON.stringify(got)}`,
-    );
-  }
-});
-
-const FEATURES = "src/features";
-const HISTORY_COMMIT = "src/features/history/CommitDetailView.tsx";
-/** Every file rendering `<CommitComments>`, and how many times. The prop
- *  defaults to false, so a host that omits `selectedBinary` drops a binary
- *  file's anchored comments from the fallback group; a new host must land
- *  here. */
-const COMMIT_COMMENTS_HOSTS = { [PR_COMMIT]: 1, [HISTORY_COMMIT]: 1 };
-
-/** Each `<CommitComments>` must derive `selectedBinary`, never a literal. */
-function selectedBinaryViolations(files) {
-  const problems = [];
-  const seen = {};
-  for (const { path, raw } of files) {
-    const masked = maskNonCode(raw, path.endsWith(".tsx"));
-    for (const m of masked.matchAll(/<CommitComments\b/g)) {
-      seen[path] = (seen[path] ?? 0) + 1;
-      const where = `${path}:${lineOf(raw, m.index)} <CommitComments>`;
-      const end = tagEnd(masked, m.index);
-      const attr = /(?<![\w$.-])selectedBinary\s*=\s*\{/.exec(
-        end < 0 ? "" : masked.slice(m.index, end),
-      );
-      if (attr === null) {
-        problems.push(`${where} passes no selectedBinary`);
-        continue;
-      }
-      const open = m.index + attr.index + attr[0].length - 1;
-      const value = flat(raw.slice(open + 1, matchBrace(masked, open)));
-      if (["", "false", "true", "undefined", "null"].includes(value))
-        problems.push(`${where} passes a constant selectedBinary`);
-    }
-  }
-  const paths = new Set([
-    ...Object.keys(seen),
-    ...Object.keys(COMMIT_COMMENTS_HOSTS),
-  ]);
-  for (const path of paths) {
-    const want = COMMIT_COMMENTS_HOSTS[path] ?? 0;
-    if ((seen[path] ?? 0) !== want)
-      problems.push(
-        `${path} renders <CommitComments> ${seen[path] ?? 0}x, not ${want}x`,
-      );
-  }
-  return problems;
-}
-
-// Contract: catches `<CommitComments` tags by name under src/features (counted
-// per file) and a missing or literal `selectedBinary`. Out of reach: a spread
-// carrying the prop, an aliased or namespaced import of CommitComments.
-test("commit comment hosts derive selectedBinary for the shown file", () => {
-  const files = [...sourceFiles(join(ROOT, FEATURES))].map((full) => ({
-    path: relative(ROOT, full).replace(/\\/g, "/"),
-    raw: readFileSync(full, "utf8").replace(/\r\n/g, "\n"),
-  }));
-  assert.deepEqual(selectedBinaryViolations(files), []);
-  const mutate = (file, from, to) =>
-    files.map((f) => {
-      if (f.path !== file) return f;
-      assert.equal(f.raw.split(from).length, 2, `control anchor: ${from}`);
-      return { ...f, raw: f.raw.replace(from, () => to) };
-    });
-  // Negative controls: each host's attribute dropped or made constant, a new
-  // host in a listed file, and a new host in an unlisted one.
-  const prValue =
-    'selectedBinary={sectionIsBinary(\n                        sections.get(effectivePath ?? "") ?? "",\n                      )}';
-  const historyValue =
-    "selectedBinary={\n            !shownDiff.isPlaceholderData && shownDiff.data?.isBinary === true\n          }";
-  const newHost =
-    'function NewHost() {\n  return <CommitComments repoPath="x" />;\n}\n\n';
-  for (const [file, from, to, want] of [
-    [PR_COMMIT, prValue, "", "passes no selectedBinary"],
-    [HISTORY_COMMIT, historyValue, "", "passes no selectedBinary"],
-    [
-      HISTORY_COMMIT,
-      historyValue,
-      "selectedBinary={false}",
-      "passes a constant selectedBinary",
-    ],
-    [
-      PR_COMMIT,
-      "export function PrCommitDetail(",
-      `${newHost}export function PrCommitDetail(`,
-      `${PR_COMMIT} renders <CommitComments> 2x, not 1x`,
-    ],
-  ]) {
-    const got = selectedBinaryViolations(mutate(file, from, to));
-    assert.ok(
-      got.some((p) => p.includes(want)),
-      `expected "${want}", got ${JSON.stringify(got)}`,
-    );
-  }
-  const unlisted = files.map((f) =>
-    f.path === PR_PARTS ? { ...f, raw: `${f.raw}\n${newHost}` } : f,
-  );
-  for (const want of [
-    `${PR_PARTS} renders <CommitComments> 1x, not 0x`,
-    "passes no selectedBinary",
-  ]) {
-    const got = selectedBinaryViolations(unlisted);
     assert.ok(
       got.some((p) => p.includes(want)),
       `expected "${want}", got ${JSON.stringify(got)}`,

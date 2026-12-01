@@ -547,6 +547,38 @@ const focusableHeldRender = ({ source }, file) => {
 const RAW_COPY_ICON_BUTTON_RE =
   /<(button|Button)\b(?:=>|[^>=]|=(?!>))*>\s*(?:\{\s*\}\s*)*<CopyIcon\b(?:=>|[^>=]|=(?!>))*\/>\s*(?:\{\s*\}\s*)*<\/\1>/g;
 
+// Raw clipboard access: navigator.clipboard, any `execCommand(` whose first
+// argument is not the literal "insertText" or "delete", a clipboard-manager
+// plugin import (subpaths included), clipboardData.setData, and the plugin's raw
+// IPC command. Out of reach (zero today): navigator or clipboardData reached
+// through an alias, a cast, a destructure or a bracket key; clipboardData.items;
+// execCommand reached through a bracket key, .call, .apply or .bind; a plugin
+// specifier or IPC command built at runtime. This rule scans strings, so a
+// string that only names one of these is flagged too.
+const RAW_CLIPBOARD_RE =
+  /\bnavigator\s*[?!]?\s*\.\s*clipboard\b|\bexecCommand\s*(?:\?\.\s*|!\s*)?\((?!\s*["'`](?:insertText|delete)["'`]\s*[,)])|["'`]@tauri-apps\/plugin-clipboard-manager(?=["'`/])|\bclipboardData\s*[?!]?\s*\.\s*setData\b|plugin:clipboard-manager\|/g;
+
+// A hand-rolled InfoNote: one quoted class literal holding `border-b` and
+// `bg-muted/40` (any order, neither variant-prefixed) within PAIR_GAP of the
+// identifier `InfoIcon`, either order. Missed by design: the tokens split across
+// literals or built by interpolation or a far const, `border-y`/`border-b-2`, a
+// non-InfoIcon glyph (aliased import, Phosphor's bare `Info`, a Record lookup),
+// and a literal whose span is cut by a prose apostrophe inside the window.
+const infoStripToken = (s) => `(?<![\\w:-])${escapeRe(s)}(?![\\w/-])`;
+const INFO_STRIP_LITERAL = ['"', "'", "`"]
+  .map(
+    (q) =>
+      `${q}(?=(?:(?!${q}).)*?${infoStripToken("border-b")})` +
+      `(?=(?:(?!${q}).)*?${infoStripToken("bg-muted/40")})(?:(?!${q}).)*${q}`,
+  )
+  .join("|");
+const INFO_STRIP_ICON = "(?<![\\w-])InfoIcon(?![\\w-])";
+const INFO_STRIP_RE = new RegExp(
+  `(?:${INFO_STRIP_LITERAL})[\\s\\S]{0,${PAIR_GAP}}?${INFO_STRIP_ICON}` +
+    `|${INFO_STRIP_ICON}[\\s\\S]{0,${PAIR_GAP}}?(?:${INFO_STRIP_LITERAL})`,
+  "g",
+);
+
 // A local DEFINITION of the change-kind badge table — the `const KIND_BADGE`
 // binding, not a read of the shared one (an import names it without `const`).
 // Matched per line: nothing wraps between the keyword and the name. A table
@@ -3412,6 +3444,105 @@ const preparingSlotHide = ({ source }, file) => {
 const UNASSOCIATED_LABEL_RE =
   /<Label(?![^>]*\b(?:htmlFor|id)\s*=)(?:\s[^>]*)?\/?>/g;
 
+// A `<RadioGroup>` that names nothing, or a spelling that hides the group from
+// the scan. The open tag's attributes are walked one by one over the joined
+// view, so a `>` inside a braced or quoted value is read through and
+// `data-aria-label` is its own attribute. A name counts only as a top-level
+// `aria-label` / `aria-labelledby` whose value isn't blank: a non-empty string,
+// or an expression other than `undefined`, `null` or an empty literal. A
+// spread may override any name spelled before it, so only a name after the last
+// spread counts. Fails CLOSED on a value or token the walk can't read, on an
+// import that renames the group (`RadioGroup as X`), and on a member tag
+// (`<UI.RadioGroup>`). Out of reach: an alias made outside an import
+// (`const G = RadioGroup`), and an expression that is blank only at runtime.
+const RADIO_GROUP_TAG_RE = /<RadioGroup\b/g;
+const RADIO_GROUP_RENAMED_RE =
+  /\b(?:import|export)\s+(?:type\s+)?\{[^}]*\bRadioGroup\s+as\s/g;
+const RADIO_GROUP_MEMBER_TAG_RE = /<[\w$.]+\.RadioGroup\b/g;
+const RADIO_GROUP_NAME_ATTRS = new Set(["aria-label", "aria-labelledby"]);
+
+/** End index (exclusive) of the JSX attribute value starting at `i`, or -1
+ *  when it can't be read: a quoted string, or a brace-balanced expression
+ *  whose own string and template literals are skipped. */
+function jsxValueEnd(text, i) {
+  const open = text[i];
+  if (open === '"' || open === "'") {
+    const close = text.indexOf(open, i + 1);
+    return close < 0 ? -1 : close + 1;
+  }
+  if (open !== "{") return -1;
+  let depth = 0;
+  for (let j = i; j < text.length; j++) {
+    const c = text[j];
+    if (c === '"' || c === "'" || c === "`") {
+      for (j++; j < text.length && text[j] !== c; j++)
+        if (text[j] === "\\") j++;
+      if (j >= text.length) return -1;
+    } else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return j + 1;
+  }
+  return -1;
+}
+
+/** A name value that names nothing: a blank string, or an expression that is
+ *  empty, `undefined`, `null` or a blank string literal. */
+function blankJsxName(value) {
+  const inner = value.startsWith("{") ? value.slice(1, -1).trim() : value;
+  if (inner === "" || inner === "undefined" || inner === "null") return true;
+  return /^(["'`])\s*\1$/.test(inner);
+}
+
+/** Whether the `<RadioGroup` open tag whose attributes start at `i` carries a
+ *  readable, non-blank name. As in JSX, a later attribute or spread overrides an
+ *  earlier one; anything the walk can't read answers false. */
+function radioGroupTagNamed(text, i) {
+  const names = new Map();
+  for (;;) {
+    while (/\s/.test(text[i] ?? "")) i++;
+    if (i >= text.length) return false;
+    if (text[i] === ">" || text.startsWith("/>", i))
+      return [...names.values()].some(Boolean);
+    // An empty pair is a JSX comment stripComments blanked; a spread may
+    // carry blank names, so it voids every name before it.
+    if (text[i] === "{") {
+      const end = jsxValueEnd(text, i);
+      const inner = end < 0 ? null : text.slice(i + 1, end - 1).trim();
+      if (inner === null || (inner !== "" && !inner.startsWith("...")))
+        return false;
+      if (inner !== "") names.clear();
+      i = end;
+      continue;
+    }
+    const attr = /^[A-Za-z_$][\w$:.-]*/.exec(text.slice(i))?.[0];
+    if (!attr) return false;
+    i += attr.length;
+    while (/\s/.test(text[i] ?? "")) i++;
+    if (text[i] !== "=") {
+      if (RADIO_GROUP_NAME_ATTRS.has(attr)) names.set(attr, false);
+      continue;
+    }
+    i++;
+    while (/\s/.test(text[i] ?? "")) i++;
+    const end = jsxValueEnd(text, i);
+    if (end < 0) return false;
+    if (RADIO_GROUP_NAME_ATTRS.has(attr))
+      names.set(attr, !blankJsxName(text.slice(i, end)));
+    i = end;
+  }
+}
+
+/** Scanner: unnamed `<RadioGroup>` tags, plus renamed imports and member tags
+ *  of the group, each on the line it starts. */
+const unnamedRadioGroups = ({ text, starts }) => {
+  const hits = new Set();
+  for (const m of text.matchAll(RADIO_GROUP_TAG_RE))
+    if (!radioGroupTagNamed(text, m.index + m[0].length))
+      hits.add(lineAt(starts, m.index));
+  for (const re of [RADIO_GROUP_RENAMED_RE, RADIO_GROUP_MEMBER_TAG_RE])
+    for (const m of text.matchAll(re)) hits.add(lineAt(starts, m.index));
+  return [...hits].sort((a, b) => a - b);
+};
+
 // A key-dispatch path that compares a live event against a user binding and
 // swallows the key, in a file missing any predicate of the canonical clause.
 // ALL THREE are required because each covers a different escape: the two target
@@ -3423,11 +3554,106 @@ const UNASSOCIATED_LABEL_RE =
 // right path — so it can report a file that guards one handler and not the one
 // added next to it. It is a ratchet, not a proof: its job is to make a NEW
 // dispatch path stop a reader at the allowlist rather than merge unnoticed.
-const EVENT_TO_BINDING_RE = /\beventToBinding\s*\(/;
+// A call compared directly to a string literal that is the WHOLE other operand
+// (`eventToBinding(e) === "x"`, either side, ==/!=/===/!==) tests a hardcoded
+// chord, never a user binding, so it is no dispatcher line. The literal is
+// bounded: after the call, by line end, `)`, `&&`, `||`, `?` (never `?.`), `:`,
+// `;`, `,`, `}` or `]`; before it, by line start, `(`, `!`, `&&`, `||`, `?`, `:`, `,`,
+// `=`, `{` or `return`. A literal that ends its line holds only when the next
+// non-blank line starts with an after-boundary, and one that starts its line
+// only when the previous non-blank line ends with a before-boundary (a file
+// edge counts). A literal joined to more (`=== "mod+" + key`, on one line or
+// across a wrap) counts, as does any other use of the call (a variable or
+// lookup compare, a stored result, a call whose parens leave the line).
+const EVENT_TO_BINDING_RE = /\beventToBinding\s*\(/g;
+const LITERAL_AFTER_RE =
+  /^\s*[!=]==?\s*(?:"[^"]*"|'[^']*')\s*(?:$|[):;,}\]]|\?(?!\.)|&&|\|\|)/;
+const LITERAL_AFTER_EOL_RE = /^\s*[!=]==?\s*(?:"[^"]*"|'[^']*')\s*$/;
+const STARTS_AFTER_BOUNDARY_RE = /^\s*(?:[):;,}\]]|\?(?!\.)|&&|\|\|)/;
+const LITERAL_BEFORE_RE =
+  /(?:^|[(!?:,={]|&&|\|\||\breturn)\s*(?:"[^"]*"|'[^']*')\s*[!=]==?\s*$/;
+const LITERAL_BEFORE_BOL_RE = /^\s*(?:"[^"]*"|'[^']*')\s*[!=]==?\s*$/;
+const ENDS_BEFORE_BOUNDARY_RE = /(?:[(!?:,={]|&&|\|\||\breturn)\s*$/;
+
+/** Whether one comment-stripped line uses `eventToBinding(` other than in a
+ *  direct comparison to a string literal. `prev` / `next` are the nearest
+ *  non-blank lines around it, or null at a file edge. */
+function dispatchesBinding(line, prev = null, next = null) {
+  for (const m of line.matchAll(EVENT_TO_BINDING_RE)) {
+    let depth = 0;
+    let close = -1;
+    for (let i = m.index + m[0].length - 1; i < line.length; i++) {
+      if (line[i] === "(") depth++;
+      else if (line[i] === ")" && --depth === 0) {
+        close = i;
+        break;
+      }
+    }
+    if (close < 0) return true;
+    const after = line.slice(close + 1);
+    const before = line.slice(0, m.index);
+    const literal =
+      (LITERAL_AFTER_RE.test(after) &&
+        (!LITERAL_AFTER_EOL_RE.test(after) ||
+          next === null ||
+          STARTS_AFTER_BOUNDARY_RE.test(next))) ||
+      (LITERAL_BEFORE_RE.test(before) &&
+        (!LITERAL_BEFORE_BOL_RE.test(before) ||
+          prev === null ||
+          ENDS_BEFORE_BOUNDARY_RE.test(prev)));
+    if (!literal) return true;
+  }
+  return false;
+}
+
+/** The nearest non-blank line from `i` stepping by `step`, or null. */
+function nonBlankFrom(lines, i, step) {
+  for (let j = i; j >= 0 && j < lines.length; j += step)
+    if (lines[j].trim() !== "") return lines[j];
+  return null;
+}
+
+/** Scanner: every line that uses `eventToBinding(` as a binding dispatch. */
+const bindingDispatchLines = ({ lines }) =>
+  lines.flatMap((line, i) =>
+    dispatchesBinding(
+      line,
+      nonBlankFrom(lines, i - 1, -1),
+      nonBlankFrom(lines, i + 1, 1),
+    )
+      ? [i + 1]
+      : [],
+  );
 const PREVENT_DEFAULT_RE = /\.preventDefault\s*\(/;
 const EDITABLE_GUARD_RE = /\bisEditableTarget\s*\(/;
 const TYPEAHEAD_GUARD_RE = /\bisTypeaheadTarget\s*\(/;
 const TYPEAHEAD_KEY_RE = /\bisTypeaheadKey\s*\(/;
+
+// A submit chord tested as "either platform flag plus Enter", either operand
+// order: it also fires on Ctrl+Shift+Enter (a bound chord) and any other
+// modifier added on top. Matched over the normalized text, so a wrapped
+// condition still counts.
+const MOD_FLAG = String.raw`[\w$]+\??\.(?:ctrlKey|metaKey)`;
+const EITHER_MOD = String.raw`\(\s*${MOD_FLAG}\s*\|\|\s*${MOD_FLAG}\s*\)`;
+const ENTER_KEY = String.raw`[\w$]+\??\.(?:key|code)\s*===?\s*["']Enter["']`;
+const LOOSE_SUBMIT_CHORD_RE = new RegExp(
+  String.raw`${EITHER_MOD}\s*&&\s*${ENTER_KEY}|${ENTER_KEY}\s*&&\s*${EITHER_MOD}`,
+  "g",
+);
+
+// A member read of an ACTIONS row's `defaultBinding` (`.x`, `?.x`, the dot
+// wrapped onto either line), which skips the per-platform default. A spread
+// (`...defaultBinding`) is no member read; strings are scanned as written.
+const RAW_DEFAULT_BINDING_RE = /(?<!\.\.)\.\s*defaultBinding(?![\w$])/g;
+
+// A horizontal-arrow key handler: `ArrowLeft`/`ArrowRight` named as a key (a
+// quoted string or an object key, never an `…Icon` import) in a file that
+// consumes an event, with no chord test anywhere in the file. Coarse per file,
+// like `unguarded-binding-dispatcher`: a ratchet, not a proof.
+const ARROW_KEY_NAME_RE =
+  /["'`]Arrow(?:Left|Right)["'`]|\bArrow(?:Left|Right)\s*:/;
+const CONSUMES_EVENT_RE = /\.(?:preventDefault|stopPropagation)\s*\(/;
+const CHORD_TEST_RE = /\b(?:hasChordModifier|eventToBinding)\s*\(/;
 
 // A generator dialog that stays mounted across its own close: a one-shot AI
 // generator hook, in a file that also seeds on open. Both halves are needed —
@@ -5336,7 +5562,7 @@ export const CHECKS = [
     // form (a hardcoded platform modifier), and a wrapped pair must not read as
     // clean either.
     scan: perLine(/\b(?:ctrlKey|metaKey)\b/),
-    // FROZEN: the mod+Enter submit policy files (PR #202), the three MULTI-SELECT
+    // FROZEN: the markdown editor's formatting keys, the three MULTI-SELECT
     // modifier readers (the file row, HistoryPanel's commit list, and the
     // Projects selection module shared by the board and table layouts — each
     // answers "did the pointer hold mod or Shift", which is a property of the
@@ -5351,24 +5577,10 @@ export const CHECKS = [
       // only on an unmodified press — every modifier excluded symmetrically,
       // not a platform-modifier read the registry could own.
       "src/features/activity/ActivityDock.tsx",
-      "src/features/conversations/CommentComposer.tsx",
-      "src/features/conversations/CommentEditor.tsx",
-      "src/features/conversations/EditTitleBodyDialog.tsx",
       "src/features/diff/DiffViewer.tsx",
-      "src/features/discussions/DiscussionView.tsx",
       "src/features/history/HistoryPanel.tsx",
-      "src/features/plan/PlanView.tsx",
-      "src/features/projects/BoardAddDialogs.tsx",
-      "src/features/projects/BoardBulkFieldsDialog.tsx",
-      "src/features/projects/BoardDraftEditDialog.tsx",
       "src/features/projects/board-selection.ts",
-      "src/features/pulls/CommitComments.tsx",
-      "src/features/pulls/CreateLocalPrDialog.tsx",
-      "src/features/pulls/CreatePrDialog.tsx",
-      "src/features/pulls/ReviewComposer.tsx",
-      "src/features/pulls/ReviewThreads.tsx",
       "src/features/repository/FileRow.tsx",
-      "src/features/research/ResearchView.tsx",
       // tabAdvances excludes every modified Tab symmetrically — not a
       // platform-modifier read, so isMac derivation would be wrong here.
       "src/lib/list-keyboard-nav.ts",
@@ -5376,6 +5588,9 @@ export const CHECKS = [
       // Enter/Space press?" — every modifier excluded symmetrically, not a
       // platform-modifier read the registry could own.
       "src/lib/use-disabled-reason.ts",
+      // Synthetic wheel/keyboard events whose modifier flags are the input
+      // under test, not a platform-modifier read the registry could own.
+      "src/test/zoom-controller.test.ts",
     ],
     message:
       "derive the platform modifier via the hotkeys helpers (formatBinding/isMac) — new hand-rolled ctrl/meta checks need an allowlist entry with rationale",
@@ -5543,14 +5758,15 @@ export const CHECKS = [
       // And the open list's order-freeze seed on the rows' first arrival,
       // idempotent behind its no-snapshot-yet gate.
       "src/features/repository/BranchSwitcher.tsx",
-      // Registers the open dialog with the native-menu gate; add/remove pair.
-      "src/lib/hotkeys/modal-gate.ts",
       // Scroll/resize-close listeners for the open hovercard; add/remove pair,
       // and re-subscribing after an Activity re-show is the wanted behavior.
       "src/features/repository/insights/DependenciesCard.tsx",
       // Same class: the blame gutter's scroll-close listener for its open
       // hovercard — add/remove pair, idempotent to re-subscribe.
       "src/features/history/BlameDialog.tsx",
+      // Close-side teardown only: answers its own prompt and clears a ref when
+      // `open` is false; a repeat is a no-op and nothing runs while open.
+      "src/features/pulls/SubmitReviewDialog.tsx",
     ],
     message:
       "an open-transition reset must ride useSeedOnOpen (src/lib/use-seed-on-open.ts) — a hidden <Activity> tab re-mounts its effects on show, so a bare `useEffect(() => { if (open) seed(); }, [open])` re-fires and wipes the user's draft; a data-arrival or otherwise idempotent seed needs an allowlist entry with rationale",
@@ -5574,11 +5790,117 @@ export const CHECKS = [
       // The shared title+description EDIT dialog: an edit re-saves the same
       // entity rather than creating a second one, so by owner decision its
       // Generate (in each host's `bodyActions`, mirrored by the chord through
-      // `generateDisabled`) stays live during the save.
+      // `generateDisabled`) stays live during the save. A host holds it only
+      // while that save is uploading images, whose partial outcome re-seeds
+      // the description.
       "src/features/conversations/EditTitleBodyDialog.tsx",
     ],
     message:
-      "a dialog's generate chord holds while its own form submits — add `!isSubmitting` (read via `useSelector(form.store, (s) => s.isSubmitting)`) as an `&&` conjunct of the chord's `enabled` and hold the visible Generate with a reason (DisabledReasonButton): the draft has already been sent, and its settle closes the dialog holding it; a surface whose submit can't strand a revision needs an allowlist entry with rationale",
+      "a dialog's generate chord holds while its own form submits — add `!isSubmitting` (read via `useSelector(form.store, (s) => s.isSubmitting)`, or in a create dialog that adopts the hook bound to `useDraftCreateHold(...).running`) as an `&&` conjunct of the chord's `enabled` and hold the visible Generate with a reason (DisabledReasonButton): the draft has already been sent, and its settle closes the dialog holding it; a surface whose submit can't strand a revision needs an allowlist entry with rationale. The scan reads only the `!isSubmitting` conjunct, never what it is bound to; draft-create-hold reports a dialog that calls `useDraftCreateHold(` and still reads form-core's own flag by name, but a flag reached through an alias or an import passes both",
+  },
+  {
+    // A form-core form keeps ONE submit flag, which a reseed clears and an older
+    // draft's settle clears again under a newer draft's create, so a create
+    // dialog that reseeds holds through the per-draft hook. Membership is read on
+    // ts-mask's masked text, so a comment or string can neither make nor unmake
+    // a member; a file the mask can't lex throws rather than passing unread.
+    name: "draft-create-hold",
+    appliesTo: (file) => file.endsWith(".tsx") && notVendoredUi(file),
+    scan: ({ source }, file) => {
+      let masked;
+      try {
+        masked = maskNonCode(source, true);
+      } catch (e) {
+        if (e instanceof ScanError)
+          throw new Error(
+            `draft-create-hold: cannot lex ${file ?? "<input>"}: ${e.message}`,
+          );
+        throw e;
+      }
+      // A hook caller's hold is `running`, so any read of form-core's own flag in
+      // it is reported: a member access (never a spread), or a destructuring
+      // pattern's key. A pattern opens after `(`, `,` or a declaration keyword,
+      // which leaves out a default parameter's literal and a type annotation; it
+      // closes an arrow's parameters only when the later ones hold no parens, so
+      // a call passing an object literal beside a callback is no read, and no
+      // unmatched `]` or `>`, which close a tuple or generic type around it.
+      if (/\buseDraftCreateHold\s*\(/.test(masked)) {
+        const hits = new Set();
+        for (const m of masked.matchAll(/(?<!\.)\.\s*(isSubmitting)\b/g))
+          hits.add(lineOf(source, m.index + m[0].length - m[1].length));
+        // `brace` is the pattern's `{` offset in the match: the reported line is
+        // the key's, counted from the pattern, never from where the match starts.
+        // A key starts a top-level entry: commas inside a default's `(…)` or `[…]`
+        // separate nothing, and an unmatched closer clamps rather than hiding a key.
+        const keyHit = (m, brace) => {
+          const starts = [0];
+          let depth = 0;
+          for (let i = 0; i < m[1].length; i++) {
+            const ch = m[1][i];
+            if (ch === "(" || ch === "[") depth++;
+            else if (ch === ")" || ch === "]") depth = Math.max(depth - 1, 0);
+            else if (ch === "," && depth === 0) starts.push(i + 1);
+          }
+          for (const start of starts) {
+            const key = /^\s*isSubmitting\b/.exec(m[1].slice(start));
+            if (key) {
+              const at = start + key[0].length - "isSubmitting".length;
+              hits.add(lineOf(source, m.index + brace + 1 + at));
+            }
+          }
+        };
+        const pattern =
+          /(?<=(?:[(,]|\b(?:const|let|var))\s*)\{([^{}]*)\}\s*(?::[^=()]*)?(?:\)\s*(?::[^=()]*)?=>|(,[^()]*)\)\s*(?::[^=()]*)?=>|=(?![=>]))/g;
+        const unmatched = (tail, open, close) =>
+          tail.split(close).length > tail.split(open).length;
+        for (const m of masked.matchAll(pattern)) {
+          const tail = m[2]?.replaceAll("=>", "");
+          const closesType =
+            tail && (unmatched(tail, "[", "]") || unmatched(tail, "<", ">"));
+          if (!closesType) keyHit(m, 0);
+        }
+        // An anonymous function's first parameter, never a property named
+        // `function`; a named function's parameters are not read, and the
+        // message names them as unseen.
+        for (const m of masked.matchAll(
+          /(?<!\.\s*)\bfunction\s*\*?\s*\(\s*\{([^{}]*)\}/g,
+        ))
+          keyHit(m, m[0].indexOf("{"));
+        return [...hits].sort((a, b) => a - b);
+      }
+      const form = /\buseAppForm\s*\(/.exec(masked);
+      const member =
+        form !== null &&
+        /\buseSeedOnOpen\s*\(/.test(masked) &&
+        /\b[\w$]*orm\s*\.\s*reset\s*\(/.test(masked) &&
+        /\bmutateAsync\s*\(|=>\s*Promise\s*</.test(masked);
+      if (!member) return [];
+      return [lineOf(source, form.index)];
+    },
+    allowlist: [
+      // The per-(repo, head) lane store refuses a second create at fire time,
+      // and no form reset can clear it.
+      "src/features/pulls/CreatePrDialog.tsx",
+      // Holds on the pending-publish cache read, not on the form's flag.
+      "src/features/repository/PublishDialog.tsx",
+      // Its seed and its hold read the create mutation's `isPending`.
+      "src/features/issues/CreateJiraIssueDialog.tsx",
+      // Holds on its host's `pending` prop.
+      "src/features/projects/ProjectStatusStrip.tsx",
+      // Creates a named ref, which git refuses to create twice.
+      "src/features/repository/CreateBranchDialog.tsx",
+      // Each form holds on its host's `pending` prop, the project-write
+      // mutation-cache read, which no form reset can clear.
+      "src/features/projects/ProjectLifecycleDialogs.tsx",
+      // New draft holds, and its submit paths refuse, on its host's `pending`
+      // prop, the add-draft mutation-cache read.
+      "src/features/projects/BoardAddDialogs.tsx",
+      // Holds, and its submit paths refuse, on its host's `pending` prop, the
+      // card-write mutation-cache read.
+      "src/features/projects/BoardDraftEditDialog.tsx",
+    ],
+    message:
+      "a create dialog whose form a reopen can reseed while its create runs holds through useDraftCreateHold (src/lib/use-draft-create-hold.ts): form-core keeps one `isSubmitting` per form, which a reseed clears and an older draft's settle clears again, so a newer draft's Create goes live mid-create and a press creates it twice. Call the hook, bump `nextDraft()` where the form takes another draft, wrap the submit in `begin()`/`end()`, ask `isRunning()` on every submit path, and pass `running` to the submit button's `disabled` and `pending`; a dialog whose duplicate guard lives where a reset can't clear it needs an allowlist entry with rationale. A member is a .tsx calling `useAppForm(`, `useSeedOnOpen(`, `<…orm>.reset(`, and `mutateAsync(` or a function type returning a promise (`=> Promise<`); a file that calls the hook is reported instead at each read of form-core's submit flag (a `.isSubmitting` member access, or `isSubmitting` destructured as the key of a pattern opened after `(`, `,` or `const` / `let` / `var` and closed before `) =>` (a return type annotation between them included: `({ isSubmitting }): boolean =>`), before `=`, or before a comma and later arrow parameters holding no parentheses and no unmatched `]` or `>` (`({ isSubmitting }, i) =>`), or as the key of the first-parameter pattern of an anonymous function (`function ({ isSubmitting }) {`, `export default function ({ isSubmitting }) {` included)), since its hold is `running`. The scan can't see a form built by `withForm(` or by a generic call spelled `useAppForm<…>(`, a reset through a destructured `reset`, or a create that is neither (an untyped callback prop, a direct api call); it looks for the hook call anywhere in the file, so a file holding several form components passes on one call; and of the hook's wiring it reads only those flag reads, so a submit button left without `disabled` / `pending`, a submit path that never asks `isRunning()`, and form-core's flag reached through an alias, an import, a pattern in the parameters of a function declaration or a named function expression (`function f({ isSubmitting }: P) {`), a pattern in an anonymous function's later parameter (`function (a, { isSubmitting }) {`), an arrow pattern followed by a later parameter holding parentheses (`({ isSubmitting }, i = f()) =>`) or an unmatched `]` or `>` (`({ isSubmitting }, i = a > b) =>`), an arrow whose return type holds parentheses or an equals sign (`({ isSubmitting }): (() => void) =>`), a nested pattern (`const { state: { isSubmitting } } = form`), a pattern holding any nested pattern, or annotated with a function type, or bracket access (`form.state[\"isSubmitting\"]`), or a quoted or computed pattern key (`const { [\"isSubmitting\"]: busy } = form.state`) all pass",
   },
   {
     name: "hand-rolled-diff-stat",
@@ -5622,6 +5944,27 @@ export const CHECKS = [
     allowlist: [],
     message:
       "icon-only copy buttons use CopyIconButton (src/components/CopyIconButton.tsx) — it carries the vendored focus ring, sets aria-label and title to the same string, and stops click propagation so a copy never also activates its row; a hand-rolled button drifts on all three one site at a time (a copy control with visible text is not this idiom), and a site the component genuinely can't express needs an allowlist entry with rationale",
+  },
+  {
+    name: "raw-clipboard-write",
+    // The helper IS the idiom; tests stub the clipboard and mock the plugin.
+    appliesTo: (file) =>
+      file !== "src/lib/clipboard.ts" && !file.startsWith("src/test/"),
+    scan: perFile(RAW_CLIPBOARD_RE),
+    allowlist: [],
+    expectScanned: { atLeast: 500, hint: "every .ts/.tsx under src/" },
+    message:
+      "clipboard access goes through writeClipboard / copyText (src/lib/clipboard.ts), which writes through the native plugin on Windows inside Tauri because WebView2's web clipboard turns each LF into CRLF, and through the web API everywhere else — a direct navigator.clipboard read or write, an execCommand call other than \"insertText\" / \"delete\", clipboardData.setData, or the clipboard-manager plugin reached by import or raw invoke bypasses that rule (CRs come back on Windows, or the plugin runs where it shouldn't); the helper only writes, so a navigator.clipboard read, or any other site it genuinely can't serve, needs an allowlist entry with rationale",
+  },
+  {
+    name: "hand-rolled-info-strip",
+    // The component IS the idiom; everything else routes through it.
+    appliesTo: (file) =>
+      file !== "src/components/info-note.tsx" && notVendoredUi(file),
+    scan: perFile(INFO_STRIP_RE),
+    allowlist: [],
+    message:
+      "an InfoIcon beside a `border-b bg-muted/40` class string is a hand-rolled informational strip — render it through InfoNote (src/components/info-note.tsx), whose `action` slot takes a trailing control (a dismiss) and whose `reserve` prop keeps a loading frame's placeholder in place, invisible and aria-hidden; icon-less `border-b bg-muted/40` rows (action strips, section headers) are a different class and don't match, and a strip the component genuinely can't express needs an allowlist entry with rationale",
   },
   {
     name: "kind-badge-single-source",
@@ -5698,11 +6041,19 @@ export const CHECKS = [
       'a `<Label>` with no htmlFor and no id names nothing for assistive tech, however it is styled — whatever sits under it reads as anonymous; caption a GROUP with LabeledGroup (src/components/form/labeled-group.tsx), which pairs the label\'s id with role="group" + aria-labelledby, or point a single-control label at its control with htmlFor; a label that WRAPS its control is associated at runtime and a genuinely decorative one names nothing on purpose — either needs an allowlist entry with rationale',
   },
   {
+    name: "unnamed-radio-group",
+    appliesTo: notVendoredUi,
+    scan: unnamedRadioGroups,
+    allowlist: [],
+    message:
+      "a `<RadioGroup>` with no aria-label and no aria-labelledby is an anonymous group: a screen reader announces its radios with nothing saying what they choose; point aria-labelledby at its visible caption (a `<Label id>`), or give it a non-blank aria-label when there is none; a spread can't show the scan a name, so spell the name on the tag; import RadioGroup unaliased and render it as `<RadioGroup>`, the one spelling this check reads",
+  },
+  {
     name: "unguarded-binding-dispatcher",
     appliesTo: notVendoredUi,
     scan: unlessAllPresent(
       [EDITABLE_GUARD_RE, TYPEAHEAD_GUARD_RE, TYPEAHEAD_KEY_RE],
-      onlyWhen(PREVENT_DEFAULT_RE, perLine(EVENT_TO_BINDING_RE)),
+      onlyWhen(PREVENT_DEFAULT_RE, bindingDispatchLines),
     ),
     // No entry here dispatches a REBINDABLE binding, which is what the guards
     // protect; each is keyed per file, like every other entry here.
@@ -5711,31 +6062,74 @@ export const CHECKS = [
       // included, is precisely its contract — a guard would make keys
       // unbindable.
       "src/features/settings/KeyboardSection.tsx",
-      // Its `eventToBinding` call tests a HARDCODED mod+enter submit chord, not
-      // a user binding, so there is no rebindable dispatch to guard.
+      // Its `eventToBinding` call tests a hardcoded "mod+" prefix on Enter
+      // (`?.startsWith`, no literal compare), not a user binding, so there is no
+      // rebindable dispatch to guard.
       "src/components/mention-autocomplete.tsx",
-      // Same shape: a HARDCODED mod+enter submit chord on the status-update
-      // dialog, not a user binding.
-      "src/features/projects/ProjectStatusStrip.tsx",
-      // Same shape again: the project and view dialogs' mod+enter submit chord.
-      "src/features/projects/ProjectLifecycleDialogs.tsx",
       // Its two `eventToBinding` calls (the board's handler and the
-      // table/roadmap grid's) test fixed tables, never a user binding: the
-      // hardcoded Alt chords (four reorder, four date-shift) and the grid's own
-      // cursor and Enter/Space keys. Each handler's DOM containment check
-      // already pins focus to a board card or a grid cell — none of which hold
-      // editable or typeahead targets for the guards to protect.
+      // table/roadmap grid's) prevent only on fixed tables: the hardcoded Alt
+      // chords (four reorder, four date-shift) and the grid's own cursor and
+      // Enter/Space keys. The user's Go back and Go forward bindings are
+      // compared only to RETURN unprevented, so the window listener applies the
+      // guards when it dispatches.
       "src/features/projects/ProjectsBoardPanel.tsx",
       // Same shape as the board entry above: its `eventToBinding` call
-      // tests a hardcoded set (the four Alt move chords plus unmodified
-      // Enter/Space and Home/End), never a user binding, and acts only when
-      // the event target is a [data-row] commit row, never an editable or
-      // typeahead surface. A rebindable binding dispatched here would need
-      // the three predicates, or this entry must go.
+      // tests a hardcoded set (the four Alt move chords, unmodified
+      // Enter/Space, Home/End, Up/Down and D, and Shift+Up/Down), never a
+      // user binding, and acts only when the event target is a [data-row]
+      // commit row, never an editable or typeahead surface. Escape in the
+      // date editor and the selection strip is matched by `e.key` on those
+      // containers, outside this handler. A rebindable binding dispatched
+      // here would need the three predicates, or this entry must go.
       "src/features/history/EditHistoryDialog.tsx",
     ],
     message:
-      "a path that matches eventToBinding(e) against a user binding and preventDefaults it must apply the same clause the global listener does — isEditableTarget, isTypeaheadTarget, and isTypeaheadKey (src/lib/hotkeys/binding.ts) — or a single-key binding steals keystrokes from text fields or typeahead lists, and named keys stop reaching the surfaces that should still get them; any subset leaves the case the missing predicate covers, and a file that dispatches no rebindable binding needs an allowlist entry with rationale",
+      "a path that matches eventToBinding(e) against a user binding and preventDefaults it must apply the same clause the global listener does — isEditableTarget, isTypeaheadTarget, and isTypeaheadKey (src/lib/hotkeys/binding.ts) — or a single-key binding steals keystrokes from text fields or typeahead lists, and named keys stop reaching the surfaces that should still get them; any subset leaves the case the missing predicate covers; a call compared directly to a string literal is a hardcoded chord and does not count, and any other file that dispatches no rebindable binding needs an allowlist entry with rationale",
+  },
+  {
+    name: "loose-submit-chord",
+    appliesTo: notVendoredUi,
+    scan: perFile(LOOSE_SUBMIT_CHORD_RE),
+    allowlist: [],
+    message:
+      'a mod+Enter submit tests `eventToBinding(e) === "mod+enter"` (src/lib/hotkeys/binding.ts), never `(e.ctrlKey || e.metaKey) && e.key === "Enter"`: the loose form also fires with Shift or Alt added (Ctrl+Shift+Enter, Ctrl+Alt+Enter), so a dialog submits or a comment posts on a chord another action owns',
+  },
+  {
+    name: "raw-default-binding-read",
+    appliesTo: () => true,
+    scan: perFile(RAW_DEFAULT_BINDING_RE),
+    // The resolver itself: `resolveDefaultBinding` is the one reader of the
+    // row's own value. Losing that read turns this entry stale.
+    allowlist: ["src/lib/hotkeys/registry.ts"],
+    expectScanned: { atLeast: 500, hint: "every .ts/.tsx under src/" },
+    message:
+      "an action's default differs per platform (MAC_DEFAULT_BINDINGS in src/lib/hotkeys/registry.ts), so a `.defaultBinding` member read gives the wrong key on macOS: read a default through `defaultBindingOf` and resolve an override against it through `effectiveBindings` (src/lib/hotkeys/default-binding.ts), and a test that needs one platform's default calls `resolveDefaultBinding(action, mac)`. This check cannot see a destructured read (`const { defaultBinding } = action`) or a bracket read (`action[\"defaultBinding\"]`); both stay review concerns, never a way around it",
+  },
+  {
+    name: "chorded-arrow-handler",
+    appliesTo: notVendoredUi,
+    scan: unlessAllPresent(
+      [CHORD_TEST_RE],
+      onlyWhen(CONSUMES_EVENT_RE, perLine(ARROW_KEY_NAME_RE)),
+    ),
+    // Keyed per file. Each entry swallows chorded arrows on purpose or tests
+    // the modifiers itself; losing its arrow handler turns the entry stale.
+    allowlist: [
+      // Its arrow arm runs only on a `plain` key: no Alt, Ctrl, Meta or Shift.
+      "src/features/activity/ActivityDock.tsx",
+      // The next three render only inside a modal dialog, where Go back and
+      // every page binding but app zoom are inert (dispatchShortcut). The
+      // image viewer's own DialogContent handler.
+      "src/components/image-lightbox.tsx",
+      // The create-issue dialog's Projects chips.
+      "src/features/issues/CreateIssueDialog.tsx",
+      // The repository settings dialog's topic input and chips (also an
+      // OWNS_CHORD site in scripts/activation-key-chords.test.mjs).
+      "src/features/repo-settings/TopicsField.tsx",
+    ],
+    expectScanned: { atLeast: 500, hint: "every .ts/.tsx under src/" },
+    message:
+      "Go back and Go forward default to Alt+Left and Alt+Right, and the window listener skips an event a component already consumed, so a handler that takes every ArrowLeft/ArrowRight as its own swallows the chord: return on `hasChordModifier(e)` (src/lib/hotkeys/binding.ts) before acting on or preventing a horizontal arrow. A handler that renders only inside a modal dialog may keep swallowing chords (Go back and every page binding but app zoom are inert under a modal) with an allowlist entry giving that reason. The check is per file and reads only that the file names the key, consumes some event (`preventDefault` or `stopPropagation`) and calls neither `hasChordModifier(` nor `eventToBinding(`. It cannot see: a second, unguarded handler in a file that already holds a guard token (LinkedIssuesField.tsx's modal-only Jira chip handler), or the loss of a guarded handler's bail in such a file (ChangesPanel.tsx's tree handler, which scripts/changes-tree-chord-bail.test.mjs pins instead), or an arm of a guarded handler that swallows chords on purpose (ProjectsBoardPanel.tsx's roadmap rows keep the Alt arrows for their own reorder and date-shift chords); files that pass only because they call `eventToBinding(` for another purpose (mention-autocomplete.tsx); arrow keys matched other than by name (`e.keyCode`, a key read from a table built elsewhere); a consume spelled as an optional call (`e.preventDefault?.()`) or as a keymap entry that returns true; a guard token that appears only inside a string literal; and handlers in vendored UI or inside libraries. Those stay review concerns",
   },
   {
     name: "titled-disabled-trigger",

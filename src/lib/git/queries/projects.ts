@@ -91,6 +91,9 @@ import {
   refetchOnMountUnlessHeld,
   refetchRepoQueriesOnFocus,
   releaseLens,
+  shiftChasedLenses,
+  shiftChasedRepos,
+  staleTimeUnlessHeld,
   statusWriteKind,
 } from "./board-writes";
 import { keepPreviousDataForKeyAxes, repoKeys } from "./core";
@@ -960,6 +963,9 @@ function rebaseOwedReread(repo: string): void {
     scheduleOwedReread(armed.queryClient, repo, armed.full);
 }
 
+/** A board lens's staleTime: a minute, or static while a date-shift chase holds it. */
+const PROJECT_ITEMS_STALE_TIME = staleTimeUnlessHeld(shiftChasedLenses, 60_000);
+
 /** One board's items under one LENS, paged. Keyed on the board, the saved view's
  *  filter and the archived toggle: a board is the same object whichever remote
  *  reached it, but each filter and each archived state answers with a different set
@@ -997,15 +1003,12 @@ export function useProjectItems(
     initialPageParam: null as string | null,
     getNextPageParam: (last) => (last.truncated ? last.endCursor : null),
     enabled,
-    staleTime: 60_000,
+    // Held while a date-shift chase reads this lens, for the reason
+    // {@link refreshRepoOnFocus} gives: `staleTime` resolves to "static" and
+    // `refetchOnMount` to false (board-writes.ts). The rest of the hold, and what
+    // it leaves open: `shiftChasedRepos` and {@link useShiftItemDates}.
+    staleTime: PROJECT_ITEMS_STALE_TIME,
     retry: false,
-    // No mount refetch (a remount, or an Activity re-show) of a lens a date-shift
-    // chase is reading, for the reason {@link refreshRepoOnFocus} holds its
-    // focus read. The focus bridge never consults `refetchOnWindowFocus`, but
-    // query-core consults this on every observer mount; the chase's own settle
-    // brings a lens mounted during the hold current. Named residual: a view
-    // switched away and back mid-chase refetches a stale lens anyway — query-core's
-    // key-change fetch reads staleness alone.
     refetchOnMount: refetchOnMountUnlessHeld(shiftChasedLenses),
     // The board is a placeholder axis (index 3 in the key literal above); the filter
     // at index 4, the archived state at index 5 and the richness at index 6
@@ -1369,6 +1372,12 @@ function dropBoardItem(
  * The write TARGET rides the variables, never this hook's scope: they are the one
  * record of it fixed at fire time, which the board's pending-write holds match on
  * ({@link usePendingBoardWrites}).
+ *
+ * A pointer drop also names its SLOT (`slot`), and the same patch splices the card
+ * there, so the column and the slot draw together. The slot itself is written by the
+ * drop's own reposition once this settles; until then the board's reorder count
+ * ({@link reorderingBoards}) keeps another card's converged reposition from
+ * re-asserting an order that still holds this card at its old place.
  */
 export function useMoveBoardCard() {
   const queryClient = useQueryClient();
@@ -1395,6 +1404,10 @@ export function useMoveBoardCard() {
       archived: boolean;
       /** Whether that lens was the rich read — its key's last axis. */
       rich: boolean;
+      /** The dropped slot as the id the card follows in the project order (null =
+       *  the top), for the patch to draw at once; absent for a move that names no
+       *  slot, which keeps the card at its project-wide place. Never written here. */
+      slot?: { afterId: string | null } | undefined;
     }) =>
       trackBoardWrite(args.repo, () => {
         // The wire takes the field id and the bucket's own id, so the field's
@@ -1422,47 +1435,98 @@ export function useMoveBoardCard() {
       );
       const railKey = itemFieldValuesFamilyKey(args.repo);
       await queryClient.cancelQueries({ queryKey: key });
+      const cached =
+        queryClient.getQueryData<InfiniteData<BoardItems, string | null>>(key);
       // The one card's values, not the whole tree: that is all the rollback needs,
       // and all it may safely carry.
-      const before = queryClient
-        .getQueryData<InfiniteData<BoardItems, string | null>>(key)
-        ?.pages.flatMap((page) => page.items)
+      const before = cached?.pages
+        .flatMap((page) => page.items)
         .find((item) => item.itemId === args.itemId)?.fieldValues;
+      const { slot } = args;
+      // A slot counts only where this lens draws the card; elsewhere the move
+      // settles as an unslotted one.
+      const slotted = slot !== undefined && before !== undefined;
+      // Where the card sat before the splice, for a rollback one card wide.
+      const beforeSlot = slotted
+        ? boardPredecessorId(cached, args.itemId)
+        : undefined;
       if (before !== undefined)
         queryClient.setQueryData<InfiniteData<BoardItems, string | null>>(
           key,
-          (data) =>
-            patchBoardItem(
+          (data) => {
+            const patched = patchBoardItem(
               data,
               args.itemId,
               withGroupValue(before, args.field, args.bucket),
-            ),
+            );
+            return slot === undefined
+              ? patched
+              : reorderBoardItem(patched, args.itemId, slot.afterId);
+          },
         );
+      // The card's own failed reposition still waiting on a read would restore it
+      // off the dropped slot mid-write, so it reports now and restores nothing.
+      if (slotted)
+        pendingRepositionVerdicts
+          .get(reorderCardKey(args))
+          ?.settle({ type: "contested" });
+      // Taken last, so nothing that throws in here can leave the count held.
+      const releaseBoard = slotted
+        ? holdReorderingBoard(reorderBoardKey(args))
+        : null;
       // The settle handlers read these rather than rebuilding them, so the rollback
       // and the re-read address exactly the board this patch wrote.
-      return { before, itemId: args.itemId, key, railKey, repo: args.repo };
+      return {
+        before,
+        beforeSlot,
+        itemId: args.itemId,
+        key,
+        railKey,
+        repo: args.repo,
+        releaseBoard,
+      };
     },
     // Reporting and rollback live here, not in the caller's `mutate` options: the
     // context menu that fires this closes as it does, and react-query drops
     // mutate-scoped callbacks once the observer loses its listeners.
     onError: (e, _args, ctx) => {
       if (ctx !== undefined && ctx.before !== undefined) {
-        const { key, itemId, before } = ctx;
+        const { key, itemId, before, beforeSlot } = ctx;
+        // A slotted card goes back after its former predecessor too. One this lens
+        // no longer draws leaves the order as it is, for a later read to heal.
         queryClient.setQueryData<InfiniteData<BoardItems, string | null>>(
           key,
-          (data) => patchBoardItem(data, itemId, before),
+          (data) => {
+            const restored = patchBoardItem(data, itemId, before);
+            return beforeSlot === undefined
+              ? restored
+              : reorderBoardItem(restored, itemId, beforeSlot);
+          },
         );
       }
       toastError(e);
     },
-    // Cancel-before-invalidate on both families, for the reason
-    // {@link invalidateProjectBoards} states: a read already in flight would
-    // otherwise resolve afterwards and stamp itself fresh, erasing the
-    // invalidation. Invalidate-only past that — no forced refetch, so a rail
-    // behind a closed sidebar still re-reads on its own terms.
-    onSettled: (_d, _e, _args, ctx) => {
+    // The rail, and the boards after an unslotted or failed move, cancel before
+    // they invalidate, for the reason {@link invalidateProjectBoards} states: a
+    // read already in flight would otherwise resolve afterwards and stamp itself
+    // fresh, erasing the invalidation. Invalidate-only past that — no forced
+    // refetch, so a rail behind a closed sidebar still re-reads on its own terms.
+    onSettled: (_d, e, _args, ctx) => {
       if (ctx === undefined) return;
-      invalidateProjectBoards(queryClient, ctx.repo);
+      // First, so a throw further down can't keep the count held.
+      ctx.releaseBoard?.();
+      if (e === null && ctx.releaseBoard !== null) {
+        // A slotted success reads nothing now: a read landing before the drop's
+        // slot write draws the card at its project-wide place, and one inside the
+        // replica window can serve the pre-write column. The recovery re-read waits
+        // for a quiet board instead; the restart covers a read this write's cancel
+        // left with nothing. No stale mark either, which would only pull the other
+        // lenses' reads into that window: another saved view, the table layout or
+        // Show archived cards still shows the card in its old column until a read
+        // of it, the recovery re-read at the latest.
+        restartDatalessBoardReads(queryClient, ctx.repo);
+        scheduleOwedReread(queryClient, ctx.repo, true);
+      } else invalidateProjectBoards(queryClient, ctx.repo);
       void queryClient
         .cancelQueries({ queryKey: ctx.railKey })
         .then(() => queryClient.invalidateQueries({ queryKey: ctx.railKey }));
@@ -1519,12 +1583,29 @@ const newestRepositionPress = new Map<string, number>();
  * position in this write's payload, and re-asserting would revert it. The lens is
  * out of the key on purpose: a concurrent reorder under another saved view still
  * has to be seen. Distinct from {@link reorderingCards}, which keys the
- * fold-vs-run decision per card.
+ * fold-vs-run decision per card. A slotted move ({@link useMoveBoardCard}) counts
+ * too, from its splice to its settle ({@link holdReorderingBoard}).
  */
 const reorderingBoards = new Map<string, number>();
 
 const reorderBoardKey = (args: { repo: string; projectId: string }) =>
   JSON.stringify([args.repo, args.projectId]);
+
+/** Count one write against {@link reorderingBoards} until the returned release
+ *  runs. The release is idempotent: query-core re-enters a settle callback through
+ *  its error arm when the success arm throws, and a second decrement would take
+ *  another write's count off the board. */
+function holdReorderingBoard(boardKey: string): () => void {
+  reorderingBoards.set(boardKey, (reorderingBoards.get(boardKey) ?? 0) + 1);
+  let held = true;
+  return () => {
+    if (!held) return;
+    held = false;
+    const left = (reorderingBoards.get(boardKey) ?? 1) - 1;
+    if (left > 0) reorderingBoards.set(boardKey, left);
+    else reorderingBoards.delete(boardKey);
+  };
+}
 
 /** How long any position write, the initial one or a follow-up, waits before each
  *  re-attempt — one entry per re-attempt, so the list's length is the retry
@@ -2085,11 +2166,6 @@ const shiftingItems = new Map<
   { fieldIds: Set<string>; presses: number }
 >();
 
-/** How many live shift chases read each board LENS, by query hash, held for the
- *  whole burst alongside its {@link shiftingItems} entry. Its own map because the
- *  fold key carries the card too, and a focus or mount read is held per lens. */
-const shiftChasedLenses = new Map<string, number>();
-
 /**
  * The app's window-focus refresh (the native-focus bridge in App.tsx), which
  * query-core's own `refetchOnWindowFocus` never sees. It refetches only ACTIVE repo
@@ -2097,9 +2173,10 @@ const shiftChasedLenses = new Map<string, number>();
  * inactive query keeps its clock and the next show doesn't replay it. A lens a shift
  * chase is reading is only marked stale: its chase compares the cache against what
  * it last sent, so a read landing mid-chase would have it write the server's older
- * dates back. The chase's own settle re-reads that lens ({@link useShiftItemDates});
- * a mount of it is held the same way, through {@link useProjectItems}'
- * `refetchOnMount`.
+ * dates back. The chase's settle hands the lens to {@link invalidateProjectBoards}.
+ * Held for the burst the same way: {@link useProjectItems}' `staleTime` and
+ * `refetchOnMount`, `settlesOnRepoWrite`, and `shiftChasedRepos`, on which
+ * {@link invalidateProjectBoards} defers.
  *
  * Repositions need no hold: their chase steers by
  * {@link desiredRepositionTargets}, never a lens's cache. Focus reads still land
@@ -2108,6 +2185,15 @@ const shiftChasedLenses = new Map<string, number>();
  */
 export function refreshRepoOnFocus(queryClient: QueryClient): void {
   refetchRepoQueriesOnFocus(queryClient, shiftChasedLenses);
+}
+
+/** An app-wide invalidation's filter (About's Re-check and an account switch):
+ *  false only for a lens a date-shift chase is reading, which a read landing
+ *  mid-chase would have write the server's older dates back (as
+ *  {@link refreshRepoOnFocus} explains); the chase's own settle re-reads it.
+ *  Reads the hold LIVE at call time. */
+export function outsideShiftChase(query: { queryHash: string }): boolean {
+  return !shiftChasedLenses.has(query.queryHash);
 }
 
 /** How many FOLLOW-UP writes one shift burst may spend catching up with the
@@ -2200,10 +2286,16 @@ function shiftUpdates(
  * and a press arriving meanwhile patches the cache and folds in. The live
  * write re-reads the card's dates from that cache after each round trip (a
  * CALL-TIME read, never a render closure) and writes again until the two agree,
- * so a held key converges on where the bar is drawn; neither a window-focus read
- * nor a mount refetch of that lens runs during the burst
- * ({@link refreshRepoOnFocus}, {@link useProjectItems}). The write target rides
- * the variables for the family's reason.
+ * so a held key converges on where the bar is drawn. During the burst the focus
+ * pass, a whole-repo write settle and a board write's own settle skip that lens
+ * ({@link refreshRepoOnFocus}, `settlesOnRepoWrite`,
+ * {@link boardWritesOutstanding}), it is static while observed and holding data
+ * ({@link useProjectItems}), and a read of it already paused offline when the
+ * chase starts is cancelled. Still open: the account-change reset, which wipes
+ * the lens and re-reads it, a board Retry, and cache writers that aren't reads.
+ * The lens and the repo are both held from before the first request until the
+ * `finally`, never only while a request is in flight. The write target rides the
+ * variables for the family's reason.
  *
  * The rollback is one card's touched fields wide. The settle is the field
  * writes' own ({@link useBulkSetItemFieldValues}): the boards and the rail
@@ -2265,7 +2357,17 @@ export function useShiftItemDates() {
       const lens = hashKey(key);
       shiftingItems.set(fold, burst);
       holdLens(shiftChasedLenses, lens);
+      holdLens(shiftChasedRepos, args.repo);
       try {
+        // The hold can't stop a read of the lens already paused offline: query-core
+        // calls its retryer's `continue()` from `Query.onFocus` and `Query.onOnline`
+        // whatever the staleTime. Cancelled here instead; the revert keeps the cache
+        // writes made since the read began (`Query.#revertState`), so no press's
+        // patch is lost. A parked Load more read is cancelled too.
+        void queryClient.cancelQueries({
+          queryKey: key,
+          fetchStatus: "paused",
+        });
         /** What the cache says the card's dates are now; null once the lens no
          *  longer draws it, which reads as agreement — nothing left to chase. */
         const cached = () => {
@@ -2308,8 +2410,15 @@ export function useShiftItemDates() {
           )?.error;
           if (typeof error === "string") throw new Error(error);
         };
-        let sent = cached() ?? shiftUpdates(args.values, fieldIds);
+        const seeded = cached();
+        let sent = seeded ?? shiftUpdates(args.values, fieldIds);
         await write(sent.updates);
+        // No card cached at the start and nothing folded in: a card drawn since
+        // came from a read (a collected lens's first load landing mid-write) or
+        // another write's patch, neither a press to write. The settle hands the
+        // lens to invalidateProjectBoards.
+        if (seeded === null && burst.presses === 0)
+          return { kind: "converged" };
         let rounds = 0;
         let seenPresses = burst.presses;
         for (;;) {
@@ -2336,6 +2445,7 @@ export function useShiftItemDates() {
       } finally {
         shiftingItems.delete(fold);
         releaseLens(shiftChasedLenses, lens);
+        releaseLens(shiftChasedRepos, args.repo);
       }
     },
     onMutate: async (args) => {

@@ -33,6 +33,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -46,6 +47,7 @@ import { CommitBox } from "@/features/commit/CommitBox";
 import { CommitDialog } from "@/features/commit/CommitDialog";
 import { BranchDiffView } from "@/features/compare/BranchDiffView";
 import { ComparePanel } from "@/features/compare/ComparePanel";
+import { detailKeyOf } from "@/features/conversations/detail-key";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import { DiffRestingFallback } from "@/features/diff/DiffRestingFallback";
 import { DiscussionsPanel } from "@/features/discussions/DiscussionsPanel";
@@ -79,6 +81,7 @@ import {
   useForgeStatus,
   useRepoStatus,
 } from "@/lib/git/queries";
+import { savedProvider, shownProvider } from "@/lib/git/types";
 import {
   bindingToAriaKeyshortcuts,
   formatBinding,
@@ -86,6 +89,7 @@ import {
 import { useEffectiveBindings, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useJiraLink, useJiraPermissions } from "@/lib/jira/queries";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { useLensGate, useSetRepoLens } from "@/lib/repo-lens/queries";
 import { useScripts, useTaskRepoKeys } from "@/lib/scripts/queries";
 import { taskInScope } from "@/lib/scripts/scope";
@@ -104,14 +108,17 @@ import {
   useUiStore,
 } from "@/lib/stores/ui";
 import { cn } from "@/lib/utils";
+import { AppCreateHotkeys } from "./AppCreateHotkeys";
 import { ChangesPanel } from "./ChangesPanel";
 import { InsightsPanel } from "./insights/InsightsPanel";
 import { OpRecoveryBanner } from "./OpRecoveryBanner";
 import { PrCreateBanner } from "./PrCreateBanner";
 import { PublishPendingBanner } from "./PublishPendingBanner";
 import { RepoHeader } from "./RepoHeader";
+import { secondaryTabRows } from "./secondary-tabs";
 import { TabPanel } from "./TabPanel";
 import { useAutoSwitchGhAccount } from "./useAutoSwitchGhAccount";
+import { useNavLensSync } from "./use-nav-lens-sync";
 import { usePrNotifications } from "./usePrNotifications";
 import { useRepoVisibilityProbe } from "./useRepoVisibilityProbe";
 import { WorktreeRemovalBanner } from "./WorktreeRemovalBanner";
@@ -120,6 +127,10 @@ import { WorktreeRemovalBanner } from "./WorktreeRemovalBanner";
 // "(Dev)" suffix so the dev instance is tellable apart in the taskbar / Alt-Tab
 // from an installed release — matching the tray tooltip set in `tray.rs`.
 const APP_TITLE = import.meta.env.DEV ? "GitDesktop (Dev)" : "GitDesktop";
+
+// The vendored popup pins its width to the anchor and clips overflow-x, so a
+// long rebound shortcut label would clip; size to content within the viewport.
+const SECONDARY_MENU_CLASS = "w-auto max-w-(--available-width) min-w-44";
 
 // The Insights board pulls in Recharts; lazy-load it so that chunk stays off
 // the boot path and only loads once the user first opens the Insights tab.
@@ -151,25 +162,6 @@ const DiffViewer = lazy(() =>
     default: m.DiffViewer,
   })),
 );
-
-// Secondary surfaces live behind a "More ▾" overflow so the three primary tabs
-// keep their full labels in the narrow tab rail. The trigger shows the active
-// secondary tab's name (e.g. "Issues ▾") so the rail still says where you are.
-// Compare keeps its `mod+3` shortcut here — the number keys bind per-tab, not by
-// rail position, so it stays reachable exactly like the other secondary tabs.
-const SECONDARY_TABS: { tab: RepoTab; label: string; ai?: boolean }[] = [
-  { tab: "compare", label: "Compare" },
-  { tab: "agent", label: "Agent", ai: true },
-  { tab: "issues", label: "Issues" },
-  { tab: "projects", label: "Projects" },
-  { tab: "code-todos", label: "Code TODOs" },
-  { tab: "discussions", label: "Discussions" },
-  { tab: "actions", label: "Actions" },
-  { tab: "findings", label: "Findings" },
-  { tab: "tags", label: "Tags" },
-  { tab: "tasks", label: "Tasks" },
-  { tab: "insights", label: "Insights" },
-];
 
 // Remount key per finding variant: the category number sequences overlap, so
 // the type tag has to be part of the key or two same-numbered findings would
@@ -240,7 +232,7 @@ function SidebarRail({
   onChangeTab: (tab: RepoTab) => void;
   /** Picking a secondary tab also expands the sidebar — its list is the surface. */
   onSelectSecondary: (tab: RepoTab) => void;
-  secondaryTabs: { tab: RepoTab; label: string }[];
+  secondaryTabs: { tab: RepoTab; label: string; binding: string | null }[];
   activeSecondaryLabel: string | null;
   taskRunning: boolean;
   /** The expand control, pinned to the rail's head above the tabs. An action,
@@ -339,16 +331,30 @@ function SidebarRail({
             />
           )}
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" side="right" className="min-w-44">
-          {secondaryTabs.map(({ tab, label }) => (
+        <DropdownMenuContent
+          align="start"
+          side="right"
+          className={SECONDARY_MENU_CLASS}
+        >
+          {secondaryTabs.map(({ tab, label, binding }) => (
             <DropdownMenuItem
               key={tab}
               onClick={() => onSelectSecondary(tab)}
+              aria-keyshortcuts={
+                binding === null
+                  ? undefined
+                  : bindingToAriaKeyshortcuts(binding)
+              }
               className={cn(
                 repoTab === tab && "bg-accent text-accent-foreground",
               )}
             >
               {label}
+              {binding !== null && (
+                <DropdownMenuShortcut aria-hidden>
+                  {formatBinding(binding)}
+                </DropdownMenuShortcut>
+              )}
             </DropdownMenuItem>
           ))}
         </DropdownMenuContent>
@@ -426,7 +432,6 @@ export function RepositoryView() {
     Boolean(gh.data?.installed && gh.data?.authenticated && gh.data?.repo) &&
     gh.data?.provider === "github";
   const canCreateIssue = forgeFeatureReady(gh.data, "issueCreate");
-  const canCreatePr = forgeFeatureReady(gh.data, "mrCreate");
   const canCreateRelease = forgeFeatureReady(gh.data, "releaseCreate");
   // Jira create is a separate axis (a linked project, not the git host); gate on
   // a link AND the project's createIssues permission. These queries dedupe with
@@ -476,10 +481,17 @@ export function RepositoryView() {
   const saveSettings = useSaveSettings();
   const queryClient = useQueryClient();
   const sidebarCollapsed = settings.data?.sidebarCollapsed ?? false;
+  // The empty PR pane's noun names the saved provider until the probe answers.
+  const shown = shownProvider(
+    gh.data,
+    savedProvider(settings.data?.recentRepos, repoPath ?? ""),
+  );
+  const prNoun = PR_NOUN[shown ?? "github"];
   const sidebarRef = useRef<HTMLElement>(null);
   const sidebarToggleRef = useRef<HTMLButtonElement>(null);
   const sidebarPanelsId = useId();
-  const sidebarBinding = useEffectiveBindings().get("toggle-sidebar") ?? null;
+  const bindings = useEffectiveBindings();
+  const sidebarBinding = bindings.get("toggle-sidebar") ?? null;
   // Holds the collapse value whose commit should hand focus to the toggle (null
   // = nothing pending). Each mode renders its own toggle, so the hand-off can
   // only happen once the new one exists — and it is consumed on that commit
@@ -595,17 +607,21 @@ export function RepositoryView() {
 
   // Create actions registered here (always mounted) so the command palette can
   // reach them from any tab: each switches to the owning tab and flags its panel
-  // to open its dialog. The panels also register these while visible (newest
-  // wins), so on-tab the panel's own handler opens directly with full context.
+  // to open its dialog. The fallback tier lets the Issues panel's own enabled
+  // entry answer on its tab, though this component registers after its panels.
   useHotkeyAction("create-local-issue", () => requestCreate("local-issue"));
-  useHotkeyAction("create-issue", () => requestCreate("issue"), canCreateIssue);
+  useHotkeyAction(
+    "create-issue",
+    () => requestCreate("issue"),
+    canCreateIssue,
+    { tier: "fallback" },
+  );
   useHotkeyAction(
     "create-jira-issue",
     () => requestCreate("jira-issue"),
     canCreateJira,
+    { tier: "fallback" },
   );
-  useHotkeyAction("create-pr", () => requestCreate("pr"), canCreatePr);
-  useHotkeyAction("create-local-pr", () => requestCreate("local-pr"));
   useHotkeyAction(
     "create-discussion",
     () => requestCreate("discussion"),
@@ -629,6 +645,7 @@ export function RepositoryView() {
   // Absolute set-actions (idempotent), gated on the lens applying (GitHub fork).
   const lensGate = useLensGate(repoPath ?? "");
   const setRepoLens = useSetRepoLens(repoPath ?? "");
+  useNavLensSync(repoPath);
   useHotkeyAction("repo-lens-origin", () => setRepoLens("origin"), lensGate);
   useHotkeyAction(
     "repo-lens-upstream",
@@ -716,9 +733,11 @@ export function RepositoryView() {
     };
   }, []);
 
-  if (!repoPath) return null;
+  // The two create entries stay registered without a repository: a live entry,
+  // even a disabled one, keeps its chord from the webview.
+  if (!repoPath) return <AppCreateHotkeys repoPath={null} />;
 
-  const secondaryTabs = SECONDARY_TABS.filter((t) => aiEnabled || !t.ai);
+  const secondaryTabs = secondaryTabRows(aiEnabled, bindings);
   const activeSecondary = secondaryTabs.find((t) => t.tab === repoTab);
   // Tooltip = the action with its effective shortcut appended, e.g. "Collapse
   // sidebar (Ctrl+Shift+B)"; unbound leaves the bare label. `aria-keyshortcuts`
@@ -777,6 +796,10 @@ export function RepositoryView() {
       {/* Outside every TabPanel: a hidden tab's <Activity> pauses effects, and
           the log must follow HEAD for readers on whichever tab is shown. */}
       <StatusLogSync key={repoPath} repoPath={repoPath} />
+      {/* Outside every TabPanel, so a hidden tab never drops the app-level
+          create entries; their fallback tier, not this position, lets a
+          panel's own enabled entry take the action. */}
+      <AppCreateHotkeys repoPath={repoPath} />
       <div className="flex min-h-0 flex-1">
         {/* The sidebar shares the window's shrink with the content pane: it
             gives up width down to a 288px floor (the narrowest that still fits
@@ -856,16 +879,29 @@ export function RepositoryView() {
                     </span>
                     <CaretDownIcon data-icon="inline-end" />
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="min-w-44">
-                    {secondaryTabs.map(({ tab, label }) => (
+                  <DropdownMenuContent
+                    align="end"
+                    className={SECONDARY_MENU_CLASS}
+                  >
+                    {secondaryTabs.map(({ tab, label, binding }) => (
                       <DropdownMenuItem
                         key={tab}
                         onClick={() => changeTab(tab)}
+                        aria-keyshortcuts={
+                          binding === null
+                            ? undefined
+                            : bindingToAriaKeyshortcuts(binding)
+                        }
                         className={cn(
                           repoTab === tab && "bg-accent text-accent-foreground",
                         )}
                       >
                         {label}
+                        {binding !== null && (
+                          <DropdownMenuShortcut aria-hidden>
+                            {formatBinding(binding)}
+                          </DropdownMenuShortcut>
+                        )}
                       </DropdownMenuItem>
                     ))}
                   </DropdownMenuContent>
@@ -890,10 +926,16 @@ export function RepositoryView() {
               <ComparePanel repoPath={repoPath} />
             </TabPanel>
             <TabPanel active={sidebarTabActive("pulls")}>
-              <PullRequestsPanel repoPath={repoPath} />
+              <PullRequestsPanel
+                repoPath={repoPath}
+                detailKey={detailKeyOf(deferredPr)}
+              />
             </TabPanel>
             <TabPanel active={sidebarTabActive("issues")}>
-              <IssuesPanel repoPath={repoPath} />
+              <IssuesPanel
+                repoPath={repoPath}
+                detailKey={detailKeyOf(deferredIssue)}
+              />
             </TabPanel>
             <TabPanel active={sidebarTabActive("projects")}>
               {/* The board fills the content pane, so this tab has no list of
@@ -976,7 +1018,11 @@ export function RepositoryView() {
           </TabPanel>
           <TabPanel active={repoTab === "history"}>
             {deferredCommitHash ? (
-              <CommitDetailView repoPath={repoPath} hash={deferredCommitHash} />
+              <CommitDetailView
+                repoPath={repoPath}
+                hash={deferredCommitHash}
+                filterSurface="history"
+              />
             ) : (
               <DiffPlaceholder
                 icon={GitCommitIcon}
@@ -989,6 +1035,7 @@ export function RepositoryView() {
               <CommitDetailView
                 repoPath={repoPath}
                 hash={deferredCompareCommitHash}
+                filterSurface="compare"
               />
             ) : compareBranch &&
               currentName &&
@@ -997,6 +1044,7 @@ export function RepositoryView() {
                 repoPath={repoPath}
                 base={compareBranch}
                 compare={currentName}
+                filterSurface="compare"
               />
             ) : (
               <DiffPlaceholder
@@ -1016,7 +1064,7 @@ export function RepositoryView() {
             ) : (
               <DiffPlaceholder
                 icon={GitPullRequestIcon}
-                message="Select a pull request"
+                message={`Select a ${prNoun}`}
               />
             )}
           </TabPanel>

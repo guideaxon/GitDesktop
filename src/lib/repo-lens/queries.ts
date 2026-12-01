@@ -25,8 +25,9 @@ import { loadRepoLens, saveRepoLens } from "./store";
 export const lensKey = (repo: string) => ["repo-lens", repo] as const;
 
 /** The cached lens for a repo, unfiltered by the gate: the persisted choice, or
- *  a session-only lens a navigation applied over it. Read only by
- *  {@link useLensState}; surfaces take its projections. */
+ *  a session-only lens a navigation applied over it. Read by
+ *  {@link useLensState}, whose projections surfaces take, and held observed by
+ *  `OpenRepoLensKeeper`. */
 export function useRepoLensRaw(repo: string) {
   return useQuery({
     queryKey: lensKey(repo),
@@ -45,6 +46,11 @@ export function useRepoLensRaw(repo: string) {
 const lensReadSettled = (q: { isPending: boolean; isFetching: boolean }) =>
   !q.isPending && !q.isFetching;
 
+/** The one spelling of "this remotes list offers the upstream lens", so the gate,
+ *  the waiting window and {@link cachedLensGone} can't disagree on it. */
+const offersUpstream = (remotes: readonly string[] | undefined) =>
+  Boolean(remotes?.includes("upstream"));
+
 /** The gate and lens from the three reads' data, shared by {@link useLensState} and
  *  {@link cachedRepoLens} so the two can't drift. A read with no data counts as
  *  failing its gate input, so a cold cache yields "origin". */
@@ -58,7 +64,7 @@ export function lensFromReads(
   const gate =
     forge?.provider === "github" &&
     Boolean(forge.authenticated) &&
-    Boolean(remotes?.includes("upstream"));
+    offersUpstream(remotes);
   return { gate, lens: gate && raw === "upstream" ? "upstream" : "origin" };
 }
 
@@ -73,7 +79,8 @@ export function cachedRepoLens(
 
 /** Whether every cache {@link cachedRepoLens} reads has answered. Until then its
  *  "origin" is a default, not a verdict, so an in-app select could later resolve
- *  under the other lens. */
+ *  under the other lens. A cached "origin" choice is a verdict already:
+ *  {@link cachedLensVerdict} answers it, this does not. */
 export function cachedLensInputsComplete(
   queryClient: QueryClient,
   repo: string,
@@ -81,7 +88,51 @@ export function cachedLensInputsComplete(
   return cachedLensInputs(queryClient, repo).every((v) => v !== undefined);
 }
 
-/** The three caches both imperative reads take, so they can't drift apart. */
+/** The cached lens, or null: "origin" for a cached choice of "origin" (no gate
+ *  turns it into "upstream"), the gated lens once all three caches hold data,
+ *  null otherwise. A cached input that is re-read can still move it, as for
+ *  every cached read here. */
+export function cachedLensVerdict(
+  queryClient: QueryClient,
+  repo: string,
+): RemoteLens | null {
+  const inputs = cachedLensInputs(queryClient, repo);
+  const raw = inputs[2];
+  if (raw === "origin") return "origin";
+  return inputs.every((v) => v !== undefined)
+    ? lensFromReads(inputs[0], inputs[1], raw).lens
+    : null;
+}
+
+/** Whether a recorded `lens` is known to no longer resolve: "upstream" while the cached
+ *  remotes list has answered without an `upstream` remote. Positive evidence only, so
+ *  no remotes data, a forge gate closed with the remote present and a recorded
+ *  "origin" all answer false; its answer depends on neither the forge status nor
+ *  the stored lens. */
+export function cachedLensGone(
+  queryClient: QueryClient,
+  repo: string,
+  lens: RemoteLens,
+): boolean {
+  if (lens !== "upstream") return false;
+  return upstreamGoneFrom(cachedLensInputs(queryClient, repo)[1]);
+}
+
+/** A remotes list that has answered without `upstream`: the one predicate behind
+ *  {@link cachedLensGone} and {@link useUpstreamRemoteGone}, so the imperative and
+ *  the subscribed reads can't drift. No data is not evidence. */
+const upstreamGoneFrom = (remotes: readonly string[] | undefined) =>
+  remotes !== undefined && !offersUpstream(remotes);
+
+/** The subscribed twin of {@link cachedLensGone}'s remotes half: true once `repo`'s
+ *  remotes list has answered without an `upstream` remote. Re-renders when the list
+ *  loses it, which the gated lens alone can't signal while the forge status is
+ *  pending. */
+export function useUpstreamRemoteGone(repo: string): boolean {
+  return upstreamGoneFrom(useRemotes(repo).data);
+}
+
+/** The three caches the imperative reads take, so they can't drift apart. */
 function cachedLensInputs(queryClient: QueryClient, repo: string) {
   return [
     queryClient.getQueryData<ForgeStatus>(["repo", repo, "forge-status"]),
@@ -90,40 +141,36 @@ function cachedLensInputs(queryClient: QueryClient, repo: string) {
   ] as const;
 }
 
-/** Every async read the lens resolves from, in ONE body: the gate, the value, and
- *  whether all of them have settled are derived side by side, so an input added to the
- *  value necessarily joins the settled test — the two can't cover different sets. Each
- *  hook is called unconditionally (a short-circuited `&&` would skip one and break hook
- *  order). `settled` is owned here rather than re-derived by consumers — the reads behind
- *  the lens are this module's implementation detail, and a consumer re-deriving them
- *  drifts the moment the lens gains an input. The single-value exports below are
- *  projections of this and nothing else; consumers needing more than one take this.
- *  `waiting` is the window before the forge's FIRST answer on a repo with an
- *  upstream remote, when the gate can't be known yet; never `!settled`, which
- *  flips on every background refetch. `storedLens` is the cached lens choice,
- *  ungated: what a supported fork settles on. */
+/** Every async read the lens resolves from, each hook called unconditionally in ONE
+ *  body and listed once in `inputs`, so `settled` and `answered` can't cover different
+ *  sets (a new read must still be added to it); consumers take these, never re-derive them.
+ *  `answered` (no input pending) holds through a refetch of an input that already has
+ *  data, so a consumer that can take a cached lens the refetch may still move doesn't
+ *  wait on each new observer's refetch; a failed read counts as answered, unlike
+ *  {@link cachedLensInputsComplete}, which needs data in every cache. `waiting` is the
+ *  window before the forge's FIRST answer on a repo with an upstream remote; never
+ *  `!settled`, which flips on every background refetch. `storedLens` is the cached
+ *  choice, ungated: what a supported fork settles on. */
 export function useLensState(repo: string): {
   gate: boolean;
   lens: RemoteLens;
   settled: boolean;
+  answered: boolean;
   waiting: boolean;
   storedLens: RemoteLens;
 } {
   const forge = useForgeStatus(repo);
   const remotes = useRemotes(repo);
   const raw = useRepoLensRaw(repo);
+  const inputs = [forge, remotes, raw];
   const { gate, lens } = lensFromReads(forge.data, remotes.data, raw.data);
   return {
     gate,
     lens,
-    settled:
-      lensReadSettled(forge) &&
-      lensReadSettled(remotes) &&
-      lensReadSettled(raw),
+    settled: inputs.every(lensReadSettled),
+    answered: inputs.every((q) => !q.isPending),
     waiting:
-      !gate &&
-      forgeAwaitingFirstAnswer(forge) &&
-      Boolean(remotes.data?.includes("upstream")),
+      !gate && forgeAwaitingFirstAnswer(forge) && offersUpstream(remotes.data),
     storedLens: raw.data ?? "origin",
   };
 }
@@ -271,10 +318,13 @@ export function useRemoteSlug(
 /** "owner/repo" from a git remote URL, or null. Handles the SSH (`git@host:o/r`)
  *  and HTTP(S) (`https://host/o/r`) forms, with or without a trailing `.git`. */
 export function slugFromRemoteUrl(url: string): string | null {
-  const trimmed = url
-    .trim()
-    .replace(/\.git$/, "")
-    .replace(/\/+$/, "");
+  // A scheme URL naming only a host has no repository; the scheme strip below
+  // wouldn't match it and its parts would read as "<scheme>/<host>".
+  const unslashed = url.trim().replace(/\/+$/, "");
+  if (/^[a-z][a-z0-9+.-]*:\/\/[^/]*$/i.test(unslashed)) return null;
+  // Case-sensitive to agree with Rust `remote_path`, whose slug the detail
+  // requests use: a `.GIT` remote keeps its suffix on both sides.
+  const trimmed = unslashed.replace(/\.git$/, "");
   // SSH: git@host:owner/repo
   const ssh = trimmed.match(/^[^@]+@[^:]+:(.+)$/);
   const path = ssh ? ssh[1] : trimmed.replace(/^[a-z]+:\/\/[^/]+\//i, "");

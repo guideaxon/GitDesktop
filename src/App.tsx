@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { AppAnnouncer } from "@/components/app-announcer";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { Spinner } from "@/components/ui/spinner";
 import { ReconnectDialog } from "@/features/accounts/ReconnectDialog";
@@ -14,6 +15,7 @@ import { ExploreScreen } from "@/features/explore/ExploreScreen";
 import { HelpScreen } from "@/features/help/HelpScreen";
 import { MyWorkScreen } from "@/features/mywork/MyWorkScreen";
 import { RepoNotificationsDialogHost } from "@/features/notifications/RepoNotificationsDialog";
+import { OpenRepoLensKeeper } from "@/features/repository/OpenRepoLensKeeper";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import { usePickAndOpenRepo } from "@/features/repository/useOpenRepoByPath";
 import { SettingsScreen } from "@/features/settings/SettingsScreen";
@@ -34,7 +36,9 @@ import {
   usePrefetchMyWorkSources,
 } from "@/lib/git/queries";
 import { useHotkeyAction, useHotkeysListener } from "@/lib/hotkeys/hotkeys";
-import { useModalGateOpen } from "@/lib/hotkeys/modal-gate";
+import { useNavHistoryActions } from "@/lib/hotkeys/nav-history-actions";
+import { useSideButtonNavigation } from "@/lib/hotkeys/side-buttons";
+import "@/lib/last-checkout/subscribe";
 import { MCP_WRITABLE_STORES } from "@/lib/mcp-writable-stores";
 import {
   notificationsDraftOutOfSync,
@@ -47,11 +51,15 @@ import {
   useSaveSettings,
   useSettings,
 } from "@/lib/settings/queries";
-import { useUiStore } from "@/lib/stores/ui";
+import { type RepoTab, useUiStore } from "@/lib/stores/ui";
 import { COLD_INSTANCE_ID, COLD_START } from "@/lib/test-mode";
 import { nextTheme, THEME_LABELS } from "@/lib/theme";
 import { toastError } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
+
+// Stable, so the hidden-tab effect hands the store the same array each time.
+const AGENT_HIDDEN: readonly RepoTab[] = ["agent"];
+const NOTHING_HIDDEN: readonly RepoTab[] = [];
 
 function App() {
   const view = useUiStore((s) => s.view);
@@ -75,9 +83,6 @@ function App() {
   const pickAndOpen = usePickAndOpenRepo();
   const [cloneOpen, setCloneOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
-  // Screens with their own modals (e.g. Explore's clone dialog) register there.
-  const screenModalOpen = useModalGateOpen();
-  const dialogOpen = cloneOpen || createOpen || screenModalOpen;
 
   // SettingsScreen publishes its notifications draft while it is up, and the
   // verdict is screen-scoped: App owns the screen's lifetime, so leaving
@@ -187,49 +192,55 @@ function App() {
 
   // The app-wide hotkey dispatcher plus the always-available actions.
   useHotkeysListener();
+  useNavHistoryActions();
+  useSideButtonNavigation();
+  // The same read as RepositoryView's gate on the Agent panel; empty while
+  // settings load, when that panel renders too.
+  const hideAi = settings.data?.hideAi;
+  useEffect(() => {
+    useUiStore
+      .getState()
+      .setNavHiddenTabs(hideAi ? AGENT_HIDDEN : NOTHING_HIDDEN);
+  }, [hideAi]);
   // The macOS menu bar routes into the same action dispatch; inert elsewhere.
   useMacAppMenu();
   // Settings… is exposed in the macOS menu bar, which stays clickable on the
   // git-missing screen — without the gate it would flip the view to a Settings
   // screen that never renders, surfacing only after Retry.
-  useHotkeyAction(
-    "open-settings",
-    openSettings,
-    gitInstalled.isSuccess && !dialogOpen,
-  );
+  useHotkeyAction("open-settings", openSettings, gitInstalled.isSuccess);
   // App owns the three repo actions outright: they must work on every screen
   // (Settings/Help/Explore mount neither the welcome list nor the repo
   // switcher), and duplicate registrations would shadow by mount order.
   // Disabled until git resolves — the dialogs render below the early returns,
-  // so a click before then would stash a stale `open` that pops later. Any open
-  // dialog suppresses all four: the native menu bar sits outside the webview's
-  // modal overlay, so a menu click there would stack a second.
-  useHotkeyAction(
-    "add-local-repository",
-    pickAndOpen,
-    gitInstalled.isSuccess && !dialogOpen,
-  );
+  // so a click before then would stash a stale `open` that pops later. Under an
+  // open dialog every non-control route (keys, palette, native menu) is inert
+  // through dispatchShortcut, so none of these can stack a second.
+  useHotkeyAction("add-local-repository", pickAndOpen, gitInstalled.isSuccess);
   useHotkeyAction(
     "clone-repository",
     () => setCloneOpen(true),
-    gitInstalled.isSuccess && !dialogOpen,
+    gitInstalled.isSuccess,
   );
   useHotkeyAction(
     "new-repository",
     () => setCreateOpen(true),
-    gitInstalled.isSuccess && !dialogOpen,
+    gitInstalled.isSuccess,
   );
   // Palette-only deep link; hidden alongside the panel when AI features are off.
   useHotkeyAction(
     "open-mcp-servers-settings",
     () => openSettings("mcp-servers"),
-    !settings.data?.hideAi,
+    !settings.data?.hideAi && gitInstalled.isSuccess,
   );
-  useHotkeyAction("browse-mcp-registry", openMcpBrowse, !settings.data?.hideAi);
+  useHotkeyAction(
+    "browse-mcp-registry",
+    openMcpBrowse,
+    !settings.data?.hideAi && gitInstalled.isSuccess,
+  );
   useHotkeyAction(
     "open-notifications-settings",
     () => openSettings("notifications"),
-    gitInstalled.isSuccess && !dialogOpen,
+    gitInstalled.isSuccess,
   );
   // The palette closes before it dispatches, so both the repo and the settings
   // draft are re-read at fire time rather than captured — the dialog's
@@ -249,14 +260,29 @@ function App() {
         return;
       openRepoNotifications(path);
     },
-    Boolean(repoPath) && !notificationsDraftHeld && !dialogOpen,
+    Boolean(repoPath) && !notificationsDraftHeld,
   );
-  useHotkeyAction("show-help", openHelp);
-  useHotkeyAction("open-explore", openExplore);
-  useHotkeyAction("open-my-work", openMyWork);
-  useHotkeyAction("toggle-notifications", toggleActivity);
-  useHotkeyAction("show-shortcuts", () => setShortcutsOpen(true));
-  useHotkeyAction("command-palette", () => setPaletteOpen(true));
+  // These surfaces render below the git-pending and git-missing early returns,
+  // so each waits for git: a press on those screens would stash state that
+  // pops after Retry.
+  useHotkeyAction("show-help", openHelp, gitInstalled.isSuccess);
+  useHotkeyAction("open-explore", openExplore, gitInstalled.isSuccess);
+  useHotkeyAction("open-my-work", openMyWork, gitInstalled.isSuccess);
+  useHotkeyAction(
+    "toggle-notifications",
+    toggleActivity,
+    gitInstalled.isSuccess,
+  );
+  useHotkeyAction(
+    "show-shortcuts",
+    () => setShortcutsOpen(true),
+    gitInstalled.isSuccess,
+  );
+  useHotkeyAction(
+    "command-palette",
+    () => setPaletteOpen(true),
+    gitInstalled.isSuccess,
+  );
   useHotkeyAction("cycle-theme", () => {
     const current = settingsRef.current;
     if (!current) return;
@@ -326,6 +352,8 @@ function App() {
       <CloneRepoDialog open={cloneOpen} onOpenChange={setCloneOpen} />
       <CreateRepoDialog open={createOpen} onOpenChange={setCreateOpen} />
       <ConfirmDialogHost />
+      <AppAnnouncer />
+      <OpenRepoLensKeeper />
       <ReconnectDialog />
       <UpdateChecker />
       <WhatsNew />

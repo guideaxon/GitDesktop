@@ -1,7 +1,10 @@
-import { CaretRightIcon } from "@phosphor-icons/react";
+import { CaretRightIcon, LockIcon } from "@phosphor-icons/react";
 import {
+  createContext,
   type KeyboardEvent,
   type ReactNode,
+  use,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -11,22 +14,28 @@ import { toast } from "sonner";
 import { CopyIconButton } from "@/components/CopyIconButton";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
+import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { MarkdownEditor } from "@/components/markdown-editor";
 import { PathText } from "@/components/path-text";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { DegradedListNotice } from "@/features/conversations/ConversationListPanel";
 import { reviewCommentsNotice } from "@/features/conversations/remote-section-state";
 import { Thread } from "@/features/conversations/Thread";
 import type { MentionSource } from "@/features/conversations/useMentionCandidates";
+import { useKeptDraft, useKeptOpen } from "@/features/diff/editor-keep";
+import { focusIsLost } from "@/lib/focus-lost";
 import type { PendingThreadWrites } from "@/lib/git/queries";
 import type {
   ApplyLinesResult,
   ForgeProvider,
   ReviewThreadOut,
 } from "@/lib/git/types";
-import { hasChordModifier, SUBMIT_HINT } from "@/lib/hotkeys/binding";
+import {
+  eventToBinding,
+  hasChordModifier,
+  SUBMIT_HINT,
+} from "@/lib/hotkeys/binding";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { pendingWriteReason } from "@/lib/offline-writes";
 import { toastError } from "@/lib/toast";
@@ -41,6 +50,11 @@ import { synthesizeThreadHunk } from "./suggestion-utils";
  * the same card inline against a hunk without the block wrapper.
  */
 
+/** Why the conversation won't take a thread reply (null = it will). A context,
+ *  not a prop, so the Files-tab anchors get it without the diff layers carrying
+ *  it; read only by {@link ReviewThreadCard}. */
+export const ThreadReplyHoldContext = createContext<string | null>(null);
+
 interface ThreadCallbacks {
   /** Feed a thread comment's body into the main conversation composer. */
   onQuote?: (body: string) => void;
@@ -49,15 +63,23 @@ interface ThreadCallbacks {
   /** Present when the viewer may resolve/unresolve; flips the thread state. */
   onResolve?: (threadId: string, resolved: boolean) => Promise<void>;
   /** Present when the viewer may edit their own thread comments; saves the new
-   *  body. Wired to a Thread's edit control only for a comment the viewer wrote. */
-  onEditComment?: (commentId: string, body: string) => void;
+   *  body. Wired to a Thread's edit control only for a comment the viewer wrote;
+   *  resolves whether the edit saved, as Thread's `onSaveEdit` does. */
+  onEditComment?: (
+    commentId: string,
+    body: string,
+  ) => boolean | Promise<boolean>;
   /** Present when the viewer may delete their own thread comments; opens the
    *  delete confirmation. Wired only for a comment the viewer wrote. */
   onDeleteComment?: (commentId: string) => void;
-  /** Holds an ALREADY-OPEN comment editor's Save — withholding `onEditComment`
-   *  only drops the menu entry, so a caller whose threads went stale sets this
-   *  too. Threaded straight through to every card's Thread. */
+  /** The caller's temporary hold over an ALREADY-OPEN comment editor: Save
+   *  holds silently. Set it whenever a stale arm withholds `onEditComment`,
+   *  or the open editor reads that absence as a lost permission. Threaded
+   *  straight through to every card's Thread. */
   editHeld?: boolean;
+  /** Why the viewer's own comments can't be edited (null = they can): holds the
+   *  Edit row and an open editor's Save with this reason. */
+  editHeldReason?: string | null;
   /** Replies and resolves in flight per thread, from the mutation cache, so a
    *  remounted card still holds its controls. Absent = only this card's own
    *  presses hold them. */
@@ -102,6 +124,8 @@ interface HunkLine {
   number: number | null;
   kind: "add" | "del" | "context";
   text: string;
+  /** `\ No newline at end of file` follows: the line has no terminator. */
+  noEol?: boolean;
 }
 
 /** The raw new-side text for lines `[from, to]` (inclusive, 1-based) of a hunk,
@@ -121,7 +145,13 @@ function newSideLines(
     const hit = byNumber.get(n);
     if (!hit) return null; // gap — range not fully in the hunk
     // Strip the single leading marker (+ or space); del lines have no number.
-    picked.push(hit.text.slice(1));
+    // Mirrors replace_file_lines (git/ops.rs), which Apply's verify compares
+    // against: line 1 sheds one leading BOM, and split_line_ending makes a
+    // terminated line shed one "\r" while an unterminated one keeps it.
+    let body = hit.text.slice(1);
+    const bom = String.fromCharCode(0xfeff);
+    if (n === 1 && body.startsWith(bom)) body = body.slice(1);
+    picked.push(hit.noEol ? body : body.replace(/\r$/, ""));
   }
   return picked;
 }
@@ -287,8 +317,12 @@ function parseHunk(hunk: string): HunkLine[] | null {
     // content, so it gets no new-side number and must not advance the counter
     // (otherwise every line after a no-trailing-newline transition shifts by one,
     // and Apply's expected_lines/startLine — which now rely on this numbering —
-    // would refuse a legitimate suggestion).
-    if (marker === "\\") continue;
+    // would refuse a legitimate suggestion). It marks that line unterminated.
+    if (marker === "\\") {
+      const prev = out.at(-1);
+      if (prev) prev.noEol = true;
+      continue;
+    }
     if (marker === "+") {
       out.push({ number: newNo, kind: "add", text: raw });
       newNo += 1;
@@ -513,6 +547,7 @@ export function ReviewThreadCard({
   onResolve,
   onEditComment,
   editHeld,
+  editHeldReason,
   onDeleteComment,
   pendingWrites,
   compact = false,
@@ -551,8 +586,20 @@ export function ReviewThreadCard({
    *  only surfaces whose forge autolinks the completed reference pass one. */
   mentions?: MentionSource;
 } & ThreadCallbacks) {
-  const [replying, setReplying] = useState(false);
-  const [replyBody, setReplyBody] = useState("");
+  // A reply open in a diff row comes back, with its text, when the rows
+  // remount around it; it is kept only while its box shows.
+  const replyKeptId = `reply:${thread.id}`;
+  // Only a box that claims its record on mount reopens: one that can't would
+  // open empty later, its text already dropped.
+  const [replying, setReplying] = useKeptOpen(
+    replyKeptId,
+    expanded && onReply !== undefined,
+  );
+  const replyKept = useKeptDraft(
+    expanded && onReply !== undefined && replying ? replyKeptId : null,
+  );
+  const replyBody = replyKept.text;
+  const setReplyBody = replyKept.setText;
   const [replyPending, setReplyPending] = useState(false);
   const [resolvePending, setResolvePending] = useState(false);
   // A write this card started OR one still in the cache from an earlier mount.
@@ -568,6 +615,9 @@ export function ReviewThreadCard({
     replyPaused,
     "Posting your reply…",
   );
+  // A held conversation keeps the reply box and its text (they're local); only
+  // the send holds.
+  const replyHeldReason = use(ThreadReplyHoldContext);
   // Mount-driven reveal: a layout effect keyed on `revealTarget` fires after the DOM
   // commit, so `rootRef` is live even for a card that mounted on this same click (its
   // resolved-group expander just opened) — no frame racing. Cleared via `onRevealed`
@@ -580,6 +630,27 @@ export function ReviewThreadCard({
     node.scrollIntoView({ block: "nearest", behavior: "auto" });
     onRevealed?.();
   }, [revealTarget, onRevealed]);
+  // A body that collapses under focus (a thread resolved elsewhere closing
+  // with its last editor) hands focus to the header, never to <body>. The body
+  // records that it held focus in its own ref cleanup, which runs before its
+  // removal, since the removal's focusout (if the engine fires one) names no
+  // target inside the card.
+  const headerRef = useRef<HTMLButtonElement>(null);
+  const bodyHeldFocus = useRef(false);
+  const bodyRef = useCallback(
+    (node: HTMLDivElement | null) => () => {
+      if (node?.contains(document.activeElement)) bodyHeldFocus.current = true;
+    },
+    [],
+  );
+  const wasExpanded = useRef(expanded);
+  useLayoutEffect(() => {
+    const collapsed = wasExpanded.current && !expanded;
+    wasExpanded.current = expanded;
+    const held = bodyHeldFocus.current;
+    bodyHeldFocus.current = false;
+    if (collapsed && held && focusIsLost()) headerRef.current?.focus();
+  }, [expanded]);
   // Suggestion blocks applied in THIS view, keyed `${commentId}:${blockIndex}` — a
   // confusing re-click is prevented (the backend content-verify would reject a real
   // re-apply).
@@ -606,18 +677,22 @@ export function ReviewThreadCard({
   const showExcerpt = !compact && effectiveHunk !== "";
 
   async function submitReply() {
+    if (replyHeldReason !== null) return;
     if (!onReply || !replyBody.trim() || replyBusy) return;
     setReplyPending(true);
+    replyKept.setBusy(true);
     try {
       await onReply(thread.id, replyBody.trim());
       // Clear only after the reply lands — a failure keeps the draft so the
       // user doesn't lose what they typed.
+      replyKept.forget();
       setReplyBody("");
       setReplying(false);
     } catch (e) {
       toastError(e);
     } finally {
       setReplyPending(false);
+      replyKept.setBusy(false);
     }
   }
 
@@ -634,7 +709,11 @@ export function ReviewThreadCard({
   }
 
   return (
-    <div ref={rootRef} className={cn("border", compact ? "text-xs" : "")}>
+    <div
+      ref={rootRef}
+      className={cn("border", compact ? "text-xs" : "")}
+      data-keep-id={replyKeptId}
+    >
       <div
         className={cn(
           "flex items-center gap-2",
@@ -642,6 +721,7 @@ export function ReviewThreadCard({
         )}
       >
         <button
+          ref={headerRef}
           type="button"
           data-thread-id={thread.id}
           aria-expanded={expanded}
@@ -695,6 +775,7 @@ export function ReviewThreadCard({
 
       {expanded && (
         <div
+          ref={bodyRef}
           className={cn(
             "space-y-3 border-t",
             compact ? "px-2 py-2" : "px-3 py-2",
@@ -719,6 +800,7 @@ export function ReviewThreadCard({
                     : undefined
                 }
                 editHeld={editHeld}
+                editHeldReason={editHeldReason}
                 onDelete={
                   onDeleteComment && c.viewerDidAuthor
                     ? () => onDeleteComment(c.id)
@@ -731,7 +813,14 @@ export function ReviewThreadCard({
                   <div className="space-y-3">
                     {splitSuggestionSegments(body).map((seg, i) =>
                       seg.kind === "md" ? (
-                        <Markdown key={i} refs={mentions?.refs}>
+                        <Markdown
+                          key={i}
+                          refs={mentions?.refs}
+                          hostedImages={hostedImagesFor(
+                            mentions?.refs?.repoPath,
+                            mentions?.ghHost,
+                          )}
+                        >
                           {seg.text}
                         </Markdown>
                       ) : (
@@ -758,35 +847,65 @@ export function ReviewThreadCard({
           })}
           {onReply &&
             (replying ? (
-              <div className="space-y-2">
+              // Marked as an editor open in a diff: a rebuild would drop its text.
+              <div className="space-y-2" data-diff-editor="">
+                {/* Not a live region: the always-mounted span below announces it. */}
+                {replyHeldReason !== null && (
+                  <p className="flex items-start gap-1.5 text-muted-foreground text-xs">
+                    <LockIcon aria-hidden className="mt-px size-3.5 shrink-0" />
+                    <span>
+                      <span className="font-medium text-foreground">
+                        {replyHeldReason}
+                      </span>
+                      {replyBody.trim() &&
+                        " Your reply is kept; Cancel discards it."}
+                    </span>
+                  </p>
+                )}
+                <span aria-live="polite" className="sr-only">
+                  {replyHeldReason ?? ""}
+                </span>
                 <MarkdownEditor
                   aria-label="Reply to review thread"
                   placeholder="Reply…"
                   value={replyBody}
                   onChange={setReplyBody}
                   onKeyDown={(e) => {
-                    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                    if (eventToBinding(e) === "mod+enter") {
                       // preventDefault unconditionally: `commit` is bound to
                       // mod+enter and fires inside editable targets, so a chord
                       // this handler declines to submit would otherwise reach
                       // the global action.
                       e.preventDefault();
-                      if (replyBody.trim() && !replyBusy) submitReply();
+                      if (
+                        replyBody.trim() &&
+                        !replyBusy &&
+                        replyHeldReason === null
+                      )
+                        submitReply();
                     }
                   }}
                   rows={2}
                   textareaClassName="max-h-32 min-h-12 resize-y"
                   mentions={mentions}
+                  hostedImages={hostedImagesFor(
+                    mentions?.refs?.repoPath,
+                    mentions?.ghHost,
+                  )}
                 />
                 <div className="flex items-center gap-2">
                   <DisabledReasonButton
                     variant="outline"
                     size="sm"
-                    disabled={!replyBody.trim() || replyBusy}
+                    disabled={
+                      !replyBody.trim() || replyBusy || replyHeldReason !== null
+                    }
                     reason={(() => {
                       switch (true) {
                         case replyBusy:
                           return replyBusyReason;
+                        case replyHeldReason !== null:
+                          return replyHeldReason;
                         case !replyBody.trim():
                           return "Write a reply first";
                         default:
@@ -809,6 +928,7 @@ export function ReviewThreadCard({
                     disabled={replyPending}
                     reason={replyBusyReason}
                     onClick={() => {
+                      replyKept.forget();
                       setReplying(false);
                       setReplyBody("");
                     }}
@@ -818,14 +938,18 @@ export function ReviewThreadCard({
                 </div>
               </div>
             ) : (
-              <Button
+              // Always a DisabledReasonButton, so a hold landing under focus
+              // keeps the same focusable node.
+              <DisabledReasonButton
                 variant="ghost"
                 size="xs"
                 className="text-muted-foreground"
+                disabled={replyHeldReason !== null}
+                reason={replyHeldReason}
                 onClick={() => setReplying(true)}
               >
                 Reply…
-              </Button>
+              </DisabledReasonButton>
             ))}
         </div>
       )}
@@ -887,6 +1011,7 @@ export function ReviewThreadList({
   onEditComment,
   onDeleteComment,
   editHeld,
+  editHeldReason,
   pendingWrites,
   provider = "github",
   apply,
@@ -1058,6 +1183,7 @@ export function ReviewThreadList({
                   onEditComment={onEditComment}
                   onDeleteComment={onDeleteComment}
                   editHeld={editHeld}
+                  editHeldReason={editHeldReason}
                   pendingWrites={pendingWrites}
                   provider={provider}
                   apply={apply}
@@ -1092,6 +1218,7 @@ export function ReviewThreadList({
                         onEditComment={onEditComment}
                         onDeleteComment={onDeleteComment}
                         editHeld={editHeld}
+                        editHeldReason={editHeldReason}
                         pendingWrites={pendingWrites}
                         provider={provider}
                         apply={apply}
@@ -1136,6 +1263,7 @@ export function ReviewThreadsBlock({
   onEditComment,
   onDeleteComment,
   editHeld,
+  editHeldReason,
   pendingWrites,
   provider = "github",
   apply,
@@ -1221,6 +1349,7 @@ export function ReviewThreadsBlock({
           onEditComment={onEditComment}
           onDeleteComment={onDeleteComment}
           editHeld={editHeld}
+          editHeldReason={editHeldReason}
           pendingWrites={pendingWrites}
           provider={provider}
           apply={apply}

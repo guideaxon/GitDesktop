@@ -6,6 +6,7 @@ import type {
   FileDiff,
   IgnoredFile,
   PathListingEntry,
+  RemoteLens,
   StagedDiff,
   UnignoreRule,
 } from "../types";
@@ -15,8 +16,15 @@ export const gitDiffFile = (
   filePath: string,
   staged: boolean,
   untracked: boolean,
+  ignoreWhitespace = false,
 ) =>
-  invoke<FileDiff>("git_diff_file", { repoPath, filePath, staged, untracked });
+  invoke<FileDiff>("git_diff_file", {
+    repoPath,
+    filePath,
+    staged,
+    untracked,
+    ignoreWhitespace,
+  });
 
 /** A single file's cumulative diff in an agent session worktree, against the
  *  session's base commit (committed turns + uncommitted edits; new untracked
@@ -25,7 +33,14 @@ export const gitSessionFileDiff = (
   repoPath: string,
   filePath: string,
   base: string,
-) => invoke<FileDiff>("git_session_file_diff", { repoPath, filePath, base });
+  ignoreWhitespace = false,
+) =>
+  invoke<FileDiff>("git_session_file_diff", {
+    repoPath,
+    filePath,
+    base,
+    ignoreWhitespace,
+  });
 
 /** Staged diff vs HEAD. With `worktree: true` it instead returns ALL in-progress
  *  tracked changes (staged + unstaged) vs HEAD — for naming a branch off work
@@ -75,6 +90,10 @@ export interface FileBytes {
   /** Past the byte cap, or a raster whose header declares more than the
    *  webview's decoder should be handed. */
   tooLarge: boolean;
+  /** u64 rides as a JS number (byte sizes stay < 2^53), like BlobSizes/stats.
+   *  Null when unknown: dimension refusals, and a working-tree file that grew
+   *  past the cap mid-read. */
+  size: number | null;
 }
 
 /** File content at a rev (null rev = working tree; null result = absent).
@@ -111,6 +130,13 @@ export const gitBlobSizes = (
     worktreeFile,
     anchorCommit,
   });
+
+export const githubBlobSizes = (
+  repoPath: string,
+  oldOid: string | null,
+  newOid: string | null,
+  lens: RemoteLens,
+) => invoke<BlobSizes>("github_blob_sizes", { repoPath, oldOid, newOid, lens });
 
 /** Decode base64 file bytes (from git_file_base64) to a UTF-8 string. */
 export function decodeBase64Utf8(b64: string): string {
@@ -171,14 +197,22 @@ export const gitReplaceFileLines = (
     stageWhenClean,
   });
 
+/** One line of an untracked file to discard: its 1-based number and the text
+ *  the diff showed there, without the line terminator. */
+export interface DiscardLine {
+  line: number;
+  text: string;
+}
+
 /** Discards selected lines from an untracked (new) file — removes just those
  *  1-based line numbers and rewrites it in place (the file stays untracked).
  *  Used for line/hunk discard of a new file, where reverse-applying a patch
- *  would delete the whole file instead. */
+ *  would delete the whole file instead. Refuses, writing nothing, when any
+ *  line no longer holds its `text`. */
 export const gitDiscardUntrackedLines = (
   repoPath: string,
   path: string,
-  lines: number[],
+  lines: DiscardLine[],
 ) => invoke<void>("git_discard_untracked_lines", { repoPath, path, lines });
 
 /** Appends ignore patterns to the repo root `.gitignore` (created if absent),

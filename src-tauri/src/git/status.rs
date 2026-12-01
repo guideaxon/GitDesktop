@@ -1,16 +1,16 @@
 use tauri::State;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult, PushMultiRefCause};
 use crate::git::branches::{
     push_destination_fields, read_refs_with_push_destination, validate_ref_name,
 };
 use crate::git::diff::git_config_bool;
 use crate::git::remote::{
-    is_named_remote, parse_upstream_tracking, remote_head_branch, Upstream,
-    UPSTREAM_TRACKING_FORMAT,
+    is_named_remote, parse_upstream_tracking, remote_head_target, tracking_line,
+    upstream_is_remote_default, Upstream, UPSTREAM_TRACKING_FORMAT,
 };
 use crate::git::runner::{run_git, DEFAULT_TIMEOUT};
-use crate::git::types::{BranchHead, ChangeKind, FileEntry, RepoStatus};
+use crate::git::types::{BranchHead, ChangeKind, FileEntry, RepoStatus, SubmoduleChange};
 use crate::state::AppState;
 
 /// Core of [`git_status`], callable outside a Tauri context (e.g. the Tier-3 MCP
@@ -56,7 +56,9 @@ pub async fn git_status(_state: State<'_, AppState>, repo_path: String) -> AppRe
 /// toward inaction: any failed read leaves its facts None/false. One spawn per upstream
 /// (two on a git without the push atoms); a cross-name upstream, a push remote other
 /// than the upstream's, or a destination other than a live upstream adds one config
-/// listing, and a refused bare push the remote-HEAD probe.
+/// listing, and a refused bare push the remote-HEAD probe. Without the atoms the
+/// remote-default compare derives the upstream's tracking ref by name, exact only under
+/// the default fetch refspec.
 async fn fill_upstream_facts(repo_path: &str, head: &mut BranchHead) {
     let (Some(name), Some(_)) = (head.name.clone(), head.upstream.as_ref()) else {
         return;
@@ -110,10 +112,31 @@ async fn fill_upstream_facts(repo_path: &str, head: &mut BranchHead) {
         return;
     }
     head.push_name_mismatch = true;
-    head.upstream_is_remote_default = match remote_head_branch(repo_path, &remote).await {
-        Ok(Some(default)) => Some(default == up),
-        _ => None,
-    };
+    head.upstream_is_remote_default =
+        match tracking_line_upstream_ref(&text, &refname, &remote, &up) {
+            Some(full) => match remote_head_target(repo_path, &remote).await {
+                Ok(target) => upstream_is_remote_default(target.as_deref(), &full),
+                Err(_) => None,
+            },
+            None => None,
+        };
+}
+
+/// The upstream's full tracking ref: `%(upstream)`, the last push-destination atom, or
+/// on a read that fell back without the atoms `refs/remotes/<remote>/<upstream>`, exact
+/// only under the default fetch refspec. None when the line isn't `refname`'s or the
+/// atom is empty.
+fn tracking_line_upstream_ref(
+    text: &str,
+    refname: &str,
+    remote: &str,
+    upstream: &str,
+) -> Option<String> {
+    let line = tracking_line(text, refname)?;
+    match line.upstream_atom() {
+        Some(full) => Some(full.to_string()).filter(|f| !f.is_empty()),
+        None => Some(format!("refs/remotes/{remote}/{upstream}")),
+    }
 }
 
 /// What one tracking line says about the upstream, before any config read.
@@ -212,28 +235,189 @@ fn remote_is_mirror(config: &[ConfigEntry], remote: &str) -> bool {
         .is_some_and(|(_, v)| git_config_bool(v.as_deref()) != Some(false))
 }
 
-/// The one config listing the push decisions read; `None` when it failed, which callers
-/// treat as "not refused" and "no destination claimed".
-async fn push_config(repo_path: &str) -> Option<Vec<ConfigEntry>> {
+/// The parsed `git config -z --list` one push decision reads, so a single listing serves
+/// every check of that decision.
+pub(crate) struct PushConfig(Vec<ConfigEntry>);
+
+impl PushConfig {
+    /// `branch`'s configured push remote ([`configured_push_remote`]) with the key that
+    /// won: `branch.<b>.pushRemote` whenever it is set, empty included, else
+    /// `remote.pushDefault`. None when neither key is set.
+    pub(crate) fn push_remote_setting(&self, branch: &str) -> Option<(String, &str)> {
+        let value = configured_push_remote(&self.0, Some(branch))?;
+        let own = format!("branch.{branch}.pushRemote");
+        let key = if config_last(&self.0, &own).is_some() {
+            own
+        } else {
+            "remote.pushDefault".to_string()
+        };
+        Some((key, value))
+    }
+
+    /// The remote git routes a bare push of `head` to ([`bare_push_remote`]); None when
+    /// the winning value is empty, where git has no push destination at all.
+    pub(crate) fn bare_push_remote(&self, head: Option<&str>) -> Option<&str> {
+        Some(bare_push_remote(&self.0, head)).filter(|r| !r.is_empty())
+    }
+
+    /// Why a bare push to `remote` can send more refs than HEAD's branch: `remote`'s own
+    /// non-empty `remote.<r>.push` refspecs, which git uses ahead of push.default, else
+    /// `push.default=matching` (git compares the value case-sensitively); None otherwise.
+    pub(crate) fn multi_ref_cause(&self, remote: &str) -> Option<PushMultiRefCause> {
+        if config_values(&self.0, &format!("remote.{remote}.push"))
+            .any(|refspec| !refspec.trim().is_empty())
+        {
+            return Some(PushMultiRefCause::Refspecs);
+        }
+        (config_last(&self.0, "push.default") == Some("matching"))
+            .then_some(PushMultiRefCause::Matching)
+    }
+
+    /// [`triangular_simple_destination`] over this listing.
+    pub(crate) fn triangular_simple_destination(
+        &self,
+        name: &str,
+        upstream_remote: &str,
+    ) -> (Option<String>, Option<String>) {
+        triangular_simple_destination(&self.0, name, upstream_remote)
+    }
+
+    /// Whether `remote.<r>.fetch` is exactly git's standard refspec for `remote`, the one
+    /// layout under which `refs/remotes/<r>/<b>` is branch `b`'s tracking ref. Any other
+    /// entry beside it (a branch refspec, a negative `^` one) can move or hide that ref.
+    pub(crate) fn has_standard_fetch_refspec(&self, remote: &str) -> bool {
+        let standard = format!("refs/heads/*:refs/remotes/{remote}/*");
+        let mut fetch = config_values(&self.0, &format!("remote.{remote}.fetch"));
+        matches!(
+            (fetch.next(), fetch.next()),
+            (Some(refspec), None) if refspec.trim().trim_start_matches('+') == standard
+        )
+    }
+
+    /// Every `remote.<r>.fetch` value in config order, joined with `\n` and nothing after
+    /// the last: the text `config --get-all` prints, minus its final newline. A valueless
+    /// entry is an empty line; unset is empty.
+    pub(crate) fn fetch_entries(&self, remote: &str) -> String {
+        config_values(&self.0, &format!("remote.{remote}.fetch"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Every other remote's `remote.<r>.fetch` values, in config order and joined like
+    /// [`Self::fetch_entries`]. The remote name runs from `remote.` to the key's LAST dot,
+    /// so a dotted name stays whole; a key with no subsection names no remote.
+    pub(crate) fn other_fetch_entries(&self, remote: &str) -> String {
+        self.0
+            .iter()
+            .filter(|(k, _)| {
+                k.strip_prefix("remote.")
+                    .and_then(|rest| rest.rsplit_once('.'))
+                    .is_some_and(|(name, var)| var == "fetch" && name != remote)
+            })
+            .map(|(_, v)| v.as_deref().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// `branch.<b>.remote`, the last value set; None when unset.
+    pub(crate) fn branch_remote(&self, branch: &str) -> Option<&str> {
+        config_last(&self.0, &format!("branch.{branch}.remote"))
+    }
+
+    /// A listing parsed from `git config -z --list` text, for pure tests.
+    #[cfg(test)]
+    pub(crate) fn from_listing(text: &str) -> Self {
+        PushConfig(parse_config_list(text))
+    }
+}
+
+/// The push config listing, strict: a failed listing is that error, never "no mirror".
+pub(crate) async fn push_config_strict(repo_path: &str) -> AppResult<PushConfig> {
     let out = run_git(
         Some(repo_path),
         &["config", "-z", "--list"],
         DEFAULT_TIMEOUT,
     )
-    .await
-    .ok()?;
-    Some(parse_config_list(&out.stdout_lossy()))
+    .await?;
+    Ok(PushConfig(parse_config_list(&out.stdout_lossy())))
+}
+
+/// The status read's listing; `None` when it failed, which callers treat as "not
+/// refused" and "no destination claimed".
+async fn push_config(repo_path: &str) -> Option<Vec<ConfigEntry>> {
+    push_config_strict(repo_path).await.ok().map(|c| c.0)
+}
+
+/// git's push remote ahead of the branch's own remote: `branch.<n>.pushRemote`, then
+/// `remote.pushDefault`. A detached HEAD (`None`) reads only the latter.
+fn configured_push_remote<'a>(config: &'a [ConfigEntry], name: Option<&str>) -> Option<&'a str> {
+    name.and_then(|n| config_last(config, &format!("branch.{n}.pushRemote")))
+        .or_else(|| config_last(config, "remote.pushDefault"))
+}
+
+/// The remote git routes a bare push to: the configured push remote, else HEAD's own
+/// `branch.<n>.remote`, else [`default_remote`] (a detached HEAD skips both branch keys).
+fn bare_push_remote<'a>(config: &'a [ConfigEntry], head: Option<&str>) -> &'a str {
+    configured_push_remote(config, head)
+        .or_else(|| head.and_then(|h| config_last(config, &format!("branch.{h}.remote"))))
+        .unwrap_or_else(|| default_remote(config))
+}
+
+/// git's last-resort remote: the only configured remote when exactly one exists, else
+/// `origin`. Any `remote.<name>.*` key in any scope makes a remote, url or not, except a
+/// name starting with `/` (all measured, git 2.51.1).
+fn default_remote(config: &[ConfigEntry]) -> &str {
+    let mut names = config.iter().filter_map(|(k, _)| {
+        let (name, _) = k.strip_prefix("remote.")?.rsplit_once('.')?;
+        (!name.starts_with('/')).then_some(name)
+    });
+    match names.next() {
+        Some(first) if names.all(|n| n == first) => first,
+        _ => "origin",
+    }
+}
+
+/// The remote a push goes to: one the op names, or a bare push's, resolved from HEAD.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PushRemote<'a> {
+    Named(&'a str),
+    Bare { head: Option<&'a str> },
+}
+
+/// [`PushRemoteIsMirror`](AppError::PushRemoteIsMirror) when `target`'s remote is a
+/// mirror ([`remote_is_mirror`]), naming the remote the op itself uses.
+pub(crate) fn mirror_refusal(config: &PushConfig, target: PushRemote<'_>) -> AppResult<()> {
+    let remote = match target {
+        PushRemote::Named(r) => r,
+        PushRemote::Bare { head } => bare_push_remote(&config.0, head),
+    };
+    if remote_is_mirror(&config.0, remote) {
+        return Err(AppError::PushRemoteIsMirror {
+            remote: crate::git::remote::redact_url_userinfo(remote),
+        });
+    }
+    Ok(())
+}
+
+/// Every app push to a mirror remote is refused here, before git runs: a bare push to
+/// one mirrors every ref and deletes what the clone lacks, detached HEAD included, and
+/// git refuses any refspec push to one (both measured, git 2.51.1). The remote is the
+/// one the op itself uses.
+pub(crate) async fn refuse_mirror_push(repo_path: &str, target: PushRemote<'_>) -> AppResult<()> {
+    mirror_refusal(&push_config_strict(repo_path).await?, target)
 }
 
 /// Reads the push config [`bare_push_would_be_refused`] decides on. The branch's own
-/// remote is the upstream's, which exists only while `branch.<n>.remote` is set.
+/// remote is the upstream's, which exists only while `branch.<n>.remote` is set. A
+/// mirror push remote is never refused by name: git mirror-pushes there instead.
 fn bare_push_refused(config: &[ConfigEntry], name: &str, upstream_remote: &str) -> bool {
     let push_default = config_last(config, "push.default");
     let branch_push_remote = config_last(config, &format!("branch.{name}.pushRemote"));
     let remote_push_default = config_last(config, "remote.pushDefault");
-    let push_remote = branch_push_remote
-        .or(remote_push_default)
-        .unwrap_or(upstream_remote);
+    let push_remote = configured_push_remote(config, Some(name)).unwrap_or(upstream_remote);
+    if remote_is_mirror(config, push_remote) {
+        return false;
+    }
     let remote_has_push_refspec = config_values(config, &format!("remote.{push_remote}.push"))
         .any(|refspec| !refspec.trim().is_empty());
     bare_push_would_be_refused(
@@ -251,7 +435,7 @@ fn bare_push_refused(config: &[ConfigEntry], name: &str, upstream_remote: &str) 
 /// branch under its own name there, yet `%(push)` resolves nothing for it (measured
 /// empty, git 2.51.1, in `push_destination_matrix`). A push remote with its own push
 /// refspecs claims nothing: git's bare push sends every one of them, as configured. A
-/// mirror push remote is left to [`configured_destination`], which clears it on both paths.
+/// mirror push remote is cleared by [`configured_destination`], on both paths.
 fn triangular_simple_destination(
     config: &[ConfigEntry],
     name: &str,
@@ -260,9 +444,7 @@ fn triangular_simple_destination(
     if !matches!(config_last(config, "push.default"), None | Some("simple")) {
         return (None, None);
     }
-    let push_remote = config_last(config, &format!("branch.{name}.pushRemote"))
-        .or(config_last(config, "remote.pushDefault"))
-        .unwrap_or(upstream_remote);
+    let push_remote = configured_push_remote(config, Some(name)).unwrap_or(upstream_remote);
     let has_refspec = config_values(config, &format!("remote.{push_remote}.push"))
         .any(|refspec| !refspec.trim().is_empty());
     if push_remote == upstream_remote || !is_named_remote(push_remote) || has_refspec {
@@ -273,10 +455,13 @@ fn triangular_simple_destination(
 
 /// Where a bare push lands once the push config is read, from the atoms' destination:
 /// `push.default=matching` resolves `%(push)` like `current` but only updates branches
-/// both ends already have, so it never creates one; triangular `simple` lands where the
-/// atoms resolve nothing. The remote must be a configured one (a pushRemote can name a
-/// URL) and no mirror (`remote.<r>.mirror`: git's bare push mirrors every ref there, as
-/// configured); a failed listing claims nothing.
+/// both ends already have, so it never creates one and claims nothing; triangular `simple`
+/// lands where the atoms resolve nothing. The checks are that the remote is a
+/// configured one (a pushRemote can name a URL) and no mirror (every app push to one is
+/// refused, [`refuse_mirror_push`]); a failed listing claims nothing. It does not detect
+/// several push URLs, a single push URL that names another repository, the remote's own
+/// push refspecs on the atoms arm (the triangular arm claims nothing under them), or a
+/// remapped fetch refspec, so a named destination may still be one of those shapes.
 fn configured_destination(
     config: Option<&[ConfigEntry]>,
     name: &str,
@@ -307,26 +492,23 @@ fn configured_destination(
 }
 
 /// The push destination off the first line of a tracking read, its atoms after the
-/// shared format's four fields, plus the raw `%(push:remotename)`; None/None and empty
+/// shared format's fields, plus the raw `%(push:remotename)`; None/None and empty
 /// when the line is missing, names another ref, or the read fell back without the atoms.
 fn tracking_line_push_destination(
     text: &str,
     refname: &str,
     name: &str,
 ) -> ((Option<String>, Option<String>), String) {
-    let none = ((None, None), String::new());
-    let Some(line) = text.lines().next() else {
-        return none;
+    let Some(line) = tracking_line(text, refname) else {
+        return ((None, None), String::new());
     };
-    let fields: Vec<&str> = line.split('\0').collect();
-    if fields.first() != Some(&refname) {
-        return none;
-    }
-    let upstream_remoteref = fields.get(1).copied().unwrap_or("");
-    let upstream_remote = fields.get(2).copied().unwrap_or("");
-    let atoms = fields.get(4..).unwrap_or(&[]);
-    let dest = push_destination_fields(name, atoms, upstream_remote, upstream_remoteref);
-    (dest, atoms.first().copied().unwrap_or("").to_string())
+    let dest = push_destination_fields(
+        name,
+        line.atoms(),
+        line.upstream_remote(),
+        line.upstream_remoteref(),
+    );
+    (dest, line.push_remotename().unwrap_or("").to_string())
 }
 
 /// push.default unset/`simple` refuses a bare push when the upstream's name differs
@@ -425,26 +607,36 @@ pub fn parse_status_v2(text: &str) -> RepoStatus {
                 // 1 XY sub mH mI mW hH hI path
                 let mut fields = token.splitn(9, ' ');
                 let xy = fields.nth(1).unwrap_or("..");
-                let path = fields.nth(6).unwrap_or("");
+                let sub_field = fields.next().unwrap_or("");
+                let mw = fields.nth(2).unwrap_or("");
+                let sub = submodule_change(sub_field, mw);
+                let path = fields.nth(2).unwrap_or("");
                 if path.is_empty() {
                     continue;
                 }
-                entries.push(entry_from_xy(xy, path, None));
+                entries.push(entry_from_xy(xy, path, None, sub));
             }
             Some('2') => {
                 // 2 XY sub mH mI mW hH hI Xscore path  (NUL)  origPath
                 let mut fields = token.splitn(10, ' ');
                 let xy = fields.nth(1).unwrap_or("..");
-                let path = fields.nth(7).unwrap_or("");
+                let sub_field = fields.next().unwrap_or("");
+                let mw = fields.nth(2).unwrap_or("");
+                let sub = submodule_change(sub_field, mw);
+                let path = fields.nth(3).unwrap_or("");
                 let orig = tokens.next().map(|s| s.to_string());
                 if path.is_empty() {
                     continue;
                 }
-                entries.push(entry_from_xy(xy, path, orig));
+                entries.push(entry_from_xy(xy, path, orig, sub));
             }
             Some('u') => {
                 // u XY sub m1 m2 m3 mW h1 h2 h3 path
-                let path = token.splitn(11, ' ').nth(10).unwrap_or("");
+                let mut fields = token.splitn(11, ' ');
+                let sub_field = fields.nth(2).unwrap_or("");
+                let mw = fields.nth(3).unwrap_or("");
+                let sub = submodule_change(sub_field, mw);
+                let path = fields.nth(3).unwrap_or("");
                 if path.is_empty() {
                     continue;
                 }
@@ -453,6 +645,7 @@ pub fn parse_status_v2(text: &str) -> RepoStatus {
                     orig_path: None,
                     staged: None,
                     unstaged: Some(ChangeKind::Conflicted),
+                    submodule: sub,
                 });
             }
             Some('?') => {
@@ -465,6 +658,7 @@ pub fn parse_status_v2(text: &str) -> RepoStatus {
                     orig_path: None,
                     staged: None,
                     unstaged: Some(ChangeKind::Untracked),
+                    submodule: None,
                 });
             }
             _ => {} // '!' ignored entries and anything unknown
@@ -476,7 +670,12 @@ pub fn parse_status_v2(text: &str) -> RepoStatus {
     RepoStatus { branch, entries }
 }
 
-fn entry_from_xy(xy: &str, path: &str, orig_path: Option<String>) -> FileEntry {
+fn entry_from_xy(
+    xy: &str,
+    path: &str,
+    orig_path: Option<String>,
+    submodule: Option<SubmoduleChange>,
+) -> FileEntry {
     let mut chars = xy.chars();
     let x = chars.next().unwrap_or('.');
     let y = chars.next().unwrap_or('.');
@@ -485,13 +684,27 @@ fn entry_from_xy(xy: &str, path: &str, orig_path: Option<String>) -> FileEntry {
         orig_path,
         staged: change_kind(x),
         unstaged: change_kind(y),
+        submodule,
     }
+}
+
+/// Porcelain v2's submodule field: `S<c><m><u>` on a submodule record, `N...` on any
+/// other; a missing flag character reads false. `mw` is the record's worktree mode,
+/// which alone tells a typechange's direction (both directions carry `T` and the token).
+fn submodule_change(field: &str, mw: &str) -> Option<SubmoduleChange> {
+    let flags = field.strip_prefix('S')?.as_bytes();
+    Some(SubmoduleChange {
+        commit_changed: flags.first() == Some(&b'C'),
+        tracked_modified: flags.get(1) == Some(&b'M'),
+        untracked: flags.get(2) == Some(&b'U'),
+        worktree_is_gitlink: mw == "160000",
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::runner::run_git_raw;
+    use crate::git::runner::{run_git_raw, TEST_GIT_HANG_GUARD};
 
     fn z(parts: &[&str]) -> String {
         parts.join("\0")
@@ -596,6 +809,255 @@ mod tests {
         assert_eq!(s.entries[0].orig_path.as_deref(), Some("util.js"));
         assert_eq!(s.entries[0].staged, Some(ChangeKind::Renamed));
         assert_eq!(s.entries[1].path, "app.js");
+    }
+
+    /// A submodule token over a gitlink worktree (`mW == 160000`).
+    fn flags(c: bool, m: bool, u: bool) -> Option<SubmoduleChange> {
+        Some(SubmoduleChange {
+            commit_changed: c,
+            tracked_modified: m,
+            untracked: u,
+            worktree_is_gitlink: true,
+        })
+    }
+
+    /// The same token over a worktree that is no gitlink: a file, or nothing (`000000`).
+    fn off_gitlink(c: bool, m: bool, u: bool) -> Option<SubmoduleChange> {
+        flags(c, m, u).map(|s| SubmoduleChange {
+            worktree_is_gitlink: false,
+            ..s
+        })
+    }
+
+    /// The measured git 2.51.1 records (shas shortened): each row's token, XY and path.
+    #[test]
+    fn submodule_token_parses_on_ordinary_records() {
+        let g = "160000 160000 160000 e69de29 e69de29";
+        let rows = [
+            (
+                format!("1 .M S..U {g} s_untracked"),
+                "s_untracked",
+                flags(false, false, true),
+            ),
+            (
+                format!("1 .M S.M. {g} s_modified"),
+                "s_modified",
+                flags(false, true, false),
+            ),
+            (
+                format!("1 .M SC.. {g} s_newcommits"),
+                "s_newcommits",
+                flags(true, false, false),
+            ),
+            (
+                format!("1 .M SCMU {g} s_all"),
+                "s_all",
+                flags(true, true, true),
+            ),
+            (
+                format!("1 .M SC.. {g} s_rewound"),
+                "s_rewound",
+                flags(true, false, false),
+            ),
+            (
+                "1 D. S... 160000 000000 000000 e69de29 0000000 s_deleted".to_string(),
+                "s_deleted",
+                off_gitlink(false, false, false),
+            ),
+            (
+                "1 .D S... 160000 160000 000000 e69de29 e69de29 s_gone".to_string(),
+                "s_gone",
+                off_gitlink(false, false, false),
+            ),
+            (
+                "1 M. S... 160000 160000 160000 e69de29 4b825dc s_staged".to_string(),
+                "s_staged",
+                flags(false, false, false),
+            ),
+            (
+                "1 MM SC.U 160000 160000 160000 e69de29 4b825dc s_stagedmore".to_string(),
+                "s_stagedmore",
+                flags(true, false, true),
+            ),
+            (
+                "1 .T S... 160000 160000 100644 e69de29 e69de29 s_file".to_string(),
+                "s_file",
+                off_gitlink(false, false, false),
+            ),
+            (
+                "1 .T SC.. 100644 100644 160000 e69de29 e69de29 was_file".to_string(),
+                "was_file",
+                flags(true, false, false),
+            ),
+            // A staged typechange's direction rides the modes too: file -> submodule, then back.
+            (
+                "1 T. S... 100644 160000 160000 e69de29 e69de29 became_sub".to_string(),
+                "became_sub",
+                flags(false, false, false),
+            ),
+            (
+                "1 T. S... 160000 100644 100644 e69de29 e69de29 became_file".to_string(),
+                "became_file",
+                off_gitlink(false, false, false),
+            ),
+            (
+                "1 A. S... 000000 160000 160000 0000000 e69de29 newsub".to_string(),
+                "newsub",
+                flags(false, false, false),
+            ),
+            // The path is the splitn remainder, spaces included.
+            (
+                format!("1 .M S..U {g} libs/my dep"),
+                "libs/my dep",
+                flags(false, false, true),
+            ),
+        ];
+        let mut parts: Vec<&str> = vec!["# branch.head main"];
+        parts.extend(rows.iter().map(|(record, _, _)| record.as_str()));
+        parts.push("");
+        let s = parse_status_v2(&z(&parts));
+        assert_eq!(s.entries.len(), rows.len());
+        for (entry, (record, path, sub)) in s.entries.iter().zip(&rows) {
+            assert_eq!(entry.path, *path, "{record}");
+            assert_eq!(entry.submodule, *sub, "{record}");
+        }
+        let kinds: Vec<_> = s.entries.iter().map(|e| (e.staged, e.unstaged)).collect();
+        use ChangeKind::*;
+        assert_eq!(
+            kinds,
+            [
+                (None, Some(Modified)),
+                (None, Some(Modified)),
+                (None, Some(Modified)),
+                (None, Some(Modified)),
+                (None, Some(Modified)),
+                (Some(Deleted), None),
+                (None, Some(Deleted)),
+                (Some(Modified), None),
+                (Some(Modified), Some(Modified)),
+                (None, Some(Typechange)),
+                (None, Some(Typechange)),
+                (Some(Typechange), None),
+                (Some(Typechange), None),
+                (Some(Added), None),
+                (None, Some(Modified)),
+            ]
+        );
+        // A token cut short reads its missing flags as false.
+        assert_eq!(submodule_change("SC", "160000"), flags(true, false, false));
+        assert_eq!(submodule_change("S", "160000"), flags(false, false, false));
+        assert_eq!(submodule_change("N...", "160000"), None);
+        assert_eq!(submodule_change("", "160000"), None);
+        // Only the gitlink mode reads as one; a missing mode does not.
+        for mw in ["", "100755", "120000"] {
+            assert_eq!(
+                submodule_change("S...", mw),
+                off_gitlink(false, false, false)
+            );
+        }
+    }
+
+    #[test]
+    fn submodule_token_parses_on_unmerged_records() {
+        let text = z(&[
+            "u UU S... 160000 160000 160000 160000 e69de29 4b825dc 8ab686e sub",
+            "u UU S.MU 160000 160000 160000 160000 e69de29 4b825dc 8ab686e libs/my dep",
+            "u UU N... 100644 100644 100644 100644 e69de29 4b825dc 8ab686e plain.txt",
+            "",
+        ]);
+        let s = parse_status_v2(&text);
+        assert_eq!(s.entries.len(), 3);
+        assert_eq!(s.entries[0].path, "sub");
+        assert_eq!(s.entries[0].unstaged, Some(ChangeKind::Conflicted));
+        assert_eq!(s.entries[0].submodule, flags(false, false, false));
+        assert_eq!(s.entries[1].path, "libs/my dep");
+        assert_eq!(s.entries[1].submodule, flags(false, true, true));
+        assert_eq!(s.entries[2].path, "plain.txt");
+        // The unmerged record's worktree mode is its seventh field.
+        let file_side = z(&[
+            "u UU S... 160000 160000 160000 100644 e69de29 4b825dc 8ab686e sub",
+            "",
+        ]);
+        assert_eq!(
+            parse_status_v2(&file_side).entries[0].submodule,
+            off_gitlink(false, false, false)
+        );
+        assert_eq!(s.entries[2].submodule, None);
+    }
+
+    #[test]
+    fn submodule_token_absent_for_plain_files_and_untracked() {
+        let text = z(&[
+            "1 .M N... 100644 100644 100644 e69de29 e69de29 app.js",
+            "? new.txt",
+            // `git rm --cached sub` leaves the kept folder as its own untracked record.
+            "1 D. S... 160000 000000 000000 e69de29 0000000 sub",
+            "? sub/",
+            "",
+        ]);
+        let s = parse_status_v2(&text);
+        assert_eq!(s.entries.len(), 4);
+        assert_eq!(s.entries[0].submodule, None);
+        assert_eq!(s.entries[1].path, "new.txt");
+        assert_eq!(s.entries[1].submodule, None);
+        assert_eq!(s.entries[2].submodule, off_gitlink(false, false, false));
+        assert_eq!(s.entries[3].path, "sub/");
+        assert_eq!(s.entries[3].unstaged, Some(ChangeKind::Untracked));
+        assert_eq!(s.entries[3].submodule, None);
+    }
+
+    #[test]
+    fn submodule_token_rides_a_rename_record() {
+        let text = z(&[
+            "2 R. S... 160000 160000 160000 e69de29 e69de29 R100 libs/new dep",
+            "libs/old",
+            "1 .M N... 100644 100644 100644 e69de29 e69de29 app.js",
+            "",
+        ]);
+        let s = parse_status_v2(&text);
+        assert_eq!(s.entries.len(), 2);
+        assert_eq!(s.entries[0].path, "libs/new dep");
+        assert_eq!(s.entries[0].orig_path.as_deref(), Some("libs/old"));
+        assert_eq!(s.entries[0].staged, Some(ChangeKind::Renamed));
+        assert_eq!(s.entries[0].submodule, flags(false, false, false));
+        assert_eq!(s.entries[1].path, "app.js");
+        assert_eq!(s.entries[1].submodule, None);
+    }
+
+    /// The TS mirror's `submodule?` is optional: absent on a plain row, camelCase on a
+    /// submodule row, never a snake_case spelling.
+    #[test]
+    fn submodule_wire_shape_omits_absent_field() {
+        let text = z(&[
+            "1 .M N... 100644 100644 100644 e69de29 e69de29 app.js",
+            "1 .M SC.U 160000 160000 160000 e69de29 e69de29 libs/dep",
+            "",
+        ]);
+        let s = parse_status_v2(&text);
+        let plain = serde_json::to_value(&s.entries[0]).unwrap();
+        let plain = plain.as_object().unwrap();
+        let mut keys: Vec<&str> = plain.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["path", "staged", "unstaged"]);
+        let sub = serde_json::to_value(&s.entries[1]).unwrap();
+        assert_eq!(
+            sub["submodule"],
+            serde_json::json!({
+                "commitChanged": true,
+                "trackedModified": false,
+                "untracked": true,
+                "worktreeIsGitlink": true,
+            })
+        );
+        let text = sub.to_string();
+        for snake in [
+            "commit_changed",
+            "tracked_modified",
+            "worktree_is_gitlink",
+            "orig_path",
+        ] {
+            assert!(!text.contains(snake), "{snake}");
+        }
     }
 
     #[test]
@@ -918,7 +1380,7 @@ mod tests {
     /// A read that fell back without the push atoms keeps every upstream fact and
     /// carries no destination. The shared tracking format's line is what the fallback
     /// reads, so it is fed straight in (the status read's own format can't be swapped
-    /// for one with an unknown atom; the live fallback is pinned in branches.rs).
+    /// for one with an unknown atom; the live fallback is pinned in branches/listing.rs).
     #[test]
     fn a_tracking_line_without_push_atoms_keeps_the_upstream_facts() {
         let refname = "refs/heads/feat/y";
@@ -953,10 +1415,161 @@ mod tests {
         );
     }
 
+    fn mirror_verdict(listing: &str, target: PushRemote<'_>) -> AppResult<()> {
+        mirror_refusal(&PushConfig(parse_config_list(listing)), target)
+    }
+
+    fn refused_on(result: AppResult<()>, remote: &str, row: &str) {
+        match result {
+            Err(AppError::PushRemoteIsMirror { remote: r }) => assert_eq!(r, remote, "{row}"),
+            other => panic!("{row}: expected the mirror refusal, got {other:?}"),
+        }
+    }
+
+    /// Mirror spellings: anything git doesn't read as false refuses, valueless and junk
+    /// included; the last entry wins; another remote's mirror never refuses.
+    #[test]
+    fn mirror_refusal_reads_every_spelling() {
+        for mirror in [
+            "remote.origin.mirror\ntrue\0",
+            "remote.origin.mirror\nyes\0",
+            "remote.origin.mirror\n1\0",
+            "remote.origin.mirror\0",
+            "remote.origin.mirror\nmaybe\0",
+            "remote.origin.mirror\nfalse\0remote.origin.mirror\non\0",
+        ] {
+            refused_on(
+                mirror_verdict(mirror, PushRemote::Named("origin")),
+                "origin",
+                mirror,
+            );
+        }
+        for not_mirror in [
+            "",
+            "remote.origin.mirror\nfalse\0",
+            "remote.origin.mirror\n0\0",
+            "remote.origin.mirror\n\0",
+            "remote.origin.mirror\ntrue\0remote.origin.mirror\noff\0",
+            "remote.second.mirror\ntrue\0",
+            "remote.Origin.mirror\ntrue\0",
+        ] {
+            mirror_verdict(not_mirror, PushRemote::Named("origin"))
+                .unwrap_or_else(|e| panic!("{not_mirror:?} must not refuse: {e:?}"));
+        }
+    }
+
+    /// A URL push remote's userinfo never reaches the mirror refusal, field or message.
+    #[test]
+    fn mirror_refusal_redacts_a_url_push_remote() {
+        let Err(err) = mirror_verdict(
+            "remote.pushDefault\nhttps://user:secret@h/o/r\0remote.https://user:secret@h/o/r.mirror\ntrue\0",
+            PushRemote::Bare { head: None },
+        ) else {
+            panic!("a mirror URL push remote is refused");
+        };
+        assert!(
+            matches!(&err, AppError::PushRemoteIsMirror { remote } if remote == "https://***@h/o/r"),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "\"https://***@h/o/r\" is a mirror remote, so GitDesktop won't push to it. Push from a terminal instead."
+        );
+        assert!(!err.to_string().contains("secret"));
+    }
+
+    /// A bare push's remote, in git's own order: pushRemote, pushDefault, the branch's own
+    /// remote, then the only remote or `origin`; a detached HEAD skips the two branch keys.
+    #[test]
+    fn mirror_refusal_resolves_the_bare_push_remote() {
+        let on = |listing: &str, head: Option<&str>| {
+            bare_push_remote(&parse_config_list(listing), head).to_string()
+        };
+        let all = "branch.x.pushRemote\npr\0remote.pushDefault\npd\0branch.x.remote\nbr\0";
+        assert_eq!(on(all, Some("x")), "pr");
+        assert_eq!(
+            on("remote.pushDefault\npd\0branch.x.remote\nbr\0", Some("x")),
+            "pd"
+        );
+        assert_eq!(on("branch.x.remote\nbr\0", Some("x")), "br");
+        assert_eq!(on("", Some("x")), "origin");
+        assert_eq!(on(all, None), "pd");
+        assert_eq!(
+            on("branch.x.pushRemote\npr\0branch.x.remote\nbr\0", None),
+            "origin"
+        );
+        // Another branch's keys don't route this one.
+        assert_eq!(on("branch.y.pushRemote\npr\0", Some("x")), "origin");
+        // The last resort is the only configured remote, counted by any key it has.
+        let up = "remote.up.url\n/u.git\0remote.up.mirror\ntrue\0";
+        assert_eq!(on(up, Some("x")), "up");
+        assert_eq!(on(up, None), "up");
+        assert_eq!(on("remote.up.fetch\n+r\0", Some("x")), "up");
+        assert_eq!(on("remote.a.b.url\n/u.git\0", Some("x")), "a.b");
+        assert_eq!(on(&format!("{up}remote.pushDefault\npd\0"), None), "pd");
+        assert_eq!(on(&format!("{up}branch.x.remote\nbr\0"), Some("x")), "br");
+        assert_eq!(on(&format!("{up}remote./s.foo\nbar\0"), Some("x")), "up");
+        for two in [
+            "remote.up.url\n/u.git\0remote.second.url\n/s.git\0",
+            "remote.up.url\n/u.git\0remote.ghost.foo\nbar\0",
+            "remote.up.url\n/u.git\0remote.UP.foo\nbar\0",
+            "remote.up.url\n/u.git\0remote..foo\nbar\0",
+        ] {
+            assert_eq!(on(two, Some("x")), "origin", "{two:?}");
+            assert_eq!(on(two, None), "origin", "{two:?}");
+        }
+        refused_on(
+            mirror_verdict(up, PushRemote::Bare { head: Some("x") }),
+            "up",
+            "single mirror remote",
+        );
+        refused_on(
+            mirror_verdict(up, PushRemote::Bare { head: None }),
+            "up",
+            "single mirror remote, detached",
+        );
+
+        let second = "remote.second.mirror\ntrue\0";
+        refused_on(
+            mirror_verdict(
+                &format!("{second}branch.x.pushRemote\nsecond\0"),
+                PushRemote::Bare { head: Some("x") },
+            ),
+            "second",
+            "pushRemote",
+        );
+        refused_on(
+            mirror_verdict(
+                &format!("{second}remote.pushDefault\nsecond\0"),
+                PushRemote::Bare { head: None },
+            ),
+            "second",
+            "detached pushDefault",
+        );
+        // A mirror on a remote the op does not use never refuses (`origin` exists, so
+        // `second` is not the only remote).
+        let both = format!("remote.origin.url\n/o.git\0{second}");
+        mirror_verdict(&both, PushRemote::Bare { head: Some("x") }).unwrap();
+        mirror_verdict(&both, PushRemote::Bare { head: None }).unwrap();
+        mirror_verdict(second, PushRemote::Named("origin")).unwrap();
+    }
+
+    /// The listing is strict: a listing git can't run is that error, never "no mirror".
+    #[tokio::test]
+    async fn mirror_refusal_fails_closed_on_a_failed_listing() {
+        let missing = std::env::temp_dir().join("gd-mirror-no-such-dir-7f3a");
+        let result =
+            refuse_mirror_push(&missing.to_string_lossy(), PushRemote::Named("origin")).await;
+        assert!(
+            !matches!(result, Ok(()) | Err(AppError::PushRemoteIsMirror { .. })),
+            "{result:?}"
+        );
+    }
+
     // --- Real-repo tests: the predicate pinned against git's own verdict. ---
 
     async fn git(repo: &str, args: &[&str]) -> String {
-        run_git(Some(repo), args, DEFAULT_TIMEOUT)
+        run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
             .await
             .unwrap_or_else(|e| panic!("git {args:?} in {repo}: {e}"))
             .stdout_lossy()
@@ -1015,6 +1628,241 @@ mod tests {
         work
     }
 
+    /// The configured push remote names the key that won: a set `pushRemote`, empty
+    /// included, decides alone; otherwise `remote.pushDefault`.
+    #[test]
+    fn push_remote_setting_names_the_winning_key() {
+        let on = |text: &str| {
+            PushConfig::from_listing(text)
+                .push_remote_setting("feat")
+                .map(|(k, v)| (k, v.to_string()))
+        };
+        let pair = |k: &str, v: &str| Some((k.to_string(), v.to_string()));
+        assert_eq!(on(""), None);
+        assert_eq!(on("branch.other.pushremote\nx\0"), None);
+        assert_eq!(
+            on("remote.pushdefault\nfork\0"),
+            pair("remote.pushDefault", "fork")
+        );
+        assert_eq!(
+            on("remote.pushdefault\nfork\0branch.feat.pushremote\nmine\0"),
+            pair("branch.feat.pushRemote", "mine")
+        );
+        assert_eq!(
+            on("remote.pushdefault\nfork\0branch.feat.pushremote\n\0"),
+            pair("branch.feat.pushRemote", "")
+        );
+        assert_eq!(on("remote.pushdefault\n\0"), pair("remote.pushDefault", ""));
+    }
+
+    /// A multi-ref bare push: the remote's refspecs outrank matching, an empty refspec
+    /// and another remote's refspec claim nothing, and git's value compare is exact.
+    #[test]
+    fn multi_ref_cause_reads_the_remotes_refspecs_then_matching() {
+        use crate::error::PushMultiRefCause::{Matching, Refspecs};
+        let on = |text: &str| PushConfig::from_listing(text).multi_ref_cause("origin");
+        assert_eq!(on(""), None);
+        assert_eq!(on("push.default\nsimple\0"), None);
+        assert_eq!(on("push.default\nMatching\0"), None);
+        assert_eq!(on("push.default\nmatching\0"), Some(Matching));
+        assert_eq!(
+            on("push.default\nmatching\0push.default\ncurrent\0"),
+            None,
+            "the last value wins"
+        );
+        assert_eq!(
+            on("remote.origin.push\nrefs/heads/a:refs/heads/a\0"),
+            Some(Refspecs)
+        );
+        assert_eq!(on("remote.origin.push\n \0"), None);
+        assert_eq!(on("remote.fork.push\nrefs/heads/a:refs/heads/a\0"), None);
+        assert_eq!(
+            on("push.default\nmatching\0remote.origin.push\nrefs/heads/a:refs/heads/a\0"),
+            Some(Refspecs)
+        );
+        assert_eq!(
+            on("push.default\nmatching\0remote.origin.push\n \0"),
+            Some(Matching)
+        );
+    }
+
+    /// Only git's standard layout for that remote counts, forced or not, and only as the
+    /// remote's one fetch refspec.
+    #[test]
+    fn has_standard_fetch_refspec_reads_the_remotes_own_layout() {
+        let on = |text: &str| PushConfig::from_listing(text).has_standard_fetch_refspec("fork");
+        assert!(on("remote.fork.fetch\n+refs/heads/*:refs/remotes/fork/*\0"));
+        assert!(on("remote.fork.fetch\nrefs/heads/*:refs/remotes/fork/*\0"));
+        assert!(!on(""));
+        assert!(!on(
+            "remote.fork.fetch\n+refs/heads/*:refs/remotes/team/*\0"
+        ));
+        assert!(!on(
+            "remote.origin.fetch\n+refs/heads/*:refs/remotes/fork/*\0"
+        ));
+        assert!(!on(
+            "remote.fork.fetch\n+refs/heads/main:refs/remotes/fork/main\0"
+        ));
+        assert!(!on(
+            "remote.fork.fetch\n+refs/heads/main:refs/remotes/fork/other\0remote.fork.fetch\n+refs/heads/*:refs/remotes/fork/*\0"
+        ));
+        assert!(!on(
+            "remote.fork.fetch\n+refs/heads/*:refs/remotes/fork/*\0remote.fork.fetch\n^refs/heads/main\0"
+        ));
+        assert!(on(
+            "remote.fork.fetch\n+refs/heads/*:refs/remotes/fork/*\0remote.origin.fetch\n^refs/heads/main\0"
+        ));
+    }
+
+    /// The values in config order, joined by newlines: a valueless or empty value is an
+    /// empty line and a value holding a newline spans two; the subsection is exact and other
+    /// remotes' values never appear.
+    #[test]
+    fn fetch_entries_lists_the_remotes_values_one_per_line() {
+        let on = |text: &str| PushConfig::from_listing(text).fetch_entries("origin");
+        assert_eq!(on(""), "");
+        assert_eq!(
+            on("remote.fork.fetch\n+refs/heads/*:refs/remotes/fork/*\0"),
+            ""
+        );
+        assert_eq!(
+            on("remote.Origin.fetch\n+refs/heads/a:refs/remotes/o/a\0"),
+            ""
+        );
+        assert_eq!(
+            on("remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0"),
+            "+refs/heads/*:refs/remotes/origin/*"
+        );
+        assert_eq!(
+            on(concat!(
+                "remote.origin.fetch\n+refs/heads/a:refs/remotes/origin/a\0",
+                "remote.fork.fetch\n+refs/heads/*:refs/remotes/fork/*\0",
+                "REMOTE.origin.FETCH\nrefs/heads/b:refs/remotes/origin/b\0",
+                "remote.origin.fetch\0",
+                "remote.origin.fetch\n\0",
+                "remote.origin.fetch\n+refs/heads/nl\nrefs/heads/second:x\0",
+                "remote.origin.fetch\nrefs/heads/trail  \0",
+            )),
+            concat!(
+                "+refs/heads/a:refs/remotes/origin/a\n",
+                "refs/heads/b:refs/remotes/origin/b\n",
+                "\n",
+                "\n",
+                "+refs/heads/nl\nrefs/heads/second:x\n",
+                "refs/heads/trail  ",
+            )
+        );
+        let spans: Vec<String> = on("remote.origin.fetch\n+refs/heads/nl\nrefs/heads/second:x\0")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(spans, ["+refs/heads/nl", "refs/heads/second:x"]);
+    }
+
+    #[test]
+    fn other_fetch_entries_lists_every_other_remotes_values() {
+        let listing = PushConfig::from_listing(concat!(
+            "remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0",
+            "remote.up.stream.fetch\n+refs/heads/*:refs/remotes/up.stream/*\0",
+            "remote.fetch\nrefs/heads/none:refs/remotes/none\0",
+            "remote.Origin.fetch\n+refs/heads/a:refs/remotes/Origin/a\0",
+            "remote.origin.url\n/srv/o.git\0",
+            "remote.second.fetch\0",
+            "REMOTE.second.FETCH\nrefs/heads/b:refs/remotes/second/b\0",
+        ));
+        assert_eq!(
+            listing.other_fetch_entries("origin"),
+            concat!(
+                "+refs/heads/*:refs/remotes/up.stream/*\n",
+                "+refs/heads/a:refs/remotes/Origin/a\n",
+                "\n",
+                "refs/heads/b:refs/remotes/second/b",
+            )
+        );
+        assert_eq!(
+            listing.other_fetch_entries("up"),
+            concat!(
+                "+refs/heads/*:refs/remotes/origin/*\n",
+                "+refs/heads/*:refs/remotes/up.stream/*\n",
+                "+refs/heads/a:refs/remotes/Origin/a\n",
+                "\n",
+                "refs/heads/b:refs/remotes/second/b",
+            )
+        );
+        assert_eq!(
+            listing.other_fetch_entries("up.stream"),
+            concat!(
+                "+refs/heads/*:refs/remotes/origin/*\n",
+                "+refs/heads/a:refs/remotes/Origin/a\n",
+                "\n",
+                "refs/heads/b:refs/remotes/second/b",
+            )
+        );
+        let alone =
+            PushConfig::from_listing("remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0");
+        assert_eq!(alone.other_fetch_entries("origin"), "");
+        assert_eq!(
+            PushConfig::from_listing("").other_fetch_entries("origin"),
+            ""
+        );
+    }
+
+    /// A bare push's remote is None only when the winning value is empty.
+    #[test]
+    fn bare_push_remote_is_none_only_for_an_empty_winner() {
+        let on = |text: &str, head: Option<&str>| {
+            PushConfig::from_listing(text)
+                .bare_push_remote(head)
+                .map(str::to_string)
+        };
+        assert_eq!(on("remote.pushdefault\n\0", Some("feat")), None);
+        assert_eq!(on("branch.feat.pushremote\n\0", Some("feat")), None);
+        assert_eq!(
+            on(
+                "remote.pushdefault\n\0branch.feat.pushremote\nfork\0",
+                Some("feat")
+            ),
+            Some("fork".into())
+        );
+        assert_eq!(
+            on(
+                "remote.origin.url\nu\0branch.feat.remote\norigin\0",
+                Some("feat")
+            ),
+            Some("origin".into())
+        );
+        assert_eq!(on("remote.pushdefault\nfork\0", None), Some("fork".into()));
+        assert_eq!(on("remote.pushdefault\n\0", None), None);
+    }
+
+    /// An empty `remote.pushDefault` gives a bare push no destination, so the status read
+    /// claims none.
+    #[tokio::test]
+    async fn an_empty_push_default_claims_no_push_destination() {
+        let (_guard, base) = temp_base("empty-pd");
+        let work = renamed_branch_fixture(&base, "w").await;
+        if !all_unset(
+            &work,
+            "the empty pushDefault check",
+            &["branch.topic.pushRemote", "remote.origin.push"],
+        )
+        .await
+        {
+            return;
+        }
+        git(&work, &["config", "remote.pushDefault", ""]).await;
+        git(
+            &work,
+            &["switch", "-q", "-c", "topic", "--track", "origin/main"],
+        )
+        .await;
+        commit_one(&work, "topic.txt").await;
+        let head = status_core(&work).await.unwrap().branch;
+        assert_eq!(head.upstream_branch.as_deref(), Some("main"));
+        assert_eq!(head.push_remote, None);
+        assert_eq!(head.push_branch, None);
+    }
+
     async fn commit_one(repo: &str, file: &str) {
         std::fs::write(std::path::Path::new(repo).join(file), "x\n").unwrap();
         git(repo, &["add", "-A"]).await;
@@ -1026,7 +1874,7 @@ mod tests {
     /// a value in.
     async fn all_unset(repo: &str, what: &str, keys: &[&str]) -> bool {
         for key in keys {
-            let out = run_git_raw(Some(repo), &["config", "--get", key], DEFAULT_TIMEOUT)
+            let out = run_git_raw(Some(repo), &["config", "--get", key], TEST_GIT_HANG_GUARD)
                 .await
                 .unwrap();
             if out.code != 1 {
@@ -1039,7 +1887,7 @@ mod tests {
 
     /// A bare `git push`'s verdict: whether git refused it for the name mismatch.
     async fn bare_push_refused_by_git(repo: &str) -> bool {
-        let out = run_git_raw(Some(repo), &["push", "-q"], DEFAULT_TIMEOUT)
+        let out = run_git_raw(Some(repo), &["push", "-q"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         let collapsed = out.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1183,7 +2031,7 @@ mod tests {
         for (_, bare) in remotes {
             before.push(remote_heads(&dir.join(bare).to_string_lossy()).await);
         }
-        let out = run_git_raw(Some(work), args, DEFAULT_TIMEOUT)
+        let out = run_git_raw(Some(work), args, TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         let mut landed = Vec::new();
@@ -1739,6 +2587,172 @@ mod tests {
         assert_eq!(head.upstream_is_remote_default, Some(true));
     }
 
+    /// A clone-free repo whose `origin` fetches under the remapped refspec
+    /// `+refs/heads/*:refs/remotes/origin/mirror/*`, standing on `feat` tracking the
+    /// remote's `main`, one commit ahead.
+    /// `head` hand-sets `refs/remotes/origin/HEAD` at the remapped `main`; without it the
+    /// symref is absent. Push config is pinned locally; None when a leaked key skips.
+    async fn remapped_refspec_fixture(base: &std::path::Path, head: bool) -> Option<String> {
+        let d = base.to_string_lossy().into_owned();
+        let path = |name: &str| base.join(name).to_string_lossy().into_owned();
+        git(&d, &["init", "-q", "--bare", "-b", "main", "origin.git"]).await;
+        git(&d, &["init", "-q", "-b", "main", "work"]).await;
+        let work = path("work");
+        for (key, value) in [
+            ("user.email", "t@t.local"),
+            ("user.name", "T"),
+            ("commit.gpgsign", "false"),
+            ("push.default", "simple"),
+            ("remote.pushDefault", "origin"),
+        ] {
+            git(&work, &["config", key, value]).await;
+        }
+        git(&work, &["remote", "add", "origin", &path("origin.git")]).await;
+        git(&work, &["config", "remote.origin.mirror", "false"]).await;
+        let remap = "+refs/heads/*:refs/remotes/origin/mirror/*";
+        git(&work, &["config", "remote.origin.fetch", remap]).await;
+        if !all_unset(
+            &work,
+            "the remapped-refspec default check",
+            &["branch.feat.pushRemote", "remote.origin.push"],
+        )
+        .await
+        {
+            return None;
+        }
+        commit_one(&work, "a.txt").await;
+        git(&work, &["push", "-q", "origin", "main"]).await;
+        git(&work, &["fetch", "-q", "origin"]).await;
+        let _ = run_git_raw(
+            Some(&work),
+            &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await;
+        if head {
+            let target = "refs/remotes/origin/mirror/main";
+            git(&work, &["symbolic-ref", "refs/remotes/origin/HEAD", target]).await;
+        }
+        let upstream = "origin/mirror/main";
+        git(&work, &["switch", "-q", "-c", "feat", "--track", upstream]).await;
+        commit_one(&work, "feat.txt").await;
+        Some(work)
+    }
+
+    async fn feat_row_is_remote_default(work: &str) -> bool {
+        let rows = crate::git::branches::git_branches(work.to_string())
+            .await
+            .unwrap();
+        let feat = rows.iter().find(|b| b.name == "feat").unwrap();
+        assert_eq!(feat.upstream_remote_ref.as_deref(), Some("refs/heads/main"));
+        feat.upstream_is_remote_default
+    }
+
+    /// The sync bar and the branch row read the remote default through one helper, so
+    /// a remapped fetch refspec answers the same on both.
+    #[tokio::test]
+    async fn remote_default_agrees_under_a_remapped_fetch_refspec() {
+        let (_guard, base) = temp_base("remap-default");
+        let Some(work) = remapped_refspec_fixture(&base, true).await else {
+            return;
+        };
+        let head = status_core(&work).await.unwrap().branch;
+        assert!(head.push_name_mismatch, "{head:?}");
+        assert_eq!(head.upstream_branch.as_deref(), Some("main"));
+        assert_eq!(head.upstream_is_remote_default, Some(true));
+        assert!(feat_row_is_remote_default(&work).await);
+    }
+
+    /// No remote HEAD symref: unmeasured on the bar, false on the row, never a guess.
+    #[tokio::test]
+    async fn remote_default_reads_unmeasured_without_a_remote_head() {
+        let (_guard, base) = temp_base("remap-nohead");
+        let Some(work) = remapped_refspec_fixture(&base, false).await else {
+            return;
+        };
+        let head = status_core(&work).await.unwrap().branch;
+        assert!(head.push_name_mismatch, "{head:?}");
+        assert_eq!(head.upstream_is_remote_default, None);
+        assert!(!feat_row_is_remote_default(&work).await);
+    }
+
+    /// The atom wins where the read carried it (a remapped refspec included); a no-atom
+    /// read derives the default-refspec tracking ref from the remote and upstream names.
+    #[test]
+    fn tracking_line_upstream_ref_reads_the_last_atom_of_the_named_line() {
+        let r = "refs/heads/feat";
+        let read = |text: &str| tracking_line_upstream_ref(text, r, "origin", "main");
+        let remapped = "refs/heads/feat\0refs/heads/main\0origin\0\0origin\0\0p\0\
+                        refs/remotes/origin/mirror/main";
+        for (text, want) in [
+            (remapped, Some("refs/remotes/origin/mirror/main")),
+            (
+                "refs/heads/feat\0refs/heads/main\0origin\0\0origin\0\0p\0",
+                None,
+            ),
+            (
+                "refs/heads/feat\0refs/heads/main\0origin\0",
+                Some("refs/remotes/origin/main"),
+            ),
+            ("refs/heads/other\0refs/heads/main\0origin\0", None),
+            (&remapped.replace("feat", "other"), None),
+            ("", None),
+        ] {
+            assert_eq!(read(text).as_deref(), want, "{text:?}");
+        }
+    }
+
+    /// Both readers over a real line: the parser's atoms equal git's own single-atom
+    /// reads in order and number, and every atom the readers consume is compared with
+    /// them, so a reordered, inserted or appended atom goes red here.
+    #[tokio::test]
+    async fn tracking_line_readers_follow_each_push_atom() {
+        let (_guard, base) = temp_base("atom-order");
+        let work = renamed_branch_fixture(&base, "w").await;
+        let refname = "refs/heads/feat/y";
+        git(&work, &["config", "branch.feat/y.pushRemote", "origin"]).await;
+        let refspec = "refs/heads/feat/y:refs/heads/dest";
+        git(&work, &["config", "remote.origin.push", refspec]).await;
+        // In the order `push_destination_fields` destructures them.
+        let mut single = Vec::new();
+        for atom in [
+            "%(push:remotename)",
+            "%(push:remoteref)",
+            "%(push)",
+            "%(upstream)",
+        ] {
+            let format = format!("--format={atom}");
+            let out = git(&work, &["for-each-ref", refname, &format]).await;
+            single.push(out.trim_end().to_string());
+        }
+        for (i, a) in single.iter().enumerate() {
+            assert!(!a.is_empty(), "atom {i} empty: {single:?}");
+            assert!(
+                !single[i + 1..].contains(a),
+                "atoms not distinct: {single:?}"
+            );
+        }
+        let single_strs: Vec<&str> = single.iter().map(String::as_str).collect();
+        let text = read_refs_with_push_destination(&work, refname, UPSTREAM_TRACKING_FORMAT)
+            .await
+            .unwrap();
+        let line = tracking_line(&text, refname).expect("the branch's own line");
+        assert_eq!(line.atoms(), single_strs.as_slice(), "{text:?}");
+        assert_eq!(
+            tracking_line_upstream_ref(&text, refname, "origin", "feat/x"),
+            Some(single[3].clone()),
+            "{text:?}"
+        );
+        assert_eq!(
+            tracking_line_push_destination(&text, refname, "feat/y"),
+            (
+                push_destination_fields("feat/y", &single_strs, "origin", "refs/heads/feat/x"),
+                single[0].clone()
+            ),
+            "{text:?}"
+        );
+    }
+
     /// The shapes that are never a mismatch, each read off a real repository. The
     /// pull-request row is the measured residual: git refuses its bare push by name, but
     /// with no branch to name it keeps a plain Push and git's own message.
@@ -1991,6 +3005,40 @@ mod tests {
         if measured == 0 {
             eprintln!("skipping the mirror push rows: every row met leaked config");
         }
+    }
+
+    /// A cross-name live upstream whose remote is a mirror is no name mismatch: git
+    /// mirror-pushes that bare push rather than refusing it by name, and the app refuses
+    /// it as a mirror push. The same fixture without the mirror is the control.
+    #[tokio::test]
+    async fn mirror_refusal_clears_the_name_mismatch_on_a_mirror_upstream_remote() {
+        let (_guard, base) = temp_base("mirror-mismatch");
+        let work = renamed_branch_fixture(&base, "w").await;
+        for (key, value) in [
+            ("push.default", "simple"),
+            ("remote.pushDefault", "origin"),
+            ("remote.origin.mirror", "false"),
+        ] {
+            git(&work, &["config", key, value]).await;
+        }
+        if !all_unset(
+            &work,
+            "the mirror mismatch check",
+            &["branch.feat/y.pushRemote", "remote.origin.push"],
+        )
+        .await
+        {
+            return;
+        }
+        let head = status_core(&work).await.unwrap().branch;
+        assert!(head.push_name_mismatch, "control");
+        assert_eq!(head.upstream_is_remote_default, Some(false), "control");
+
+        git(&work, &["config", "remote.origin.mirror", "true"]).await;
+        let head = status_core(&work).await.unwrap().branch;
+        assert!(!head.push_name_mismatch);
+        assert_eq!(head.upstream_is_remote_default, None);
+        assert_eq!(head.upstream_branch.as_deref(), Some("feat/x"));
     }
 
     #[test]

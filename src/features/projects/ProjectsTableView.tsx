@@ -111,6 +111,7 @@ export function ProjectsTableView({
   selectedIds,
   selectionSize,
   busyItemId,
+  openingItemId,
   peekItemId,
   editHeld,
   editingCell,
@@ -139,6 +140,8 @@ export function ProjectsTableView({
   selectedIds: ReadonlySet<string>;
   selectionSize: number;
   busyItemId: string | null;
+  /** The row whose open has outlasted the wait threshold: busy, never disabled. */
+  openingItemId: string | null;
   peekItemId: string | null;
   /** Why no cell can be edited right now, board-wide, or undefined. */
   editHeld: string | undefined;
@@ -339,6 +342,8 @@ export function ProjectsTableView({
   useEffect(() => {
     if (scrollEl === null) return;
     const onPress = (e: PointerEvent) => {
+      // A side button is Back or Forward, which changes no grid state.
+      if (e.button === 3 || e.button === 4) return;
       const inside = e.target instanceof Node && scrollEl.contains(e.target);
       pressInGridRef.current = inside;
       if (!inside) ownsFocusRef.current = false;
@@ -397,7 +402,9 @@ export function ProjectsTableView({
       onEditCell(entry.item, edit);
       return;
     }
-    if (el.closest("[data-title-open]") !== null) onActivate(entry.item);
+    // One open per multi-click gesture; a keyboard click's `detail` is 0.
+    if (el.closest("[data-title-open]") !== null && e.detail <= 1)
+      onActivate(entry.item);
   }
 
   const scrollMargin = virtualizer.options.scrollMargin;
@@ -506,7 +513,9 @@ export function ProjectsTableView({
                   width={width}
                   selected={selected}
                   checked={selected && selectionSize >= 2}
-                  busy={item.itemId === busyItemId}
+                  busy={
+                    item.itemId === busyItemId || item.itemId === openingItemId
+                  }
                   peek={item.itemId === peekItemId}
                   tabCol={
                     tabStopRow === vi.index ? (tabStop?.colIndex ?? 0) : null

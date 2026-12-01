@@ -1,3 +1,4 @@
+import { FULL_OID_RE } from "../oid.ts";
 import type { ForgeProvider, ForgeUserRef, RepoLabel } from "./forge";
 import type { CompletedReviewerWithState, PrThreadOut } from "./pr-reviews";
 
@@ -111,11 +112,76 @@ export interface GitLabMrMergeState {
   pipelineStatus: string;
   /** Head pipeline web URL; "" when no pipeline. */
   pipelineUrl: string;
+  /** GitLab holds the MR in `locked` while a merge runs. Absent from an answer
+   *  that predates the field: reads as not locked. */
+  locked?: boolean;
+  /** The MR's neutral state ("OPEN", "MERGED", "CLOSED", "MERGING" while locked);
+   *  "" when GitLab sent none, absent from an older answer. */
+  state?: string;
+}
+
+/** A commit message a merge writes: one-line `title`; `body` may be "". */
+export interface MergeMessage {
+  title: string;
+  body: string;
+}
+export type MergeCommitKind = "squash" | "merge";
+/** Why a merge writes no message to edit. `alreadyMerged` comes only from the
+ *  local merge plan (a head already part of its base); the forge never sends it. */
+export type NoMergeMessageReason =
+  | "rebase"
+  | "fastForward"
+  | "stacked"
+  | "gitlabFastForward"
+  | "alreadyMerged";
+export interface MergeMessageCommit {
+  kind: MergeCommitKind;
+  /** `null` = the forge's default text is unknown. */
+  message: MergeMessage | null;
+  /** `true` = the forge's own default; `false` = a locally composed draft. */
+  exact: boolean;
+}
+/** The commits a merge writes, in the forge's order (squash, then merge);
+ *  `reason` is set exactly when `commits` is empty. */
+export interface MergeMessageDefaults {
+  commits: MergeMessageCommit[];
+  reason: NoMergeMessageReason | null;
+  /** The head commit the defaults were read at, from the same forge answer;
+   *  absent or null when unknown (Bitbucket, older backends). */
+  headSha?: string | null;
 }
 
 export interface PrRef {
   number: number;
   url: string;
+  /** Staged images a create posted the item without; only the issue and PR
+   *  creates send it, so read it through `failedAttachmentsOf`. */
+  failedAttachments?: string[];
+}
+
+/** A create's outcome (`forge_issue_create`, `forge_pr_create`). `number` is 0
+ *  when the item exists but its number couldn't be read. `followupError` is the
+ *  forge's reason when the item exists but its metadata step failed; read it
+ *  through `followupErrorOf`, since older backends and mocks omit it. */
+export interface CreatedRef extends PrRef {
+  followupError?: string | null;
+}
+
+/** An edit's outcome (`forge_issue_edit`, `forge_pr_edit`; older backends
+ *  answer nothing). `body` is the saved description, set only on a partial
+ *  save; read both through `failedAttachmentsOf` / `savedBodyOf`. */
+export interface EditOutcome {
+  failedAttachments?: string[];
+  body?: string | null;
+}
+
+// Defined beside the import-free reference rules so their node tests share it.
+export type { AttachmentRefs } from "@/lib/attachments/references";
+
+/** A comment post's outcome: the staged images it posted without. Read
+ *  through `failedAttachmentsOf`, since older backends and mocks answer null. */
+export interface CommentOutcome {
+  failedAttachments: string[];
 }
 
 /** One team the viewer belongs to. `slug` is org-qualified ("org/slug") — the form
@@ -182,10 +248,11 @@ export interface PrInfo {
   /** ISO-8601 timestamp of when the PR was opened; "" when the source didn't
    *  supply it. Populated by all three providers — drives the list row's age. */
   createdAt: string;
-  /** The PR head commit's SHA. Bitbucket-only (its list arm reads
-   *  `source.commit.hash`); it feeds the per-commit CI-status probe, since
-   *  Bitbucket has no batch pipeline endpoint. "" for GitHub/GitLab (their CI
-   *  fetch keys on PR number / MR iid, not the SHA). */
+  /** The PR head commit's SHA, filled by all three providers' unfiltered list
+   *  reads (Bitbucket's `source.commit.hash` may be a 12-char short hash); ""
+   *  when a read didn't supply one, as GitHub's filtered search doesn't.
+   *  Bitbucket's per-commit CI-status probe keys on it; GitHub/GitLab CI keys on
+   *  PR number / MR iid instead. */
   headSha: string;
   /** Stack membership, driving the row's position badge. Null/absent = unstacked. */
   stack?: PrStackInfo | null;
@@ -201,9 +268,10 @@ export interface PrInfo {
 }
 
 /** One `forge_pr_list_page` read: the rows plus whether the read stopped at its
- *  horizon. `capped` is true when a GitLab list walk (the closed, merged,
- *  unmerged and open walks) hit its row horizon; every other provider and read
- *  says false. */
+ *  horizon. `capped` is true when the read stopped early: GitLab's closed, merged,
+ *  unmerged and open list walks when their row horizon clamped the limit, and
+ *  GitHub's unfiltered Closed list when it reached its page cap before filling the
+ *  requested limit. Every other read says false. */
 export interface PrListPage {
   rows: PrInfo[];
   capped: boolean;
@@ -372,6 +440,10 @@ export interface PrDetails {
    *  abbreviated); null when none could be read. GitHub lists commits
    *  oldest-first under a cap, so the list's tail is not the head there. */
   headSha: string | null;
+  /** The pull request's stored base commit (GitHub `baseRefOid`, GitLab
+   *  `diff_refs.base_sha`), not the live base tip; null or absent where the forge
+   *  names none. An identity for the diff read, never a merge base to compute with. */
+  baseSha?: string | null;
   /** True when the files read failed or may be incomplete — never present
    *  `files` as complete. A partial list may be retained; an empty one is a
    *  missing list, not a PR without changed files. */
@@ -438,6 +510,10 @@ export interface PrDetails {
    *  by maintainers"). GitHub only; absent/null = unknown, which must not be read
    *  as a denial. */
   maintainerCanModify?: boolean | null;
+  /** The head repository owner: GitHub's login, Bitbucket's workspace slug.
+   *  Absent/null = unknown (a deleted fork, a row cached before the field, and
+   *  always on GitLab); never read as "same repository". */
+  headRepositoryOwner?: string | null;
   /** The conversation is locked: GitHub's `locked`, GitLab's
    *  `discussion_locked`; always false on Bitbucket, which has no lock. Optional
    *  for the same cache reason; only `=== true` renders the badge. */
@@ -458,6 +534,11 @@ export interface PrDetails {
    *  turns reactions off for everyone); GitLab mirrors `viewerCanComment`;
    *  always null on Bitbucket. Absent/null = unknown. */
   viewerCanReact?: boolean | null;
+  /** The MR/PR's own delete-source-branch-on-merge choice, set on the forge's
+   *  website: GitLab's `force_remove_source_branch`, Bitbucket's
+   *  `close_source_branch`. Absent/null on GitHub (no per-PR flag) and when unread
+   *  or not a boolean. */
+  deleteSourceBranch?: boolean | null;
 }
 
 /** Copy of GitHub's refusal to comment on an ARCHIVED pull request (a per-PR
@@ -517,6 +598,67 @@ export function prHeadSha(
   return pr.headSha || pr.commits.at(-1)?.oid;
 }
 
+/** The comparison a pull request's diff read is tied to: its head, its base branch
+ *  and, when the forge names one as a full id, its base commit. Full ids are
+ *  lowercased once here, so a case-only change never re-keys the read; branch
+ *  names stay exact. */
+export interface PrDiffTarget {
+  head: string | null;
+  baseRef: string;
+  baseSha: string | null;
+  /** Whether a read by number, for a record naming no full head, stands as
+   *  proven: only on Bitbucket, whose record abbreviates its head. Elsewhere a
+   *  missing or short head holds the review actions until one is named, and an
+   *  absent flag reads as that hold. */
+  byNumberProven?: boolean;
+}
+
+/** A record served from Bitbucket Cloud, the only Bitbucket host the backend
+ *  routes to; any other or unreadable URL fails toward the hold. */
+function bitbucketRecord(url: unknown): boolean {
+  if (typeof url !== "string") return false;
+  try {
+    return new URL(url).hostname === "bitbucket.org";
+  } catch {
+    return false;
+  }
+}
+
+const canonicalOid = (oid: string) =>
+  FULL_OID_RE.test(oid) ? oid.toLowerCase() : oid;
+
+/** The diff target's head is `pr.headSha`, the backend's: GitLab and Bitbucket
+ *  fall back to their newest-first list's newest commit (a partial first page
+ *  still names the head), GitHub's never does. The commits tail below, read in
+ *  GitHub's oldest-first order, counts only from a complete list, since a
+ *  capped list's tail is an older commit a by-sha compare would prove; else the
+ *  head stays unnamed and the review actions hold. */
+export function prDiffTarget(
+  pr: Pick<
+    PrDetails,
+    | "headSha"
+    | "commits"
+    | "commitsUnknown"
+    | "commitsTruncated"
+    | "baseRefName"
+    | "baseSha"
+    | "url"
+  >,
+): PrDiffTarget {
+  const listComplete = !pr.commitsUnknown && !pr.commitsTruncated;
+  const head =
+    pr.headSha || (listComplete ? pr.commits.at(-1)?.oid : undefined);
+  return {
+    head: head === undefined ? null : canonicalOid(head),
+    baseRef: pr.baseRefName,
+    baseSha:
+      typeof pr.baseSha === "string" && FULL_OID_RE.test(pr.baseSha)
+        ? pr.baseSha.toLowerCase()
+        : null,
+    byNumberProven: bitbucketRecord(pr.url),
+  };
+}
+
 /** How far a pull request's head has drifted from its base — the update-branch
  *  affordance's driver (`behindBy > 0` means the base has moved on). */
 export interface PrBaseDivergence {
@@ -535,6 +677,9 @@ export interface ForkPrMatch {
   headRefName: string;
   headRepoOwner: string;
   headRepoName: string;
+  /** The forge host of origin's URL (as Rust `remote_host` reads it), the host
+   *  the head repository lives on. An empty host matches no destination. */
+  headRepoHost: string;
   /** "Allow edits by maintainers"; unknown degrades to false, so the caller
    *  disables the push-to-fork route rather than promising a push that would 403. */
   maintainerCanModify: boolean;

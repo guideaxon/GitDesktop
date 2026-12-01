@@ -28,7 +28,13 @@ const KIND_LABELS: Record<AppError["kind"], string> = {
   busy: "Operation in progress",
   branchHeld: "Branch in use",
   pushUpstreamNameMismatch: "Push blocked",
+  branchKeptLocal: "Push blocked",
+  pushRemoteIsMirror: "Push blocked",
+  pushUpstreamIsLocal: "Push blocked",
+  branchIsAgentSession: "Push blocked",
+  pushDestinationIsAgentSession: "Push blocked",
   notARepo: "Not a Git repository",
+  defaultOpenRefused: "Not opened",
   gitNotFound: "Git not found",
   ghNotFound: "GitHub CLI not found",
   gh: "GitHub error",
@@ -43,6 +49,11 @@ const KIND_LABELS: Record<AppError["kind"], string> = {
   command: "Command failed",
   io: "I/O error",
   timeout: "Timed out",
+  pushRemoteUnusable: "Push blocked",
+  pushDestinationExists: "Push blocked",
+  pushHeadMoved: "Push blocked",
+  pushTipMoved: "Push blocked",
+  pushForceMultiRef: "Push blocked",
 };
 
 /** The lowercase lead a kind's Rust `#[error]` attribute writes ahead of its
@@ -62,6 +73,15 @@ const DISPLAY_LEADS: Partial<
   gitNotFound: ["git executable not found", "Git executable not found"],
   timeout: ["git operation timed out", "Git operation timed out"],
 };
+
+/** `NETWORK_TIMEOUT` in src-tauri/src/git/runner.rs: the budget every create
+ *  route's push runs under, longer than any gh or glab call's or git read's
+ *  (pinned by scripts/attached-failure-leads.test.mjs). */
+export const GIT_NETWORK_TIMEOUT_SECS = 600;
+
+/** The bare `Timeout` a git network op gives after its whole budget, which only
+ *  a create route's push can produce among a create's steps. */
+export const GIT_PUSH_TIMEOUT_MESSAGE = `${DISPLAY_LEADS.timeout?.[0]} after ${GIT_NETWORK_TIMEOUT_SECS}s`;
 
 /** The words app-written detail opens with — the only leads a stripped summary
  *  capitalizes. Some producers open with an interpolated branch name, SHA or path
@@ -171,8 +191,8 @@ function displayRegister(kind: AppError["kind"], message: string): string {
  *  drive-letter and `file://` remotes match too; POSIX, relative, UNC,
  *  IPv6-scp, and space-containing paths don't, and keep line one. Both headers
  *  and the two per-ref patterns below are pinned by the Rust canary
- *  `transfer_report_stderr_still_matches_the_frontend_markers` (git/remote.rs)
- *  — keep the two in step. */
+ *  `transfer_report_stderr_still_matches_the_frontend_markers`
+ *  (git/remote/stderr_canaries.rs) — keep the two in step. */
 const PUSH_TRANSFER_HEADER = /^To (?:[\w.-]+@)?[\w.+-]+:\S+$/;
 const FETCH_TRANSFER_HEADER = /^From (?:[\w.-]+@)?[\w.+-]+:\S+$/;
 
@@ -202,6 +222,9 @@ function isNoiseLine(line: string): boolean {
   if (t === "" || t === "ERROR") return true;
   if (t.startsWith("hint:")) return true;
   if (/^Rebasing \(\d+\/\d+\)/.test(t)) return true;
+  // `git worktree add` (and gh's `--worktree` arm through it) announces itself
+  // before failing; the reason is the line after.
+  if (/^Preparing worktree \(.*\)$/.test(t)) return true;
   if (PUSH_TRANSFER_HEADER.test(t)) return true;
   if (FETCH_TRANSFER_HEADER.test(t)) return true;
   if (TRANSFER_REF_LINE.test(line)) return true;
@@ -325,11 +348,11 @@ const DIRTY_TREE_MARKERS = [
  *  behind — different advice, and git's own hint already reads plainly — so it
  *  keeps its raw presentation.
  *
- *  Paired with the Rust canaries
- *  `force_push_rejection_stderr_still_matches_the_frontend_markers` and
- *  `force_push_refuses_fetched_but_unintegrated_remote_work` (git/remote.rs),
- *  which re-run real rejections and assert these reasons still hold — keep the
- *  two lists in step. */
+ *  Paired with two Rust canaries that re-run real rejections and assert these
+ *  reasons still hold (keep the two lists in step): in stderr_canaries.rs,
+ *  `force_push_rejection_stderr_still_matches_the_frontend_markers`, and in
+ *  push.rs, `force_push_refuses_fetched_but_unintegrated_remote_work` (both
+ *  under git/remote/). */
 const PUSH_REJECTION_SUMMARIES: readonly (readonly [RegExp, string])[] = [
   // The bare lease refused: the remote-tracking ref no longer describes the
   // remote, so git can't tell what the push would destroy. The advice has to
@@ -376,8 +399,8 @@ const READ_ONLY_REPOSITORY_SUMMARY =
  *  username, which asks for "Password" rather than "Username"); the SSH
  *  key-refusal entry against gitlab.com and github.com with no usable key
  *  offered. Paired with `remote_access_stderr_still_matches_the_frontend_markers`
- *  (git/remote.rs), the Rust canary that pins measured stderr against Rust
- *  mirrors of these patterns — keep the two lists in step, ORDER INCLUDED.
+ *  (git/remote/stderr_canaries.rs), the Rust canary that pins measured stderr
+ *  against Rust mirrors of these patterns — keep both in step, ORDER INCLUDED.
  *
  *  Bitbucket's read-only/archived wording is UNMEASURED — Bitbucket Cloud has no
  *  project-archive feature to reproduce it against, and its branch-restriction
@@ -448,9 +471,9 @@ function longPathSummary(text: string): string | null {
  *  2026-08-11). The `GH013` code heading the block is deliberately NOT a marker:
  *  it covers every repository rule violation, so a branch-name rule would borrow
  *  advice about secrets. Start-anchored only — GitHub pads every `remote:` line
- *  with trailing spaces. The Rust canary
- *  `push_protection_stderr_still_matches_the_frontend_markers` (git/remote.rs)
- *  pins these shapes against the measured stderr. */
+ *  with trailing spaces. The Rust canary in git/remote/stderr_canaries.rs,
+ *  `push_protection_stderr_still_matches_the_frontend_markers`, pins these
+ *  shapes against the measured stderr. */
 const PUSH_PROTECTION_MARKERS = [
   /^[ \t]*remote:[ \t]*-[ \t]*GITHUB PUSH PROTECTION\b/m,
   /^[ \t]*remote:[ \t]*-[ \t]*Push cannot contain secrets\b/m,
@@ -666,6 +689,312 @@ export function isTransportError(error: unknown): boolean {
     lower.endsWith(": eof") ||
     TRANSPORT_GATE_PHRASES.some((phrase) => hasStandaloneWord(scan, phrase))
   );
+}
+
+/** A forge publish that failed after creating the repository says so on line
+ *  one with an uppercase `WAS created` (github/pr.rs, forge/gitlab.rs,
+ *  forge/bitbucket.rs; keep the marker in step). That fact decides the retry,
+ *  so it outranks every family but push protection, whose advice is the one
+ *  thing a plain retry can't get past. */
+const CREATED_DISCLOSURE_KINDS: ReadonlySet<AppError["kind"]> = new Set([
+  "gh",
+  "glab",
+  "bitbucket",
+]);
+const CREATED_DISCLOSURE = /\bWAS created\b/;
+
+/** Line one of a post-create publish failure, or null for any other message. */
+function createdDisclosure(
+  kind: AppError["kind"],
+  message: string,
+): string | null {
+  if (!CREATED_DISCLOSURE_KINDS.has(kind)) return null;
+  const headline = firstMeaningfulLine(message);
+  return CREATED_DISCLOSURE.test(headline) ? headline : null;
+}
+
+/** An edit whose description was dropped says on line one that its other
+ *  changes were saved (only `edit_body_dropped_text`, github/pr.rs, whose line
+ *  starts with the lead). That decides the retry, so it outranks the network
+ *  rewrite; keep both in step. */
+const SAVED_DISCLOSURE_KINDS: ReadonlySet<AppError["kind"]> = new Set(["gh"]);
+export const SAVED_DISCLOSURE_LEAD = "The description wasn't saved because ";
+const SAVED_DISCLOSURE = "Your other changes were saved";
+
+function savedDisclosure(
+  kind: AppError["kind"],
+  message: string,
+): string | null {
+  if (!SAVED_DISCLOSURE_KINDS.has(kind)) return null;
+  const headline = firstMeaningfulLine(message);
+  return headline.startsWith(SAVED_DISCLOSURE_LEAD) &&
+    headline.includes(SAVED_DISCLOSURE)
+    ? headline
+    : null;
+}
+
+/** A create or post refused before anything existed because an image didn't
+ *  upload says so on line one (github/pr.rs; keep the marker in step). That
+ *  fact decides the retry, so it outranks the network rewrite of gh's stderr. */
+export const NOTHING_EXISTS_DISCLOSURES = [
+  "Nothing was created because ",
+  "Nothing was posted because ",
+] as const;
+
+/** New pull request pushes its branch before gh uploads, so its first-image
+ *  failure leads with this instead (`attached_run_failure`, github/pr.rs). Same
+ *  rank as the leads above. */
+export const BRANCH_PUSHED_DISCLOSURE =
+  "The branch was pushed, but the pull request wasn't created because ";
+
+function nothingExistsDisclosure(
+  kind: AppError["kind"],
+  message: string,
+): string | null {
+  if (kind !== "gh") return null;
+  const headline = firstMeaningfulLine(message);
+  return NOTHING_EXISTS_DISCLOSURES.some((lead) => headline.startsWith(lead)) ||
+    headline.startsWith(BRANCH_PUSHED_DISCLOSURE)
+    ? headline
+    : null;
+}
+
+/** New pull request or merge request failed after its branch was pushed
+ *  (`after_push_error` in github/pr.rs, `mr_post_error` in forge/gitlab.rs,
+ *  `pr_post_error` in forge/bitbucket.rs; keep in step). The push fact decides
+ *  the retry, so the line outranks the network rewrite, which instead replaces
+ *  only the cause after ` failed: `. */
+export const BRANCH_PUSHED_FAILED_LEAD =
+  "The branch was pushed, but creating the ";
+const BRANCH_PUSHED_FAILED_KINDS: ReadonlySet<AppError["kind"]> = new Set([
+  "gh",
+  "glab",
+  "bitbucket",
+]);
+const BRANCH_PUSHED_FAILED_CAUSE = " failed: ";
+
+function branchPushedFailure(
+  kind: AppError["kind"],
+  message: string,
+  network: string | null,
+): string | null {
+  if (!BRANCH_PUSHED_FAILED_KINDS.has(kind)) return null;
+  const headline = firstMeaningfulLine(message);
+  if (!headline.startsWith(BRANCH_PUSHED_FAILED_LEAD)) return null;
+  if (network === null) return headline;
+  const cause = headline.indexOf(
+    BRANCH_PUSHED_FAILED_CAUSE,
+    BRANCH_PUSHED_FAILED_LEAD.length,
+  );
+  return cause === -1
+    ? headline
+    : `${headline.slice(0, cause + BRANCH_PUSHED_FAILED_CAUSE.length)}${network}`;
+}
+
+/** The compound review wraps that put a step's error after a partial-state line
+ *  (GitLab's `review_submit`, `publish_step_error`, `verdict_step_error` and
+ *  `change_request_comment_error`; Bitbucket's `change_request_comment_error`,
+ *  `review_summary_error`, `review_comment_error` and `verdict_step_error`;
+ *  pinned to those `format!` literals by scripts/attached-failure-leads.test.mjs).
+ *  `lead` matches line one up to the error; one ending in `(` sets it in
+ *  parentheses. */
+type PartialStateWrap = {
+  kind: AppError["kind"];
+  lead: RegExp;
+  /** The step failed before anything reached the forge, unless its embedded
+   *  error is an unread reply or, under kind `glab`, a bare timeout. */
+  nothingPosted?: boolean;
+  /** A timed-out step's own sentence. It says the step may have gone through, so
+   *  the network rewrite drops its cause and adds no "couldn't reach" sentence. */
+  timedOut?: boolean;
+};
+const PARTIAL_STATE_WRAPS: readonly PartialStateWrap[] = [
+  {
+    kind: "bitbucket",
+    lead: /^Changes were requested, but posting the comment failed: /,
+  },
+  {
+    kind: "bitbucket",
+    lead: /^The review summary couldn't be posted, so the review was not submitted: /,
+    nothingPosted: true,
+  },
+  {
+    kind: "bitbucket",
+    lead: /^Posted \d+ of \d+ review comments before the failure; the review was not submitted\. Check the pull request on Bitbucket before retrying\. \(/,
+  },
+  {
+    kind: "bitbucket",
+    lead: /^The review was posted, but the (?:approve|request changes) step failed: .*? on Bitbucket\. \(/,
+  },
+  {
+    kind: "bitbucket",
+    lead: /^Changes were requested, but Bitbucket didn't answer in time on the comment, so it may or may not have been posted\. Check the pull request on Bitbucket before posting it again\.(?: \(|$)/,
+    timedOut: true,
+  },
+  {
+    kind: "bitbucket",
+    lead: /^Bitbucket didn't answer in time on the review summary, so it may or may not have been posted\. No review comment and no verdict was sent\. Check the pull request on Bitbucket before retrying\.(?: \(|$)/,
+    timedOut: true,
+  },
+  {
+    kind: "bitbucket",
+    lead: /^Posted \d+ of \d+ review comments, then Bitbucket didn't answer in time on the next one, so it may or may not have been posted\. Nothing after it was sent\. Check the pull request on Bitbucket before retrying\.(?: \(|$)/,
+    timedOut: true,
+  },
+  {
+    kind: "bitbucket",
+    lead: /^(?:The review was posted, but )?Bitbucket didn't answer in time on the (?:approve|request changes) step, so it may or may not have gone through: .*?check the pull request on Bitbucket before running the (?:approve|request changes) action again\.(?: \(|$)/,
+    timedOut: true,
+  },
+  {
+    kind: "glab",
+    lead: /^Changes were requested, but posting the comment failed: /,
+  },
+  {
+    kind: "glab",
+    lead: /^The review summary couldn't be saved as a draft, so the review was not submitted: /,
+    nothingPosted: true,
+  },
+  {
+    kind: "glab",
+    lead: /^Saved \d+ of \d+ review comments as drafts before the failure; the review was not submitted\. Check the merge request on GitLab before retrying\. \(/,
+  },
+  {
+    kind: "glab",
+    lead: /^The review's draft notes couldn't be published, so the review was not submitted\. Check the merge request on GitLab before retrying\. \(/,
+  },
+  {
+    kind: "glab",
+    lead: /^GitLab didn't answer in time while publishing the review's draft notes, so the review may or may not have been submitted\. Check the merge request on GitLab before retrying\.(?: \(|$)/,
+    timedOut: true,
+  },
+  {
+    kind: "glab",
+    lead: /^The review was posted, but the (?:approve|request changes) step failed: .*? on GitLab\. \(/,
+  },
+  {
+    kind: "glab",
+    lead: /^(?:The review was posted, but )?GitLab didn't answer in time on the (?:approve|request changes) step, so it may or may not have gone through: .*?check the merge request on GitLab before running the (?:approve|request changes) action again\.(?: \(|$)/,
+    timedOut: true,
+  },
+  {
+    kind: "glab",
+    lead: /^Changes were requested, but GitLab didn't answer in time on the comment, so it may or may not have been posted\. Check the merge request on GitLab before posting it again\.(?: \(|$)/,
+    timedOut: true,
+  },
+];
+
+/** Line one of a compound review failure, or null for any other message. What
+ *  already posted decides the retry, so the line outranks the network rewrite,
+ *  which instead replaces only the embedded error (a timed-out step's row drops
+ *  it and keeps the step's own sentence). */
+function partialStateWrap(
+  kind: AppError["kind"],
+  message: string,
+  network: string | null,
+): string | null {
+  const headline = firstMeaningfulLine(message);
+  const match = partialStateMatch(kind, headline);
+  if (match === null) return null;
+  if (network === null) return headline;
+  const lead = match.lead[0];
+  if (match.wrap.timedOut === true) return lead.replace(/ \($/, "");
+  const kept = lead.endsWith("(") ? lead.slice(0, -1) : lead;
+  return `${kept}${network}`;
+}
+
+/** The first `PARTIAL_STATE_WRAPS` row of `kind` whose lead matches `headline`,
+ *  with that match, or null. */
+function partialStateMatch(
+  kind: AppError["kind"],
+  headline: string,
+): { wrap: PartialStateWrap; lead: RegExpExecArray } | null {
+  for (const wrap of PARTIAL_STATE_WRAPS) {
+    if (wrap.kind !== kind) continue;
+    const lead = wrap.lead.exec(headline);
+    if (lead !== null) return { wrap, lead };
+  }
+  return null;
+}
+
+/** Rust's unread-reply sentence after its host (`UNREAD_REPLY_LEAD` in
+ *  forge/mod.rs), and the lead a create that pushed its branch first puts before
+ *  it. Module-private: callers ask `mayHaveLanded`, never match the text. */
+const UNREAD_REPLY_LEAD =
+  " accepted the request but its reply couldn't be read, so the ";
+const UNREAD_REPLY_PUSHED = "The branch was pushed. ";
+
+/** The kinds whose accepted writes can answer with an unreadable reply: creates
+ *  on the three forges (`created_reply_unreadable`) and Jira
+ *  (`jira_reply_unreadable`), and edits on GitLab, Bitbucket and Jira
+ *  (`saved_reply_unreadable`). */
+const UNREAD_REPLY_HOSTS: Partial<Record<AppError["kind"], string>> = {
+  gh: FORGE_KIND_HOSTS.gh,
+  glab: FORGE_KIND_HOSTS.glab,
+  bitbucket: FORGE_KIND_HOSTS.bitbucket,
+  jira: FORGE_KIND_HOSTS.jira,
+};
+
+/** Whether an error's write may have reached the forge: a write that timed out
+ *  after it was sent (`AppError::WriteTimedOut` from `write_timed_out` or
+ *  `request_timed_out`, kind `timeout`, told from a bare timeout by the bare
+ *  one's Rust lead), or a write the host accepted whose reply couldn't be read,
+ *  under that host's own kind: a GitHub, GitLab, Bitbucket or Jira create
+ *  (`created_reply_unreadable` or `jira_reply_unreadable`) or a GitLab,
+ *  Bitbucket or Jira edit (`saved_reply_unreadable`). False for every other
+ *  error, a bare timeout included. Each producer's sentence is pinned by
+ *  scripts/attached-failure-leads.test.mjs; the GitLab issue-state call site
+ *  by its own source pin in forge/gitlab.rs. */
+export function mayHaveLanded(error: unknown): boolean {
+  if (!isAppError(error)) return false;
+  const message = error.message ?? "";
+  if (error.kind === "timeout") {
+    const leads = DISPLAY_LEADS.timeout ?? [];
+    return (
+      message.trim() !== "" &&
+      leads.length > 0 &&
+      !leads.some((lead) => message.startsWith(lead))
+    );
+  }
+  const sentence = message.startsWith(UNREAD_REPLY_PUSHED)
+    ? message.slice(UNREAD_REPLY_PUSHED.length)
+    : message;
+  return isUnreadReply(error.kind, sentence);
+}
+
+/** Whether `text` opens with `kind`'s host's unread-reply sentence. */
+function isUnreadReply(kind: AppError["kind"], text: string): boolean {
+  const host = UNREAD_REPLY_HOSTS[kind];
+  return host !== undefined && text.startsWith(`${host}${UNREAD_REPLY_LEAD}`);
+}
+
+/** Whether a failed review submit may have posted part of the review, so a second
+ *  submit could post it twice: a write that `mayHaveLanded`, a compound review
+ *  failure whose `PARTIAL_STATE_WRAPS` row isn't `nothingPosted`, or one whose
+ *  row is but embeds an unread reply (the forge accepted that step) or, under
+ *  kind `glab`, a bare timeout (GitLab's unhedged draft POST may have saved the
+ *  draft, which the next publish posts). */
+export function reviewMayHavePosted(error: unknown): boolean {
+  if (mayHaveLanded(error)) return true;
+  if (!isAppError(error)) return false;
+  const headline = firstMeaningfulLine(error.message ?? "");
+  const match = partialStateMatch(error.kind, headline);
+  if (match === null) return false;
+  if (match.wrap.nothingPosted !== true) return true;
+  const embedded = headline.slice(match.lead.index + match.lead[0].length);
+  const timeoutLead = DISPLAY_LEADS.timeout?.[0];
+  return (
+    isUnreadReply(error.kind, embedded) ||
+    (error.kind === "glab" &&
+      timeoutLead !== undefined &&
+      embedded.startsWith(timeoutLead))
+  );
+}
+
+/** Whether a failed edit still saved its title and base: the one reader of the
+ *  saved-changes marker outside the summary. */
+export function otherChangesSaved(e: unknown): boolean {
+  return isAppError(e) && savedDisclosure(e.kind, e.message ?? "") !== null;
 }
 
 /** The `git` kind is the only one carrying a stderr blob distinct from its
@@ -918,6 +1247,11 @@ export function presentError(e: unknown): ErrorPresentation {
     const network = networkSummary(e.kind, message);
     const summary =
       pushProtectionSummary(combined) ??
+      createdDisclosure(e.kind, message) ??
+      savedDisclosure(e.kind, message) ??
+      nothingExistsDisclosure(e.kind, message) ??
+      branchPushedFailure(e.kind, message, network) ??
+      partialStateWrap(e.kind, message, network) ??
       longPathSummary(combined) ??
       (isConflict
         ? conflictSummary(combined)
@@ -927,10 +1261,10 @@ export function presentError(e: unknown): ErrorPresentation {
           (firstMeaningfulLine(displayRegister(e.kind, message)) || label)));
 
     const distinctStderr = stderr !== "" && !message.includes(stderr);
-    // A network rewrite replaces even a one-line message, so the raw text is
-    // reachable only through Details.
+    // A network rewrite replaces even a one-line message (whole, or after a
+    // push lead), so the raw text is reachable only through Details.
     const long =
-      (network !== null && summary === network) ||
+      (network !== null && summary.endsWith(network)) ||
       nonEmptyLineCount(message) > 1 ||
       distinctStderr ||
       fullText.length > 140;

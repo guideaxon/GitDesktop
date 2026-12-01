@@ -41,6 +41,10 @@ pub struct ToolStatus {
     version: Option<String>,
     /// Login state for tools that have one (git is always `Unknown` = N/A).
     authed: AuthStatus,
+    /// Why GitDesktop will not run this binary, as the sentence a run would be refused
+    /// with. `None` when it is supported, is not opencode, or the `--version` check could
+    /// not run.
+    unsupported: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +72,7 @@ fn undetected(id: &str) -> ToolStatus {
         path: None,
         version: None,
         authed: AuthStatus::Unknown,
+        unsupported: None,
     }
 }
 
@@ -171,13 +176,23 @@ async fn detect(id: &str, names: &[&str], auth: AuthProbe) -> ToolStatus {
         return undetected(id);
     };
 
-    let version = run_capture(&binary, &["--version"], DETECT_TIMEOUT)
-        .await
-        .ok()
-        .filter(|(code, _)| *code == 0)
+    // For opencode's row the version and the refusal a run would meet are one
+    // `--version` observation.
+    let (printed, unsupported) = if id == "opencode" {
+        let detection = Box::pin(crate::agent::opencode_detection(&binary)).await;
+        (detection.printed, detection.unsupported)
+    } else {
+        let printed = run_capture(&binary, &["--version"], DETECT_TIMEOUT)
+            .await
+            .ok()
+            .filter(|(code, _)| *code == 0)
+            .map(|(_, out)| out);
+        (printed, None)
+    };
+    let version = printed
         // `--version` is often multi-line (gh prints a release-notes URL); the
         // first line is the version we want.
-        .and_then(|(_, out)| out.lines().next().map(|l| l.trim().to_string()))
+        .and_then(|out| out.lines().next().map(|l| l.trim().to_string()))
         .filter(|s| !s.is_empty());
 
     let authed = match auth {
@@ -195,6 +210,7 @@ async fn detect(id: &str, names: &[&str], auth: AuthProbe) -> ToolStatus {
         path: Some(binary.to_string_lossy().into_owned()),
         version,
         authed,
+        unsupported,
     }
 }
 
@@ -223,9 +239,15 @@ static PROBES: [Probe; 7] = [
 ];
 
 /// OS/app info + the status of every external CLI, for Settings → About. The
-/// per-tool detections (each spawns subprocesses) run concurrently.
+/// per-tool detections (each spawns subprocesses) run concurrently. `fresh` (About's
+/// Re-check) forgets the remembered login-shell misses, the short-lived CLI and
+/// container-runtime lookups, and what GitDesktop remembered about each opencode binary,
+/// before any detection starts.
 #[tauri::command]
-pub async fn system_health() -> AppResult<SystemHealth> {
+pub async fn system_health(fresh: Option<bool>) -> AppResult<SystemHealth> {
+    if fresh == Some(true) {
+        crate::agent::forget_cli_lookups();
+    }
     // Each detection runs as its own task to keep this command's future tiny:
     // the invoke handler CONSTRUCTS a command future on the WebView2 UI-thread
     // stack before tauri's runtime polls it on a worker, and the seven detect
@@ -267,12 +289,79 @@ mod tests {
     /// future is enough to measure it; it is never polled here.
     #[test]
     fn system_health_future_stays_small() {
-        let fut = system_health();
+        let fut = system_health(None);
         let size = std::mem::size_of_val(&fut);
         assert!(
             size < 16 * 1024,
             "system_health() future is {size} bytes (debug layout); keep per-tool detections spawned so it stays under 16 KiB"
         );
+    }
+
+    /// Breaches of Re-check's wiring in `src` (this file's text): `system_health`'s body,
+    /// found by its header at a line start, comment lines dropped and whitespace removed,
+    /// must forget the CLI lookups on `fresh` before its first spawn.
+    fn recheck_clear_violations(src: &str) -> Vec<String> {
+        let src = src.replace("\r\n", "\n");
+        let Some(start) = src.find("\npub async fn system_health(") else {
+            return vec!["no system_health at a line start".into()];
+        };
+        let Some(close) = src[start..].find("\n}\n") else {
+            return vec!["system_health has no closing line".into()];
+        };
+        let body: String = src[start..start + close]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(|l| l.split_whitespace())
+            .collect();
+        let clear = "iffresh==Some(true){crate::agent::forget_cli_lookups();}";
+        match (body.find(clear), body.find("spawn(")) {
+            (Some(c), Some(s)) if c < s => Vec::new(),
+            (Some(_), Some(_)) => vec!["the clear comes after the first spawn".into()],
+            (None, _) => vec!["no clear on fresh".into()],
+            (_, None) => vec!["no spawn".into()],
+        }
+    }
+
+    /// Each control mutates the real text in memory and must add exactly the violation
+    /// it names.
+    #[test]
+    fn the_recheck_clears_the_misses_before_the_first_spawn() {
+        let src = include_str!("health.rs").replace("\r\n", "\n");
+        assert_eq!(recheck_clear_violations(&src), Vec::<String>::new());
+        let arm =
+            "    if fresh == Some(true) {\n        crate::agent::forget_cli_lookups();\n    }\n";
+        assert!(src.contains(arm), "the clear's lines moved");
+        let removed = src.replacen(arm, "", 1);
+        let collect = "        .collect();\n";
+        let fn_at = removed
+            .find("\npub async fn system_health(")
+            .expect("the fn");
+        let at = fn_at + removed[fn_at..].find(collect).expect("the collect") + collect.len();
+        let moved = format!("{}{arm}{}", &removed[..at], &removed[at..]);
+        for (text, mark) in [
+            (&removed, "no clear on fresh"),
+            (&moved, "after the first spawn"),
+        ] {
+            let bad = recheck_clear_violations(text);
+            assert!(
+                bad.len() == 1 && bad[0].contains(mark),
+                "the `{mark}` control: {bad:?}"
+            );
+        }
+    }
+
+    /// The About rows' wire shape: `unsupported` always ships, `null` when absent.
+    #[test]
+    fn tool_status_wire_shape_carries_unsupported() {
+        let status = serde_json::to_value(undetected("opencode")).expect("ToolStatus serializes");
+        let obj = status.as_object().expect("ToolStatus is a JSON object");
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["authed", "found", "id", "path", "unsupported", "version"]
+        );
+        assert_eq!(obj["unsupported"], serde_json::Value::Null);
     }
 
     #[test]

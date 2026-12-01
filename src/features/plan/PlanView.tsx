@@ -21,7 +21,7 @@ import { type AgentKind, defaultAgentKind } from "@/lib/ai/agent";
 import { formatUsd } from "@/lib/ai/cost";
 import { extractPlanQuestions } from "@/lib/ai/prompt";
 import { forgeFeatureReady, useForgeStatus } from "@/lib/git/queries";
-import { formatBinding } from "@/lib/hotkeys/binding";
+import { eventToBinding, formatBinding } from "@/lib/hotkeys/binding";
 import { useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { useToastClearance } from "@/lib/use-toast-clearance";
@@ -178,7 +178,7 @@ export function PlanComposer({
             autoFocus
             rows={3}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+              if (eventToBinding(e) === "mod+enter") {
                 e.preventDefault();
                 submit();
               }
@@ -208,7 +208,12 @@ export function PlanComposer({
               }}
               agent={agent}
             />
-            <ComposerOptions effort={effort} onEffort={setEffort} />
+            <ComposerOptions
+              effort={effort}
+              onEffort={setEffort}
+              // The run hard-codes its isolation and resolves its own binary.
+              effortFor={{ agent, model: modelForAgent, isolation: "worktree" }}
+            />
             <div className="ml-auto flex items-center gap-2">
               <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">
                 {formatBinding("mod+enter")} to plan

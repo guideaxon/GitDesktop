@@ -1,17 +1,21 @@
 import { invoke } from "@/lib/tauri/invoke";
 import type {
+  AttachmentRefs,
+  CommentOutcome,
+  CreatedRef,
+  EditOutcome,
   ForgeTimelineEvent,
-  ForgeUserRef,
+  ForgeUserList,
   GitLabLinkedIssue,
   IssueDependencies,
   IssueDetails,
   IssueDevelopment,
   IssueInfo,
+  IssueListPage,
   IssueRelation,
   IssueRelations,
   IssueType,
   Milestone,
-  PrRef,
   RemoteLens,
   RemoteListFilter,
 } from "../types";
@@ -52,6 +56,22 @@ export const forgeIssueList = (
     filter,
   });
 
+/** `forgeIssueList` with the read's horizon flag beside the rows. */
+export const forgeIssueListPage = (
+  repoPath: string,
+  state: IssueStateFilter,
+  limit: number | undefined,
+  lens: RemoteLens,
+  filter: RemoteListFilter | null = null,
+) =>
+  invoke<IssueListPage>("forge_issue_list_page", {
+    repoPath,
+    state,
+    limit,
+    lens,
+    filter,
+  });
+
 export const forgeIssueView = (
   repoPath: string,
   number: number,
@@ -70,8 +90,9 @@ export const forgeIssueCreate = (
   milestone: number | null,
   issueType: string | null,
   lens: RemoteLens,
+  attachments?: AttachmentRefs,
 ) =>
-  invoke<PrRef>("forge_issue_create", {
+  invoke<CreatedRef>("forge_issue_create", {
     repoPath,
     title,
     body,
@@ -80,10 +101,11 @@ export const forgeIssueCreate = (
     milestone,
     issueType,
     lens,
+    attachments: attachments ?? null,
   });
 
 export const forgeAssignableUsers = (repoPath: string, lens: RemoteLens) =>
-  invoke<ForgeUserRef[]>("forge_assignable_users", { repoPath, lens });
+  invoke<ForgeUserList>("forge_assignable_users", { repoPath, lens });
 
 /** Open/active milestones for the milestone picker. `number` is whatever key the
  *  provider's milestone write takes (GitHub milestone number, GitLab global id). */
@@ -204,7 +226,15 @@ export const forgeIssueComment = (
   number: number,
   body: string,
   lens: RemoteLens,
-) => invoke<void>("forge_issue_comment", { repoPath, number, body, lens });
+  attachments?: AttachmentRefs,
+) =>
+  invoke<CommentOutcome>("forge_issue_comment", {
+    repoPath,
+    number,
+    body,
+    lens,
+    attachments: attachments ?? null,
+  });
 
 export const forgeIssueClose = (
   repoPath: string,
@@ -225,7 +255,16 @@ export const forgeIssueEdit = (
   title: string,
   body: string,
   lens: RemoteLens,
-) => invoke<void>("forge_issue_edit", { repoPath, number, title, body, lens });
+  attachments?: AttachmentRefs,
+) =>
+  invoke<EditOutcome>("forge_issue_edit", {
+    repoPath,
+    number,
+    title,
+    body,
+    lens,
+    attachments: attachments ?? null,
+  });
 
 /** Transfers (GitHub) / moves (GitLab) an issue to `destination` — "owner/repo"
  *  on GitHub, a full "group/name" project path on GitLab; returns the new URL. */

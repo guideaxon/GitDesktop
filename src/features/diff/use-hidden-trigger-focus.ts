@@ -29,19 +29,28 @@ export function useHiddenTriggerFocus(): {
 
 /**
  * Focus rescue for a mode swap that unmounts the control holding focus (a
- * palette-driven flip — the picker and mode toggle leave the cluster),
+ * palette-driven flip — the picker and options gear leave the cluster),
  * dropping focus to `<body>`; land it on `controlsRef`'s silent landing spot
  * instead. Change-only (prev-ref guard), so a mount can never steal focus
- * from elsewhere.
+ * from elsewhere; `active` may also name the mode (a string), any change of
+ * it counting. `heldFocusRef` narrows it to the true -> false edge while the
+ * leaving control held focus (the caller keeps the flag), so an edge the user
+ * didn't cause from that control never pulls focus off `<body>`.
  */
 export function useFocusOnControlsSwap(
-  active: boolean,
+  active: boolean | string,
   controlsRef: RefObject<HTMLElement | null>,
+  heldFocusRef?: RefObject<boolean>,
 ) {
   const prevRef = useRef(active);
   useLayoutEffect(() => {
     if (prevRef.current === active) return;
     prevRef.current = active;
+    if (heldFocusRef !== undefined) {
+      const held = heldFocusRef.current;
+      heldFocusRef.current = false;
+      if (active || !held) return;
+    }
     if (document.activeElement === document.body) controlsRef.current?.focus();
-  }, [active, controlsRef]);
+  }, [active, controlsRef, heldFocusRef]);
 }

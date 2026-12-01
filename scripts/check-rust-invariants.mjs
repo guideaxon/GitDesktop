@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Static gate for eleven Rust invariants that have each cost this repo a fix
+// Static gate for thirteen Rust invariants that have each cost this repo a fix
 // round. Text-level checks over `src-tauri/src/**/*.rs` — no compiler, no deps,
 // Node built-ins only — so they run anywhere `node` does:
 //
@@ -17,6 +17,7 @@
 //      `GitOutput::full_failure_text()` is the shaping that carries both halves.
 //      Scoped to `AppError::Git` constructions on purpose: the `Gh`/`Glab`
 //      variants are tuple-shaped and their CLIs do not split a report this way.
+//      A bound value is judged as bindingInitializer's contract states.
 //   E. compare basehead — a forge-sourced ref interpolated into a
 //      `…/compare/<base>...<head>` path. `gh api` expands `{…}` as its own
 //      placeholders and a URL parser truncates at `#`/`?`, so an unvalidated
@@ -31,10 +32,12 @@
 //      rev-taking argv) resolves to a same-named tag first. A branch-first
 //      resolver (`git::branches::branch_first_rev`) or the measured tip sha
 //      (`git::branches::branch_tip_sha`) is the replacement.
+//      A bound ident is judged as bindingInitializer's contract states.
 //   H. merge into a checkout without the ignored-file guard — merge-ort ignores
 //      --no-overwrite-ignore on 3-way merges, so checkout merges check first.
 //   I. test-held update-marker branch names — process-wide root overrides
 //      require holder names no other test uses.
+//      A bound holder name is read as bindingInitializer's contract states.
 //   J. gh exit read as absence — a GitHub read in github/ or forge/github.rs
 //      that turns a non-zero gh exit into "none" (false, an empty list, a
 //      default) answers a rate limit or a network failure with a false claim.
@@ -69,6 +72,65 @@
 //      are opaque, so a patch flag in one beside an exempt flag passes.
 //      In-function growth of a literal vec via .push/.extend/.insert is not
 //      tracked: let mut a = vec!["diff", "--numstat"]; a.push("-p"); passes K.
+//   L. test git spawns on the product timeout — in test code (a module gated
+//      `#[cfg(test)]` or `#[cfg(all(test, …))]`, or a fn gated
+//      `#[cfg(test)]`), a non-test fn that passes `DEFAULT_TIMEOUT`, or a test
+//      fn (closures in it included) that passes it as a direct argument of a
+//      plain spawn runner (`run_git`, `run_git_raw`, their input/env variants
+//      and the private `run_git_spawn`), inherits the product's 30 s spawn
+//      budget, which fails fixture steps on a loaded machine;
+//      `TEST_GIT_HANG_GUARD` (git/runner.rs, test builds only) is the hang
+//      guard. A test fn passing it to product code under test, the
+//      lock-taking, retrying or credential runner wrappers (git/runner.rs,
+//      git/remote/creds.rs) included, is not a site, and a runner-arm site
+//      takes no allowlist row. A test attribute outside the code check L reads
+//      as test code fails the census test (testAttrsOutsideTestCode); the
+//      other blind spots print as its NOTE.
+//   M. local branch ref delete outside the primitive — `branch -d/-D/--delete`
+//      (or a --delete prefix such as --del) or an `update-ref` delete (-d, alone
+//      or in a short cluster such as -dm) on a branch ref skips the in-use
+//      guards and the old-value compare of `git::branches::delete_branch_ref_at`.
+//      git permutes options, so update-ref's ref is its first operand after the
+//      verb, wherever -d sits. The ref is read only when it is a string literal
+//      or an inline format! template at the call, as Rust cooks it, through a
+//      leading & and trailing .as_str(), .as_ref(), .clone(), .to_string() and
+//      .to_owned(), and a literal also through .into() and String::from(…).
+//      refs/heads/ counts in any ASCII letter case, and the exact literal HEAD
+//      without --no-deref counts as a branch ref (git deletes the branch HEAD
+//      names); a template is outside refs/heads/ only when its fixed lead
+//      names a literal refs/<ns>/ namespace. Every other ref fails too
+//      (allowlistable): a variable, field or call, whatever binds it; a
+//      template whose lead names no namespace; a literal or template with an
+//      escape Rust refuses or any other method chained on; an operand after a
+//      `-`-led literal other than --, --no-deref, --create-reflog, --stdin or
+//      a cluster of letters (--deref and -0 refuse, -Q is read past); a missing
+//      operand. The check fails when it cannot find the primitive's own delete
+//      in git/branches/delete.rs. Allowlist rows are per function, so a second delete
+//      in an allowlisted function is not reported. A `#[cfg(test)] fn` outside
+//      a test module reads as production (reported, never missed). The branch
+//      scan skips the separate value of --sort, --format, --points-at,
+//      --set-upstream-to and -u only while every element before it after the
+//      verb is a plain literal, a stuck --x=v, a short cluster not ending in u
+//      or such a skipped pair; from the first non-literal, other bare long
+//      option (--, --verbose or an abbreviation such as --so) or cluster ending
+//      in u on, nothing is skipped, so an unknown option before --sort makes
+//      its value read as a flag (reported), as does every value when the verb
+//      is unresolved.
+//      Not seen: a delete flag held in a variable or format! (["branch", &flag,
+//      …]); a branch or update-ref verb, or update-ref's -d, held in a variable
+//      ([verb, "-D", name]); a program element before the verb (["git",
+//      "branch", "-D", name], a cmd /C git … argv); argv assembled across
+//      statements or functions, or grown by .push/.extend (commit.rs
+//      swap_inner, which never deletes); builder chains
+//      (Command::new("git").arg(…)); a command spelled inside one string;
+//      update-ref --stdin `delete` instructions (commit.rs reattach, the one
+//      --stdin site, only verifies and updates); an update-ref <ref> <all-zero
+//      oid>, which deletes (measured, git 2.51.1; the only all-zero value in
+//      production is restore_deleted_ref's OLD value); a symbolic ref other
+//      than the literal HEAD (main-worktree/HEAD) deleted without --no-deref;
+//      symbolic-ref -d/--delete; renames (branch -m/-M); push . with --delete
+//      <name>, :<name> or :refs/heads/x; and removing a loose ref file from
+//      disk.
 //
 // Each check carries an ALLOWLIST of `{ file, fn, rationale }` records; check
 // H's rows may add `builder: true` (the function's own argv sites are allowed,
@@ -111,51 +173,51 @@ const REFSPEC_ALLOWLIST = [
       "Bitbucket REST path, not a git refspec — every segment is encode_query_value'd",
   },
   {
-    file: "git/branches.rs",
-    fn: "branch_tip_sha",
+    file: "git/branches/refs.rs",
+    fn: "branch_full_ref",
     rationale:
-      "read-only rev-parse tip probe (never a refspec); validates with validate_branch_name at fn entry",
+      "validates with validate_branch_name at fn entry; the full ref is a for-each-ref pattern (the exact tip read and the deleted branch's upstream read), a show-ref --verify tip read, and update-ref's compare-and-delete and put-back target, never a refspec",
   },
   {
-    file: "git/branches.rs",
+    file: "git/branches/default_branch.rs",
     fn: "git_default_branch",
     rationale: "interpolates only the fixed literals main/master",
   },
   {
-    file: "git/branches.rs",
+    file: "git/branches/unpushed.rs",
     fn: "git_unpushed_count",
     rationale:
       "interpolates only git_default_branch's own output: a remote HEAD's target or the literals main/master",
   },
   {
-    file: "git/branches.rs",
+    file: "git/branches/divergence.rs",
     fn: "git_branch_merge_states",
     rationale:
       "validates each pair's head/base with validate_branch_name inline",
   },
   {
-    file: "git/branches.rs",
+    file: "git/branches/upstream_rewrite.rs",
     fn: "branch_rewrite_status",
     rationale:
       "read-only `rev-list --walk-reflogs` of the branch (never a refspec); validates with validate_branch_name at fn entry",
   },
   {
-    file: "git/branches.rs",
+    file: "git/branches/upstream_rewrite.rs",
     fn: "branch_reset_to_upstream_within",
     rationale:
       "validates with validate_branch_name at fn entry; the full ref is update-ref's compare-and-swap target, never a refspec",
   },
   {
-    file: "git/branches.rs",
+    file: "git/branches/update.rs",
     fn: "update_branch_from",
     rationale:
       "the fast-forward's local `fetch .` destination; validates branch and base with validate_branch_name at fn entry",
   },
   {
-    file: "git/branches.rs",
+    file: "git/branches/remote_branch.rs",
     fn: "git_delete_remote_branch_core",
     rationale:
-      "validates remote and name with validate_ref_name at fn entry; the full ref is the push --delete destination",
+      "validates remote and name via refuse_remote_branch_delete at fn entry; the full ref is the push --delete destination",
   },
   {
     file: "git/commit.rs",
@@ -173,13 +235,13 @@ const REFSPEC_ALLOWLIST = [
     file: "git/ops.rs",
     fn: "branch_tip",
     rationale:
-      "private helper reading a branch tip (never a refspec); both callers (merge_local_pr, finalize_base via its own callers) validate base with validate_branch_name",
+      "private helper reading a branch tip (never a refspec); every branch it reads is gated with validate_branch_name by its callers' entry points (merge_local_pr, finish_local_pr_merge, update_local_pr_head, finish_local_pr_update) or, for discard_local_pr_update, by update_already_landed and worktree_standing, which validate head themselves",
   },
   {
     file: "git/ops.rs",
-    fn: "finalize_base",
+    fn: "finalize_branch",
     rationale:
-      "private helper; both callers (merge_local_pr, finish_local_pr_merge) validate base with validate_branch_name",
+      "private helper; update_local_pr_head and finish_local_pr_update validate the target branch with validate_branch_name before calling it, and finalize_base forwards a target its own callers (merge_local_pr, finish_local_pr_merge) validated the same way",
   },
   {
     file: "git/ops.rs",
@@ -203,30 +265,48 @@ const REFSPEC_ALLOWLIST = [
     rationale: "validates the tag name with validate_tag_name at fn entry",
   },
   {
-    file: "git/remote.rs",
+    file: "git/pr_checkout.rs",
+    fn: "qualified_head_ref",
+    rationale:
+      "validate_ref_name runs on the forge-supplied branch at fn entry, before refs/heads/<name> is built; the same validated name is the only source of the same-repo tracking refspec refs/heads/<name>:refs/remotes/<remote>/<name> (remote = a fixed lens literal); the pull/merge-request refs and the refs/gitdesktop pin are formatted from a u64 PR number (and, for the pin, the process id) only",
+  },
+  {
+    file: "git/remote/push.rs",
     fn: "git_push_with_policy",
     rationale:
       "validates branch, remote and remote_branch with validate_ref_name at fn entry",
   },
   {
-    file: "git/remote.rs",
+    file: "git/remote/push.rs",
     fn: "build_push_args",
     rationale:
-      "the push-refspec chokepoint; its only caller (git_push_with_policy) validates every interpolated name first",
+      "the push-refspec chokepoint; reached only through NamedRoute::argv, whose route git_push_with_policy builds from names it validated first",
   },
   {
-    file: "git/remote.rs",
+    file: "git/remote/push.rs",
+    fn: "create_lease_arg",
+    rationale:
+      "the create-only lease's chokepoint; its dest is a NamedRoute destination (the branch, the remote branch, or the config-derived tracked upstream's name), refused in NamedRoute::refuse before the argv is built when empty or wherever the full ref refs/heads/<dest> would fail validate_ref_name (so `:` `*` `?` `[` `\\` space and controls are refused, a leading dash is not), or HEAD's branch after validate_ref_name",
+  },
+  {
+    file: "git/remote/push.rs",
+    fn: "pinned_lease_arg",
+    rationale:
+      "the pinned lease's chokepoint; its dest is git's own %(push) destination for the pinned branch, re-validated with validate_ref_name in tracking_degrade_preread, and its sha is git's rev-parse output",
+  },
+  {
+    file: "git/remote/publish.rs",
     fn: "publish_refspec",
     rationale: "the publish-refspec chokepoint; callers validate the branch",
   },
   {
-    file: "git/remote.rs",
+    file: "git/remote/push.rs",
     fn: "branch_has_reflog",
     rationale:
       "read-only `reflog exists` probe (never a refspec); the name is either git_push_with_policy's branch, validated with validate_ref_name at the arm entry, or HEAD's full `symbolic-ref` output stripped of `refs/heads/` — git's own ref name",
   },
   {
-    file: "git/remote.rs",
+    file: "git/remote/tracking.rs",
     fn: "parse_upstream_tracking_matches_real_for_each_ref_output",
     rationale: "#[cfg(test)] fixture — the branch name is a test literal",
   },
@@ -237,10 +317,10 @@ const REFSPEC_ALLOWLIST = [
       "read-only for-each-ref tracking read of HEAD's branch (never a refspec); the name is git's own status branch.head, checked with validate_ref_name first",
   },
   {
-    file: "git/worktree.rs",
-    fn: "read_branch_tip",
+    file: "git/status.rs",
+    fn: "has_standard_fetch_refspec",
     rationale:
-      "read-only rev-parse tip probe gating the removal's best-effort branch delete (never a refspec); validates with validate_ref_name at fn entry",
+      "builds the standard fetch refspec only to compare it with a config value already listed; it never reaches git's argv",
   },
   {
     file: "github/pr.rs",
@@ -328,7 +408,7 @@ const STDERR_ONLY_ALLOWLIST = [
     rationale: "`check-ignore` read — stdout is the match list, never a report",
   },
   {
-    file: "git/branches.rs",
+    file: "git/branches/marks.rs",
     fn: "set_branch_archived_core",
     rationale: "`config` write — no working-tree operation to half-finish",
   },
@@ -336,12 +416,6 @@ const STDERR_ONLY_ALLOWLIST = [
     file: "git/compare.rs",
     fn: "run_grep",
     rationale: "`grep` read — stdout is the match list, never a report",
-  },
-  {
-    file: "git/conflict.rs",
-    fn: "git_diff_contents",
-    rationale:
-      "`show`/`cat-file` read — stdout is the file content being parsed",
   },
   {
     file: "git/diff.rs",
@@ -372,9 +446,10 @@ const STDERR_ONLY_ALLOWLIST = [
   },
 ];
 
-// Check E. Both sites route every interpolated segment — base, head, and the
-// cross-repo owner sharing the head's path segment — through
-// `forge::validate_compare_branch`, verified by reading each one.
+// Check E. The two divergence sites route every interpolated segment — base,
+// head, and the cross-repo owner sharing the head's path segment — through
+// `forge::validate_compare_branch`; the pr_content site interpolates only
+// validated full shas. Verified by reading each one.
 const COMPARE_ENDPOINT_ALLOWLIST = [
   {
     file: "forge/github.rs",
@@ -388,13 +463,19 @@ const COMPARE_ENDPOINT_ALLOWLIST = [
     rationale:
       "validates base, head and the cross-repository owner with validate_compare_branch at fn entry",
   },
+  {
+    file: "forge/pr_content.rs",
+    fn: "github_compare_path",
+    rationale:
+      "validates both ends with full_sha at fn entry, so no branch name, brace, `#` or `?` reaches the basehead",
+  },
 ];
 
 // Check F. Production reads that keep git's short form on purpose, verified by
 // reading each one.
 const SHORT_REF_ALLOWLIST = [
   {
-    file: "git/branches.rs",
+    file: "git/branches/listing.rs",
     fn: "git_branches",
     rationale:
       "`%(upstream:short)` is a REV use: the UI hands it back as a rev, and the disambiguated short form resolves correctly where a stripped bare name would resolve to a same-named tag",
@@ -404,6 +485,12 @@ const SHORT_REF_ALLOWLIST = [
 // Check G. Rev positions that take a bare branch-named ident on purpose,
 // verified by reading each one.
 const BARE_REV_ALLOWLIST = [
+  {
+    file: "forge/pr_content.rs",
+    fn: "github_compare_path",
+    rationale:
+      "validates both ends of the compare range with full_sha at fn entry, so no branch name or tag can reach the rev position",
+  },
   {
     file: "git/compare.rs",
     fn: "git_branch_ahead",
@@ -443,7 +530,7 @@ const BARE_REV_ALLOWLIST = [
     file: "git/ops.rs",
     fn: "cherry_pick_onto_with_timeouts",
     rationale:
-      "`target_tip` is the sha rev-parsed from branch_first_rev(target_branch) at fn entry, beyond the checker's binding window",
+      "`target_tip` is the tip sha the let-else after the lock and the pre-flight guards, before the picks, binds from branch_tip_sha(repo_path, target_branch), beyond the checker's binding window",
   },
   {
     file: "git/ops.rs",
@@ -493,6 +580,28 @@ function rustFiles(dir, out = []) {
     else if (entry.endsWith(".rs")) out.push(full);
   }
   return out;
+}
+
+const NUL_BYTE = 0;
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** Every check reads source text through this, so bytes the checks cannot scan as
+ *  text (a NUL byte, which UTF-8 allows, or an invalid UTF-8 sequence) fail closed
+ *  instead of being scanned; a leading BOM stays in the text, as a utf8 read keeps it. */
+export function decodeRustSource(bytes) {
+  if (bytes.includes(NUL_BYTE)) return { error: "binary bytes" };
+  let text;
+  try {
+    text = strictUtf8.decode(bytes);
+  } catch {
+    return { error: "invalid UTF-8" };
+  }
+  return { src: text.replace(/\r\n/g, "\n") };
+}
+
+// The script's only file read, so no path reaches a check without the refusal.
+export function readRustSource(path) {
+  return decodeRustSource(readFileSync(path));
 }
 
 // Attribution is textual: the nearest preceding signature. A match inside a
@@ -840,32 +949,110 @@ export function stderrFieldValue(body) {
   return out.trim();
 }
 
-/** The initializer of the nearest preceding `let <name> = …`, bounded by the
- *  enclosing signature so a same-named binding in another function can't answer.
- *  null when there is none — a parameter, or (unless `patterns`) a pattern's
- *  binding. With `patterns`, a destructuring `let (a, <name>) = …` or
- *  `let Some(<name>) = …` answers too. */
-export function bindingInitializer(lines, fromIdx, name, { patterns } = {}) {
+/** The binding lookup of checks D and G, and check I's initializer read.
+ *
+ *  It answers with the text after the `=` of the nearest declaration of
+ *  `name` above the use in text order. The walk starts on the use's line
+ *  `fromIdx`, read only before the use's column `before`, so no declaration
+ *  at or after the use answers; it covers that line and the 39 above it and
+ *  stops at the first line FN_RE reads as a `fn` signature, a nested fn's
+ *  included. A declaration is `let <name> =`, `mut` and a type annotation
+ *  allowed; with `patterns` (check G) it is any `let` whose pattern names
+ *  `name` before its `=`, an `if let` or `while let` included. With
+ *  `masked` (the literal-blanked view of `lines`) the declaration is located
+ *  there, so a string cannot spell one, and its text is read from `lines` at
+ *  that offset, or from `masked` with `readMasked`, so no string can satisfy
+ *  a verdict. The text runs from the `=` to the end of the first line that
+ *  holds a `;` (one inside a string included), over at most five further
+ *  lines, never past the use. It is more than the initializer: the rest of
+ *  the `;` line, and for an `if let` or `while let` the first lines of its
+ *  block, are read with it, so a call there counts for a verdict. `where`
+ *  receives the declaration's line and the column of its `let`. The answer is
+ *  null when no declaration is in reach (a parameter, one beyond the window
+ *  or the fn line), when the declaration's line holds a second declaration of
+ *  the name (on the use's own line, in the text before the use), when the
+ *  code line reads no declaration at the masked offset, and when `before` is
+ *  missing or `fromIdx` is past `lines`; checks D, G and I report a null.
+ *
+ *  It is a drift guard for ordinary code, not a scope analysis: it does not
+ *  know Rust's scopes, so a nearer declaration that is not the binding in
+ *  scope at the use is taken for it. Known gaps, each passing where the
+ *  binding in scope would fail: a declaration in an inner block that has
+ *  closed before the use; an `if let` or `while let` binding used after its
+ *  block; a `for`, closure-parameter or match-arm binding that shadows it; a
+ *  `let mut` reassigned before the use; `cfg`-gated alternatives, where the
+ *  one nearer the use is taken; a use inside the name's own initializer,
+ *  which reads that initializer; without `patterns` (check D), a pattern
+ *  binding of the name (a tuple, a let-else, an `if let`), which is no
+ *  declaration, so an outer plain `let` answers past it; and, with
+ *  `patterns`, a struct pattern that renames a field spelled as the name
+ *  (`S { <name>: other, .. }`).
+ *
+ *  By verdict design, not through the lookup: check G passes an initializer
+ *  holding a resolver call (REV_SAFE_INIT_RE) anywhere in it, and check D
+ *  passes an initializer holding `full_failure_text(` anywhere in it and
+ *  judges a value or alias hop that is not a plain identifier by its own text
+ *  alone, passing it unless it holds an identifier followed by `.stderr`
+ *  (`output().stderr` and `run(x).await?.stderr` pass) or calls the
+ *  substituting `failure_text(`.
+ *
+ *  Check I finds the declaration itself (the last `let <name>` before the
+ *  site in the function's masked text, outside nested fns, its `;` before the
+ *  site) and passes only that declaration's lines here, with
+ *  `before: Infinity` (the use follows every line given). That search has
+ *  the gaps above of a closed inner block, a `for`, closure-parameter or
+ *  match-arm binding, a reassigned `let mut` and `cfg`-gated alternatives,
+ *  and reads no pattern binding (a tuple, a let-else, an `if let`), so an
+ *  earlier plain `let` answers past one.
+ *
+ *  scripts/checks.test.mjs pins each known gap and verdict-design pass above
+ *  as a passing row; a row that starts failing means its gap closed, and this
+ *  block changes with it. */
+export function bindingInitializer(
+  lines,
+  fromIdx,
+  name,
+  { patterns, masked, readMasked, before, where } = {},
+) {
+  if (before === undefined || lines[fromIdx] === undefined) return null;
   const decl = patterns
     ? new RegExp(
         `\\blet\\s+(?:mut\\s+)?(?=[^=]*?(?<![\\w.:])${name}\\b)[^=]*?=(?!=)\\s*(.*)$`,
       )
     : new RegExp(`\\blet\\s+(?:mut\\s+)?${name}\\s*(?::[^=]*)?=\\s*(.*)$`);
+  const view = masked ?? lines;
+  const out = readMasked ? masked : lines;
+  const upTo = (rows, j) =>
+    j === fromIdx ? rows[j].slice(0, before) : rows[j];
+  const last = before === Infinity ? lines.length - 1 : fromIdx;
   for (let i = fromIdx; i >= 0 && i > fromIdx - 40; i--) {
     if (FN_RE.test(lines[i])) return null;
-    const m = decl.exec(lines[i]);
+    const row = upTo(view, i);
+    const m = decl.exec(row);
     if (!m) continue;
-    let init = m[1];
-    for (
-      let j = i + 1;
-      !init.includes(";") && j < i + 6 && j < lines.length;
-      j++
-    ) {
-      init += lines[j];
+    if (decl.test(row.slice(m.index + "let".length))) return null;
+    // The masked capture skips a leading literal's blanks as whitespace, so the
+    // initializer is re-read on the code line from the `let` itself.
+    const at = decl.exec(upTo(lines, i).slice(m.index));
+    if (at?.index !== 0) return null;
+    let init = at[1];
+    let text = upTo(out, i).slice(m.index + at[0].length - at[1].length);
+    for (let j = i + 1; !init.includes(";") && j < i + 6 && j <= last; j++) {
+      init += upTo(lines, j);
+      text += upTo(out, j);
     }
-    return init;
+    if (where) {
+      where.line = i;
+      where.col = m.index;
+    }
+    return text;
   }
   return null;
+}
+
+/** The column of offset `at` in `text`, the `before` bindingInitializer takes. */
+function columnAt(text, at) {
+  return at - (text.lastIndexOf("\n", at - 1) + 1);
 }
 
 /** The fix a stderr field value earns, or null when it is correctly shaped.
@@ -874,9 +1061,12 @@ export function bindingInitializer(lines, fromIdx, name, { patterns } = {}) {
  *  stderr; … stderr: report`), because stopping after one hop lands on a value
  *  none of the shaping tests match — which reads as correctly shaped. The
  *  seen-set bounds the walk and makes a mutually-recursive pair fail closed,
- *  like every other step the checker cannot resolve. */
-function stderrValueVerdict(value, lines, ctorIdx) {
+ *  like every other step the checker cannot resolve. Each hop is looked up
+ *  before the previous hop's declaration, the first before the field itself. */
+function stderrValueVerdict(value, lines, masked, fieldIdx, fieldCol) {
   const seen = new Set();
+  let at = fieldIdx;
+  let before = fieldCol;
   for (let expr = value; ; ) {
     if (FULL_FAILURE_TEXT_RE.test(expr)) return null;
     if (SUBSTITUTING_RE.test(expr)) return SUBSTITUTION_FIX;
@@ -884,12 +1074,21 @@ function stderrValueVerdict(value, lines, ctorIdx) {
     if (!BARE_IDENT_RE.test(expr)) return null;
     if (seen.has(expr)) return UNRESOLVED_FIX;
     seen.add(expr);
-    const init = bindingInitializer(lines, ctorIdx, expr);
+    const where = {};
+    const init = bindingInitializer(lines, at, expr, { masked, before, where });
     if (init === null) return UNRESOLVED_FIX;
     // Judge the WHOLE initializer. The split below truncates at the first `;`,
     // including one inside a string (`format!("a; {}", out.stderr)`), so it is
     // only ever good enough to name the next alias — never to decide a verdict.
-    if (FULL_FAILURE_TEXT_RE.test(init)) return null;
+    // The passing verdict reads the masked text, so no string can earn it.
+    const shape = bindingInitializer(lines, at, expr, {
+      masked,
+      readMasked: true,
+      before,
+    });
+    at = where.line;
+    before = where.col;
+    if (FULL_FAILURE_TEXT_RE.test(shape)) return null;
     if (SUBSTITUTING_RE.test(init)) return SUBSTITUTION_FIX;
     if (STDERR_READ_RE.test(init)) return STDERR_ONLY_FIX;
     expr = init.split(";")[0].trim();
@@ -897,17 +1096,26 @@ function stderrValueVerdict(value, lines, ctorIdx) {
 }
 
 export function checkStderrOnlyGitError(file, _src, lines, hits) {
-  const codeSrc = lexRust(lines.join("\n")).code;
+  const { code: codeSrc, masked } = lexRust(lines.join("\n"));
   const code = codeSrc.split("\n");
+  const maskedLines = masked.split("\n");
   const spans = testModuleSpans(codeSrc);
   GIT_CTOR_RE.lastIndex = 0;
   for (let m = GIT_CTOR_RE.exec(codeSrc); m; m = GIT_CTOR_RE.exec(codeSrc)) {
     if (spans.some(([s, e]) => m.index > s && m.index < e)) continue;
     const line = codeSrc.slice(0, m.index).split("\n").length;
     const open = m.index + m[0].length - 1;
-    const value = stderrFieldValue(braceBody(codeSrc, open));
+    const body = braceBody(codeSrc, open);
+    const value = stderrFieldValue(body);
     if (value === null) continue;
-    const fix = stderrValueVerdict(value, code, line - 1);
+    const field = open + 1 + stderrFieldStart(body);
+    const fix = stderrValueVerdict(
+      value,
+      code,
+      maskedLines,
+      codeSrc.slice(0, field).split("\n").length - 1,
+      columnAt(codeSrc, field),
+    );
     if (fix === null) continue;
     const fn = enclosingFn(lines, line - 1);
     hits.push({
@@ -975,7 +1183,7 @@ const REV_TEMPLATE_RE =
 const REV_ARGV_RE =
   /\[\s*"(merge-base|rev-list|rev-parse|merge|log|diff|rebase|reset|merge-tree|show|cherry|revert|ls-tree|fetch)"/g;
 const REV_SAFE_INIT_RE =
-  /\b(?:branch_first_rev|local_branch_revs|branch_tip\w*)\s*\(/;
+  /\b(?:branch_first_rev|local_branch_revs|(?:exact_)?branch_tip\w*)\s*\(/;
 const BARE_REV_FIX =
   "a bare branch name in a rev position resolves to a same-named TAG first " +
   "(gitrevisions) — resolve it via git::branches::branch_first_rev, read the " +
@@ -1021,13 +1229,20 @@ function argvElements(body) {
 }
 
 export function checkBareBranchRevs(file, _src, lines, hits) {
-  const codeSrc = lexRust(lines.join("\n")).code;
+  const { code: codeSrc, masked } = lexRust(lines.join("\n"));
   const code = codeSrc.split("\n");
+  const maskedLines = masked.split("\n");
   const spans = testModuleSpans(codeSrc);
   const inTest = (idx) => spans.some(([s, e]) => idx > s && idx < e);
   const report = (idx, name) => {
     const line = codeSrc.slice(0, idx).split("\n").length;
-    const init = bindingInitializer(code, line - 1, name, { patterns: true });
+    // Read masked, so a string in or after the initializer cannot make it safe.
+    const init = bindingInitializer(code, line - 1, name, {
+      before: columnAt(codeSrc, idx),
+      patterns: true,
+      masked: maskedLines,
+      readMasked: true,
+    });
     if (init !== null && REV_SAFE_INIT_RE.test(init)) return;
     const fn = enclosingFn(lines, line - 1);
     hits.push({
@@ -1089,7 +1304,7 @@ const WORD = /[\p{ID_Continue}]/u;
  *  it — and a lifetime read as an open quote revives the comment after it.
  *  `unterminated` is the offset of a literal or comment that runs off the end
  *  (everything after it is unreadable), or -1. Callers only read the views,
- *  so checks D, F, G, H, I, J and K share one lexing of each file. */
+ *  so checks D, F, G, H, I, J, K, L and M share one lexing of each file. */
 let lexed = { text: null, views: null };
 export function lexRust(text) {
   if (lexed.text === text) return lexed.views;
@@ -1186,6 +1401,16 @@ export function lexRust(text) {
   return views;
 }
 
+/** `[start, end]` offsets of every `use` declaration in a masked view, shared
+ *  by checks H and L. The keyword only: `r#use` and a longer identifier ending
+ *  in `use` are bindings, and `\b` alone would read `let r#use = …;` as an
+ *  import. `use{…}` with no space is not matched, so its names read as code. */
+function useDeclarationSpans(masked) {
+  return [...masked.matchAll(/(?<![\p{ID_Continue}#])use\s[^;]*;/gu)].map(
+    (m) => [m.index, m.index + m[0].length],
+  );
+}
+
 // ------------------------------------------------------------------- check H
 
 // Rows key on (file, fn) like every other list, with two extensions. A
@@ -1222,13 +1447,18 @@ export const MERGE_GUARD_ALLOWLIST = [
       "GitLab merge-method names an MR input is validated against, never a git argv",
   },
   {
-    file: "git/branches.rs",
+    file: "git/branches/update.rs",
     fn: "verify_pin_and_merge",
     rationale: "fresh gd-update checkout, with no user's ignored files",
   },
   {
     file: "git/ops.rs",
     fn: "merge_local_pr",
+    rationale: "fresh resolve worktree, with no user's ignored files",
+  },
+  {
+    file: "git/ops.rs",
+    fn: "update_local_pr_head",
     rationale: "fresh resolve worktree, with no user's ignored files",
   },
   {
@@ -1319,22 +1549,51 @@ const keywordRe = (word, tail = "") =>
 const BEFORE_NAME_RE = /[#\p{ID_Continue}]/u;
 
 /** The string a Rust literal token spells, or undefined when `t` is not
- *  exactly one string literal. */
+ *  exactly one string literal or holds a `\u` escape that names no character
+ *  (Rust refuses it). A line continuation skips what rustc skips: spaces,
+ *  tabs, CR and LF. */
 function literalValue(t) {
   const raw = /^(?:b|c)?r(#*)"([\s\S]*)"\1$/.exec(t);
   if (raw) return raw[2].includes(`"${raw[1]}`) ? undefined : raw[2];
   const str = /^(?:b|c)?"((?:[^"\\]|\\[\s\S])*)"$/.exec(t);
   if (!str) return undefined;
   const simple = { n: "\n", t: "\t", r: "\r", 0: "\0" };
-  return str[1].replace(
-    /\\(?:\n\s*|u\{([0-9a-fA-F_]+)\}|x([0-9a-fA-F]{2})|([\s\S]))/g,
+  let cooks = true;
+  const value = str[1].replace(
+    /\\(?:\n[ \t\r\n]*|u\{([0-9a-fA-F_]+)\}|x([0-9a-fA-F]{2})|([\s\S]))/g,
     (_, u, x, ch) => {
-      if (u)
-        return String.fromCodePoint(Number.parseInt(u.replace(/_/g, ""), 16));
+      if (u) {
+        const digits = u.replace(/_/g, "");
+        const code = Number.parseInt(digits, 16);
+        if (
+          u.startsWith("_") ||
+          digits.length > 6 ||
+          code > 0x10ffff ||
+          (code >= 0xd800 && code <= 0xdfff)
+        ) {
+          cooks = false;
+          return "";
+        }
+        return String.fromCodePoint(code);
+      }
       if (x) return String.fromCharCode(Number.parseInt(x, 16));
+      if (ch === "u") cooks = false;
       return ch === undefined ? "" : (simple[ch] ?? ch);
     },
   );
+  return cooks ? value : undefined;
+}
+
+// The template token of a `format!` call leading a text, as written.
+const FORMAT_TOKEN_RE =
+  /^format\s*!\s*[([{]\s*((?:b|c)?r(#*)"[\s\S]*?"\2|"(?:[^"\\]|\\[\s\S])*")/;
+/** The template of the `format!` call leading `t` as Rust reads it (escapes
+ *  and line continuations cooked, a raw string verbatim): undefined when `t`
+ *  does not lead with one, null when its token does not cook. */
+function formatTemplate(t) {
+  const token = FORMAT_TOKEN_RE.exec(t)?.[1];
+  if (token === undefined) return undefined;
+  return literalValue(token) ?? null;
 }
 
 // A block body's tail expression (its value, "" when it ends in `;`) and its
@@ -1480,13 +1739,9 @@ function argValues(text, resolve) {
   }
   const branches = branchValues(t, resolve);
   if (branches !== null) return branches;
-  const format =
-    /^format\s*!\s*[([{]\s*((?:b|c)?r(#*)"[\s\S]*?"\2|"(?:[^"\\]|\\[\s\S])*")/.exec(
-      t,
-    );
-  if (format) {
-    const template = literalValue(format[1]);
-    if (template === undefined) return undefined;
+  const template = formatTemplate(t);
+  if (template === null) return undefined;
+  if (template !== undefined) {
     if (!template.replace(/\{\{|\}\}/g, "").includes("{"))
       return [template.replace(/\{\{/g, "{").replace(/\}\}/g, "}")];
     return template.startsWith("-") ? [template] : undefined;
@@ -1605,10 +1860,7 @@ export function checkMergeIgnoredGuard(
     functions.filter((fn) => at > fn.open && at < fn.close).at(-1);
   const fnKey = (at) => functions.indexOf(innermost(at));
   const lineOf = (at) => code.slice(0, at).split("\n").length;
-  const useSpans = [...masked.matchAll(/\buse\b[^;]*;/g)].map((m) => [
-    m.index,
-    m.index + m[0].length,
-  ]);
+  const useSpans = useDeclarationSpans(masked);
   const inUse = (at) => useSpans.some(([s, e]) => at >= s && at < e);
 
   // A function's own text, nested functions blanked: another operation's guard
@@ -2298,11 +2550,18 @@ export function checkMergeIgnoredGuard(
 // a reviewed allowlist rationale must establish why such a holder is private.
 
 // testModuleSpans misses #[cfg(all(unix, test))] and out-of-line `mod tests;` files.
-// Delegation covers one same-file level only. Exact quoted literals miss victims
-// using "refs/heads/<name>" or larger literals containing the marker branch name.
+// Exact quoted literals miss victims using "refs/heads/<name>" or larger literals
+// containing the marker branch name.
 
-// Reverse delegation is skipped: a test-module helper that mints a marker
-// is not checked when only its caller installs the override.
+// A site's function installs the override by calling a function whose own body sets
+// TestRootOverride in any corpus file (a same-named one anywhere only adds sites), by
+// name however qualified or by a `use` alias in its file, chains included; a helper named
+// with a turbofish counts, called or not. A corpus that passes validation (an invalid one
+// fails closed first) has every row checked for a refused read (binary bytes or invalid
+// UTF-8) and for NUL bytes, the scanned file as passed in; other rows are lexed only
+// when a site needs a helper, failing closed on one that does not lex; each file also
+// fails its own scan. Not followed: helper-of-helper, reverse
+// delegation, fn-pointer or `let` rebindings, raw (`r#`) or non-ASCII names.
 
 // Binding resolution uses the last same-named let before the call, even when
 // that binding belongs to an already-closed inner block.
@@ -2315,19 +2574,48 @@ function markerCorpus(file, src) {
     testMarkerCorpus = new Map(
       rustFiles(SRC).map((path) => {
         const rel = relative(SRC, path).replace(/\\/g, "/");
-        return [
-          rel,
-          rel === file
-            ? src
-            : readFileSync(path, "utf8").replace(/\r\n/g, "\n"),
-        ];
+        return [rel, rel === file ? { src } : readRustSource(path)];
       }),
     );
   }
-  return Array.from(testMarkerCorpus, ([key, value]) => ({
-    file: key,
-    src: key === file ? src : value,
-  }));
+  return Array.from(testMarkerCorpus, ([key, value]) =>
+    key === file
+      ? { file: key, src }
+      : value.error === undefined
+        ? { file: key, src: value.src }
+        : { file: key, src: "", unreadable: value.error },
+  );
+}
+
+const TEST_ROOT_OVERRIDE = /\bTestRootOverride\s*::\s*set\s*\(/;
+const overrideHelperNames = new Map();
+
+// Keyed on the row's exact text, so an injected corpus never reads names lexed
+// from other text; null marks a row that does not lex.
+function overrideHelpersOf(text) {
+  if (!overrideHelperNames.has(text)) {
+    const { masked, unterminated } = lexRust(text);
+    overrideHelperNames.set(
+      text,
+      unterminated >= 0
+        ? null
+        : rustFunctions(masked)
+            .filter((fn) =>
+              TEST_ROOT_OVERRIDE.test(masked.slice(fn.open + 1, fn.close)),
+            )
+            .map((fn) => fn.name),
+    );
+  }
+  return overrideHelperNames.get(text);
+}
+
+const NUL = String.fromCharCode(0);
+const nulRows = new Map();
+
+// A NUL byte marks binary input this guard does not read: fail closed even where it lexes.
+function holdsNul(text) {
+  if (!nulRows.has(text)) nulRows.set(text, text.includes(NUL));
+  return nulRows.get(text);
 }
 
 export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
@@ -2348,7 +2636,10 @@ export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
       sources.length === 0 ||
       sources.some(
         (row) =>
-          !row || typeof row.file !== "string" || typeof row.src !== "string",
+          !row ||
+          typeof row.file !== "string" ||
+          typeof row.src !== "string" ||
+          (row.unreadable !== undefined && typeof row.unreadable !== "string"),
       ) ||
       new Set(sources.map((row) => row.file)).size !== sources.length ||
       !sources.some((row) => row.file === file)
@@ -2358,6 +2649,7 @@ export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
     sources = sources.map((row) => ({
       file: row.file,
       src: (row.file === file ? src : row.src).replace(/\r\n/g, "\n"),
+      unreadable: row.unreadable,
     }));
   } catch (error) {
     push(
@@ -2365,6 +2657,19 @@ export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
       "<unreadable>",
       `check I cannot read the Rust corpus: ${error.message}`,
     );
+    return;
+  }
+  const binary = sources.find(
+    (row) => row.unreadable !== undefined || holdsNul(row.src),
+  );
+  if (binary) {
+    hits.push({
+      file: binary.file,
+      line: 0,
+      fn: "<unreadable>",
+      allowlisted: allowed(TEST_MARKER_ALLOWLIST, binary.file, "<unreadable>"),
+      fix: `check I cannot read ${binary.unreadable ?? "binary bytes"} in ${binary.file}`,
+    });
     return;
   }
   const { code, masked, unterminated } = lexRust(src);
@@ -2379,13 +2684,49 @@ export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
   const tests = testModuleSpans(masked);
   const functions = rustFunctions(masked);
   const body = (fn) => masked.slice(fn.open + 1, fn.close);
-  const override = /\bTestRootOverride\s*::\s*set\s*\(/;
-  const helpers = functions.filter((fn) => override.test(body(fn)));
-  const installsOverride = (fn) =>
-    override.test(body(fn)) ||
-    helpers.some((helper) =>
-      new RegExp(String.raw`\b${helper.name}\s*\(`).test(body(fn)),
+  const override = TEST_ROOT_OVERRIDE;
+  // Resolved on the first site that needs a helper, so a file without one
+  // lexes no other corpus row.
+  let helpers;
+  let unreadableRow;
+  const resolveHelpers = () => {
+    helpers = new Set(
+      functions.filter((fn) => override.test(body(fn))).map((fn) => fn.name),
     );
+    for (const row of sources) {
+      if (row.file === file) continue;
+      const names = overrideHelpersOf(row.src);
+      if (names === null) {
+        unreadableRow = row.file;
+        return;
+      }
+      for (const name of names) helpers.add(name);
+    }
+    const aliases = [];
+    for (const use of masked.matchAll(/\buse\b[^;]*;/g)) {
+      for (const [, name, alias] of use[0].matchAll(
+        /\b([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)\b/g,
+      )) {
+        if (alias !== "_") aliases.push([name, alias]);
+      }
+    }
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const [name, alias] of aliases) {
+        if (helpers.has(name) && !helpers.has(alias)) {
+          helpers.add(alias);
+          grew = true;
+        }
+      }
+    }
+  };
+  const installsOverride = (fn) => {
+    if (override.test(body(fn))) return true;
+    if (!helpers) resolveHelpers();
+    return [...helpers].some((name) =>
+      new RegExp(String.raw`\b${name}\s*(?:::\s*<|\()`).test(body(fn)),
+    );
+  };
   const literal = /^"(?:\\.|[^"\\])*"$/;
   for (const site of masked.matchAll(
     /\bUpdateMarker\s*::\s*create_for\s*\(/g,
@@ -2406,7 +2747,18 @@ export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
       );
       continue;
     }
-    if (!installsOverride(fn)) continue;
+    const installs = installsOverride(fn);
+    if (unreadableRow !== undefined) {
+      hits.push({
+        file: unreadableRow,
+        line: 0,
+        fn: "<unreadable>",
+        allowlisted: allowed(TEST_MARKER_ALLOWLIST, unreadableRow, "<unreadable>"),
+        fix: `check I requires closed literals and comments in every corpus file (${unreadableRow})`,
+      });
+      return;
+    }
+    if (!installs) continue;
     const args = [];
     let start = site.index + site[0].length;
     let depth = 0;
@@ -2452,7 +2804,7 @@ export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
         end >= 0 && end < site.index
           ? code.slice(init, end + 1).split("\n")
           : [];
-      branch = bindingInitializer(declaration, 0, branch)
+      branch = bindingInitializer(declaration, 0, branch, { before: Infinity })
         ?.replace(/;\s*$/, "")
         .trim();
     }
@@ -2521,12 +2873,6 @@ export const GH_EXIT_ABSENCE_ALLOWLIST = [
   },
   {
     file: "github/pr.rs",
-    fn: "gh_pr_is_stacked",
-    rationale:
-      "fail-safe by contract: false runs the legacy merge, which surfaces GitHub's own error for a stacked PR",
-  },
-  {
-    file: "github/pr.rs",
     fn: "detect_fork_pr_for_branch",
     rationale:
       "the matched exit is a local git rev-parse (no such branch); the gh lookups are fail-safe by contract, so publish proceeds",
@@ -2542,6 +2888,12 @@ export const GH_EXIT_ABSENCE_ALLOWLIST = [
     fn: "stack_members_from_output",
     rationale:
       "None is a shape failure the caller reads as unknown; hop 1 already proved membership",
+  },
+  {
+    file: "github/pr.rs",
+    fn: "gh_version_line",
+    rationale:
+      "fail-safe by contract: None reads as an unreadable version, which closes the attachment gate with its reason",
   },
 ];
 
@@ -2802,9 +3154,681 @@ export function checkDiffExternalDrivers(
   }
 }
 
+// ---------------------------------- L. test git spawns on the product timeout
+
+export const TEST_HANG_GUARD_ALLOWLIST = [
+  {
+    file: "git/ops.rs",
+    fn: "start_with_todo",
+    rationale:
+      "its DEFAULT_TIMEOUT tokens are arguments to start_planned_rebase, the product function under test, not a fixture spawn budget",
+  },
+];
+
+export const TEST_HANG_GUARD_NOTE =
+  "Not seen: an alias (`use … DEFAULT_TIMEOUT as X`); a value bound to DEFAULT_TIMEOUT and passed to a helper by name; a helper delegating to product code that applies the budget; a nested fn inside a `#[cfg(test)]` fn outside any test module, methods of a `#[cfg(test)] impl` outside one, and `#[cfg(test)]` consts or statics outside one (all read as production); a helper outside any test module gated by a compound cfg that contains test (`#[cfg(all(test, unix))]`), read as production: a fn is test code only under an exact `#[cfg(test)]`, a module only under `#[cfg(test)]` or `#[cfg(all(test, …))]`; a fn outside any test module gated by an exact `#[cfg(test)]` whose signature holds a brace (`-> Foo<{ N }>`), whose body neither check L nor the census reads; a test module check L cannot read (gated `#[cfg(all(<x>, test))]` or `#[cfg(any(test, unix))]`, a gate spaced as `#[cfg (test)]` or `# [cfg(test)]`, a nested-bracket attribute between the gate and `mod`, `mod r#tests`, an inner `#![cfg(test)]` inside `mod tests {` (credited to the module's first fn only when that fn directly follows it), an out-of-line `mod tests;` file) fails the census test (testAttrsOutsideTestCode) as soon as it holds a test attribute check L does not read as test code, as does a bare `#[test]` fn outside any module, so what stays unseen there is a helper-only module under an unread gate (or one whose test fns each carry their own `#[cfg(test)]`, or an inner-gated module whose single test fn comes first); the census counts only an attribute whose last path segment is `test`, so a test spelled through `cfg_attr` (`#[cfg_attr(not(miri), test)]`) or by a test macro of another name (`#[rstest]`, `#[test_case(..)]`) is not counted; closure-form helpers inside test-fn bodies, except their direct runner calls; anywhere, a budget spelled other than the DEFAULT_TIMEOUT token (`Duration::from_secs(30)`, another constant), such as a `tokio::time::timeout` bound around a spawn; in a test fn, a DEFAULT_TIMEOUT that is not a direct argument of a plain spawn runner (product code under test keeps the product's budget on purpose), a lock-taking or retrying runner wrapper (`run_git_mutating*`, `run_git_config_write*`, `run_git_raw_index_retry`, `run_git_worktree_admin`, and git/remote/creds.rs's credential wrappers `run_git_with_creds_*` and `run_git_mutating_with_creds*`), read as product code under test, a budget bound to a local first (`let t = DEFAULT_TIMEOUT;`) and passed by name, a token nested inside another call among a runner's arguments (`run_git(.., f(DEFAULT_TIMEOUT))`), a token inside a block, if/match, struct-literal, array or tuple argument of a runner, a turbofish or parenthesized runner call (`run_git::<T>(…)`, `(run_git)(…)`), and a runner reached through a wrapper or an alias; and out of reach by design: a fn named by a raw identifier or a non-ASCII name, which check L reads under the name's leading ASCII run (`r` for `fn r#helper`, `h` for `fn hélper`), so no allowlist row can target it and a row for that run covers every helper read under it in the file; such a name with no leading ASCII word character, which is `<unreadable>` directly in a test module and silent when nested in a test fn (except a direct runner argument, read as the test fn's) or gated `#[cfg(test)]` outside any module; a `macro_rules!` body defined outside test code and used by tests, and one allowlist row covers every same-named helper in its file";
+
+const TEST_HANG_GUARD_FIX =
+  "check L: a test helper's git spawn budget is a hang guard — pass " +
+  "crate::git::runner::TEST_GIT_HANG_GUARD (test builds only), never the " +
+  "product's DEFAULT_TIMEOUT, or allowlist a token that is an argument to " +
+  "the product code under test";
+const TEST_RUNNER_FIX =
+  "check L: a git runner called from a test passes the product's " +
+  "DEFAULT_TIMEOUT — pass crate::git::runner::TEST_GIT_HANG_GUARD (test " +
+  "builds only); a runner's spawn budget in a test is a hang guard";
+// Every `fn run_git*` declared outside test modules anywhere under
+// src-tauri/src (git/runner.rs and git/remote/creds.rs today), private ones
+// included, is in exactly one list: the runner arm matches a callee by its
+// last path segment in every file, so the pin test reads every file through
+// gitRunnerDeclarations. The runner arm guards the PLAIN spawn runners, which
+// only spawn git on the caller's budget. The wrappers take a lock, retry, or
+// inject credentials and retry: a test calling one is testing product code,
+// so its DEFAULT_TIMEOUT stays the product's budget and is not a site.
+export const PLAIN_GIT_RUNNERS = new Set([
+  "run_git",
+  "run_git_raw",
+  "run_git_input",
+  "run_git_raw_input",
+  "run_git_raw_input_bytes",
+  "run_git_raw_env",
+  "run_git_raw_input_env",
+  "run_git_spawn",
+]);
+export const UNGUARDED_GIT_RUNNERS = new Set([
+  "run_git_mutating",
+  "run_git_mutating_raw",
+  "run_git_mutating_input",
+  "run_git_raw_index_retry",
+  "run_git_config_write",
+  "run_git_config_write_held",
+  "run_git_mutating_config_write",
+  "run_git_worktree_admin",
+  "run_git_with_creds_once",
+  "run_git_with_creds_rechecked",
+  "run_git_mutating_with_creds",
+  "run_git_mutating_with_creds_for_branch",
+  "run_git_mutating_with_creds_checked",
+]);
+
+/** The name of every `fn run_git*` declared in `text` outside its test
+ *  modules: any visibility or qualifiers (only the `fn` keyword and the name
+ *  are read), a raw identifier read without its `r#`. It returns every such
+ *  fn it sees, trait methods, nested fns and macro bodies included, so a
+ *  non-runner it reads fails closed through the pin test, never silently. */
+export function gitRunnerDeclarations(text) {
+  const { masked } = lexRust(text);
+  const tests = testModuleSpans(masked);
+  return [...masked.matchAll(/\bfn\s+(?:r#)?(run_git\w*)/g)]
+    .filter((m) => !tests.some(([s, e]) => m.index > s && m.index < e))
+    .map((m) => m[1]);
+}
+const CLOSER_OF = { "(": ")", "[": "]", "{": "}" };
+const OPENER_OF = { ")": "(", "]": "[", "}": "{" };
+const FN_QUALIFIERS = new Set(["pub", "const", "async", "unsafe", "extern"]);
+const TEST_ATTR_RE = /^#\[(?:::)?(?:tokio::)?test(?:\]|\()/;
+const CFG_TEST_RE = /^#!?\[cfg\(test\)\]$/;
+
+/** The outer attributes of the `fn` whose keyword sits at `start` in a masked
+ *  view, whitespace removed, or null when the run cannot be read. FN_RE's
+ *  qualifiers sit between the attributes and `fn`, so they are skipped first;
+ *  the run must then start at an item boundary (`{`, `}`, `;` or the file's
+ *  start), or a stray token would be read as the start of the item. */
+export function fnAttributes(masked, start) {
+  return attributeRun(masked, start)?.attributes ?? null;
+}
+
+/** fnAttributes' reading, with the offset where the attribute run starts. */
+function attributeRun(masked, start) {
+  let p = start;
+  const skipSpace = () => {
+    while (p > 0 && /\s/.test(masked[p - 1])) p--;
+  };
+  const wordStart = (end) => {
+    let s = end;
+    while (s > 0 && WORD.test(masked[s - 1])) s--;
+    return s;
+  };
+  for (;;) {
+    skipSpace();
+    let end = p;
+    if (masked[p - 1] === ")") {
+      const open = masked.lastIndexOf("(", p - 1);
+      end = open;
+      while (end > 0 && /\s/.test(masked[end - 1])) end--;
+      if (open < 0 || masked.slice(wordStart(end), end) !== "pub") break;
+    }
+    const s = wordStart(end);
+    if (!FN_QUALIFIERS.has(masked.slice(s, end))) break;
+    p = s;
+  }
+  const attributes = [];
+  for (;;) {
+    skipSpace();
+    if (masked[p - 1] !== "]") break;
+    let depth = 0;
+    let open = -1;
+    for (let i = p - 1; i >= 0; i--) {
+      if (masked[i] === "]") depth++;
+      else if (masked[i] === "[" && --depth === 0) {
+        open = i;
+        break;
+      }
+    }
+    let hash = open - 1;
+    if (masked[hash] === "!") hash--;
+    if (open < 0 || masked[hash] !== "#") return null;
+    attributes.push(masked.slice(hash, p).replace(/\s+/g, ""));
+    p = hash;
+  }
+  skipSpace();
+  return p === 0 || "{};".includes(masked[p - 1])
+    ? { attributes, start: p }
+    : null;
+}
+
+/** The runner a token at `at` is a DIRECT argument of (its innermost bracket
+ *  is a `(` whose callee's last path segment is in PLAIN_GIT_RUNNERS), false
+ *  when it is not, or null when the brackets between it and `fn`'s body don't
+ *  balance. A token nested in another call among a runner's arguments is that
+ *  call's argument, not the runner's: the inner callee may be product code. */
+export function runnerCallOf(masked, at, fn) {
+  const pending = [];
+  let open = -1;
+  for (let i = at - 1; i > fn.open; i--) {
+    const char = masked[i];
+    if (OPENER_OF[char]) pending.push(OPENER_OF[char]);
+    else if (CLOSER_OF[char]) {
+      if (pending.length === 0) {
+        open = i;
+        break;
+      }
+      if (pending.pop() !== char) return null;
+    }
+  }
+  if (open < 0) return pending.length === 0 ? false : null;
+  const nested = [];
+  let closed = false;
+  for (let i = at; i < fn.close && !closed; i++) {
+    const char = masked[i];
+    if (CLOSER_OF[char]) nested.push(char);
+    else if (OPENER_OF[char]) {
+      if (nested.length > 0) {
+        if (nested.pop() !== OPENER_OF[char]) return null;
+      } else if (char === CLOSER_OF[masked[open]]) closed = true;
+      else return null;
+    }
+  }
+  if (!closed) return null;
+  if (masked[open] !== "(") return false;
+  let end = open;
+  while (end > 0 && /\s/.test(masked[end - 1])) end--;
+  let start = end;
+  while (start > 0 && WORD.test(masked[start - 1])) start--;
+  const callee = masked.slice(start, end);
+  return PLAIN_GIT_RUNNERS.has(callee) ? callee : false;
+}
+
+/** In test code (a module gated `#[cfg(test)]` or `#[cfg(all(test, …))]`, or
+ *  a fn gated `#[cfg(test)]`), a `DEFAULT_TIMEOUT` token is a site when its
+ *  innermost enclosing `fn` is not a test fn (the helper arm: any token), or
+ *  when it is a direct argument of a plain spawn runner inside a test fn (the
+ *  runner arm). A nested fn in a test fn is a helper; a closure is read as the
+ *  fn around it. `corpus` tallies what the run saw for
+ *  reportEmptyHangGuardScope. */
+export function checkTestHangGuard(
+  file,
+  _src,
+  lines,
+  hits,
+  allowlist = TEST_HANG_GUARD_ALLOWLIST,
+  corpus = undefined,
+) {
+  const { masked, unterminated } = lexRust(lines.join("\n"));
+  const report = (at, fn, fix, readable = true, arm = "helper", callee) =>
+    hits.push({
+      file,
+      line: masked.slice(0, at).split("\n").length,
+      fn,
+      // A runner-arm hit is never allowlisted: a row names a fn, and a test
+      // fn's name would cover every runner call it makes.
+      allowlisted:
+        readable &&
+        arm === "helper" &&
+        allowlist.some((e) => e.file === file && e.fn === fn),
+      fix,
+      arm,
+      callee,
+    });
+  if (unterminated >= 0) {
+    report(
+      unterminated,
+      "<unreadable>",
+      "check L: a literal or comment opening here never closes, so the rest of the file is unreadable to this check — fix the source, or the lexer in scripts/check-rust-invariants.mjs",
+      false,
+    );
+    return;
+  }
+  const tests = testModuleSpans(masked);
+  if (corpus) {
+    corpus.spans += tests.length;
+    if (
+      file === "git/runner.rs" &&
+      /\bpub\s+const\s+DEFAULT_TIMEOUT\s*:/.test(masked)
+    )
+      corpus.definition = true;
+  }
+  const functions = rustFunctions(masked);
+  const uses = useDeclarationSpans(masked);
+  for (const { index: at } of masked.matchAll(/\bDEFAULT_TIMEOUT\b/g)) {
+    if (uses.some(([s, e]) => at > s && at < e)) continue;
+    const inTests = tests.some(([s, e]) => at > s && at < e);
+    const fn = functions.filter((f) => at > f.open && at < f.close).at(-1);
+    if (!fn) {
+      if (inTests)
+        report(
+          at,
+          "<unreadable>",
+          "check L: DEFAULT_TIMEOUT in a test module outside any function body check L can find, such as a const or static initializer, a `macro_rules!` body, a fn whose name starts with a non-ASCII character, or a fn whose signature holds a brace (read as its body) — check L cannot tell which spawns it budgets",
+          false,
+        );
+      continue;
+    }
+    const attributes = fnAttributes(masked, fn.start);
+    if (attributes === null) {
+      report(
+        fn.start,
+        "<unreadable>",
+        `check L cannot read the attribute run before fn ${fn.name}, so it cannot tell a test fn from a helper or production code`,
+        false,
+      );
+      continue;
+    }
+    if (!inTests && !attributes.some((a) => CFG_TEST_RE.test(a))) continue;
+    if (!attributes.some((a) => TEST_ATTR_RE.test(a))) {
+      report(at, fn.name, TEST_HANG_GUARD_FIX);
+      continue;
+    }
+    const callee = runnerCallOf(masked, at, fn);
+    if (callee === null)
+      report(
+        at,
+        "<unreadable>",
+        `check L cannot balance the brackets around this DEFAULT_TIMEOUT in test fn ${fn.name}, so it cannot tell whether a git runner receives it`,
+        false,
+        "runner",
+      );
+    else if (callee)
+      report(at, fn.name, TEST_RUNNER_FIX, true, "runner", callee);
+  }
+}
+
+// Looser than TEST_ATTR_RE on purpose: any attribute whose last path segment
+// is `test`, spaced or not, so a test fn check L misreads is still counted.
+const LOOSE_TEST_ATTR_RE = /#\s*\[\s*(?:::\s*)?(?:\w+\s*::\s*)*test\s*[\](]/g;
+
+/** The census behind check L's module contract: every attribute in `text`
+ *  whose last path segment is `test` (`scanned`; `cfg_attr` spellings and test
+ *  macros of other names are not counted), and the 1-based lines of those
+ *  outside the code check L reads as test code (`outside`), which is the same
+ *  reading checkTestHangGuard makes: testModuleSpans over the masked view,
+ *  plus a fn whose own attribute run holds an exact `#[cfg(test)]`. A test
+ *  module check L cannot read shows up here as soon as it holds a test fn
+ *  without its own `#[cfg(test)]`. CRLF text reads as is: every pattern takes
+ *  `\r` as whitespace, and lines count `\n`. */
+export function testAttrsOutsideTestCode(text) {
+  const { masked } = lexRust(text);
+  const spans = testModuleSpans(masked);
+  const gated = [];
+  for (const fn of rustFunctions(masked)) {
+    const run = attributeRun(masked, fn.start);
+    if (run?.attributes.some((a) => CFG_TEST_RE.test(a)))
+      gated.push([run.start, fn.start]);
+  }
+  let scanned = 0;
+  const outside = [];
+  for (const { index: at } of masked.matchAll(LOOSE_TEST_ATTR_RE)) {
+    scanned++;
+    if (spans.some(([s, e]) => at > s && at < e)) continue;
+    if (gated.some(([s, e]) => at >= s && at < e)) continue;
+    outside.push(masked.slice(0, at).split("\n").length);
+  }
+  return { scanned, outside };
+}
+
+/** A run whose corpus held no DEFAULT_TIMEOUT definition in git/runner.rs, or
+ *  no test module at all, read nothing check L guards: a hit, never a pass. */
+export function reportEmptyHangGuardScope(hits, corpus) {
+  if (corpus?.definition !== true)
+    hits.push({
+      file: "git/runner.rs",
+      line: 0,
+      fn: "<empty scope>",
+      allowlisted: false,
+      fix: "check L found no `pub const DEFAULT_TIMEOUT` in git/runner.rs — update check L to the budget's new name or home",
+    });
+  if (!(corpus?.spans > 0))
+    hits.push({
+      file: "**/*.rs",
+      line: 0,
+      fn: "<empty scope>",
+      allowlisted: false,
+      fix: "check L scanned no #[cfg(test)] module — check testModuleSpans and the Rust corpus",
+    });
+}
+
+// -------------------------------------------------- M. local branch deletes
+
+// Check M. Each row is the primitive itself, or deletes a branch ref or a ref
+// the check cannot read for a reason the primitive does not cover — verified by
+// reading each site.
+export const LOCAL_BRANCH_DELETE_ALLOWLIST = [
+  {
+    file: "git/branches/delete.rs",
+    fn: "delete_branch_ref_at",
+    rationale:
+      "the guarded primitive itself: `update-ref --no-deref -d` at the measured tip, inside the config-write lock after refuse_if_branch_in_use, with a read-after-delete put-back (restore_deleted_ref)",
+  },
+  {
+    file: "git/commit.rs",
+    fn: "delete_root_ref",
+    rationale:
+      "root-commit undo: deletes the ref HEAD named under the undo's hold, old-value guarded by the root oid, leaving that branch unborn by design",
+  },
+  {
+    file: "git/commit.rs",
+    fn: "undo_commit_inner",
+    rationale:
+      "its `update-ref -d HEAD` runs only in the unborn arm (target None), where HEAD did not resolve under the undo's hold; the attached arm goes through delete_root_ref",
+  },
+  {
+    file: "git/commit.rs",
+    fn: "roll_back",
+    rationale:
+      "the ref is the CasRef being swapped (a branch or HEAD); with old None it deletes, --no-deref and old-value guarded by current, exactly the ref the swap from None created, so it undoes its own write",
+  },
+  {
+    file: "git/ops.rs",
+    fn: "clear_branch_state",
+    rationale:
+      "name iterates the pseudo-refs AUTO_MERGE, CHERRY_PICK_HEAD and REVERT_HEAD under --no-deref; no branch ref is reachable",
+  },
+  {
+    file: "git/pr_checkout.rs",
+    fn: "fetch_pr_tip",
+    rationale:
+      "pin is pin_ref(number) = refs/gitdesktop/pr-checkout/<number>-<pid>, the fetch's own temporary pin ref, never under refs/heads/",
+  },
+  {
+    file: "git/pr_checkout.rs",
+    fn: "worktree_add",
+    rationale:
+      "rolls back the branch git's own `worktree add -b` minted before refusing the folder, old-value guarded by pr_tip so a branch moved since is kept; git refused the add, so no checkout holds it",
+  },
+];
+const LOCAL_BRANCH_DELETE_FIX =
+  "check M: a local branch ref delete goes only through " +
+  "git::branches::delete_branch_ref_at (old-value compare-and-delete under the " +
+  "config-write lock, after the in-use guards); a bare `branch -d/-D` or " +
+  "`update-ref -d` on a branch ref skips them — call the primitive; a " +
+  "deliberate delete is allowlisted with its rationale";
+const OPAQUE_DELETE_REF_FIX =
+  "check M cannot resolve this `update-ref -d` ref to a ref outside " +
+  "refs/heads/ — spell a non-branch ref as a literal or a fixed `refs/<ns>/` " +
+  "template, route a branch delete through delete_branch_ref_at, or allowlist " +
+  "with a rationale naming what the ref is and why the primitive does not apply";
+const BRANCH_DELETE_SCOPE_FIX =
+  "check M saw no `update-ref -d` in git/branches/delete.rs fn delete_branch_ref_at — " +
+  "update check M to the primitive's new name or home (never remove its " +
+  "allowlist row to silence this)";
+// git branch's delete flags: --delete or a prefix of it git accepts (--d at
+// least), or a short cluster holding -d or -D.
+const BRANCH_DELETE_CLUSTER_RE = /^-[A-Za-z]*[dD][A-Za-z]*$/;
+const isBranchDeleteFlag = (value) =>
+  value !== undefined &&
+  ((value.length >= 3 && "--delete".startsWith(value)) ||
+    BRANCH_DELETE_CLUSTER_RE.test(value));
+// git branch options whose value is required: given as its own element, git
+// reads that element as the value, never as a flag (measured, git 2.51.1).
+const BRANCH_VALUE_OPTIONS = new Set([
+  "--sort",
+  "--format",
+  "--points-at",
+  "--set-upstream-to",
+  "-u",
+]);
+// An element git may read as taking the next one as its value: a non-literal,
+// a bare long option (abbreviations included) or a cluster ending in u. `--`
+// takes no value: everything after it is positional, so skipping stops there.
+const mayTakeBranchValue = (value) =>
+  value === undefined ||
+  (value.startsWith("--") && !value.includes("=")) ||
+  /^-[A-Za-z]*u$/.test(value);
+/** Whether a git branch argv tail holds a delete flag. A value option's
+ *  separate value is skipped only while `trusted`: the first element that may
+ *  take a value ends skipping for the rest of the tail, since git may then read
+ *  a value option as another option's value. */
+function hasBranchDeleteFlag(flags, trusted) {
+  for (let k = 0; k < flags.length; k++) {
+    const value = flags[k];
+    if (trusted && BRANCH_VALUE_OPTIONS.has(value)) {
+      k++;
+      continue;
+    }
+    if (isBranchDeleteFlag(value)) return true;
+    if (mayTakeBranchValue(value)) trusted = false;
+  }
+  return false;
+}
+// update-ref's delete flag: -d, alone or in a short cluster (-dm).
+const SHORT_CLUSTER_RE = /^-[A-Za-z]+$/;
+const isRefDeleteFlag = (value) =>
+  value !== undefined && SHORT_CLUSTER_RE.test(value) && value.includes("d");
+// update-ref options that take no value; -m and a cluster ending in m take the next element.
+const UPDATE_REF_FLAGS = new Set(["--no-deref", "--create-reflog", "--stdin", "-z"]);
+const REF_TAIL_RE = /\.\s*(?:as_str|as_ref|clone|to_string|to_owned)\s*\(\s*\)$/;
+
+/** `&x`, `x.as_str()` and their kin name the same ref as `x`. */
+function deleteRefText(text) {
+  let ref = text.trim().replace(/^&\s*/, "");
+  while (REF_TAIL_RE.test(ref)) ref = ref.replace(REF_TAIL_RE, "").trim();
+  return ref;
+}
+
+/** The ref operand of an `update-ref` argv tail (the elements after the verb)
+ *  and whether --no-deref precedes it. git permutes options, so the operand is
+ *  the first element that is neither an option nor -m's value, wherever -d
+ *  sits; after `--` it is the next element. A `-`-led literal the check does
+ *  not know, before the operand, leaves the operand undefined (opaque). */
+function updateRefOperand(elements, values) {
+  let noDeref = false;
+  for (let k = 0; k < values.length; k++) {
+    const value = values[k];
+    if (value === "--") return { ref: elements[k + 1], noDeref };
+    if (value === undefined || !value.startsWith("-"))
+      return { ref: elements[k], noDeref };
+    if (value === "--no-deref") noDeref = true;
+    if (UPDATE_REF_FLAGS.has(value)) continue;
+    if (!SHORT_CLUSTER_RE.test(value)) return { ref: undefined, noDeref };
+    if (value.endsWith("m")) k++;
+  }
+  return { ref: undefined, noDeref };
+}
+
+/** The fix a literal or `format!` ref earns, null for a ref outside
+ *  refs/heads/, undefined when `ref` is neither. A literal HEAD deletes the
+ *  branch it names unless --no-deref; a template is outside refs/heads/ only
+ *  when its fixed lead names a literal namespace. Both read the value as Rust
+ *  cooks it, and refs/heads/ in any ASCII letter case: a case-folding disk
+ *  deletes the loose branch through refs/HEADS/<name> (measured, git 2.51.1,
+ *  NTFS). */
+function spelledRefFix(ref, noDeref) {
+  const value = diffArgLiteral(ref);
+  if (value !== undefined) {
+    if (/^refs\/heads\//i.test(value)) return LOCAL_BRANCH_DELETE_FIX;
+    if (value === "HEAD" && !noDeref) return LOCAL_BRANCH_DELETE_FIX;
+    return null;
+  }
+  // A method chained onto format!(…) beyond the stripped tails can rewrite it.
+  const open = /^format\s*!\s*[([{]/.exec(ref)?.[0].length;
+  if (open !== undefined && open + bracketBody(ref, open - 1).length + 1 !== ref.length)
+    return OPAQUE_DELETE_REF_FIX;
+  const template = formatTemplate(ref);
+  if (template === undefined) return undefined;
+  if (template === null) return OPAQUE_DELETE_REF_FIX;
+  if (/refs\/heads\//i.test(template)) return LOCAL_BRANCH_DELETE_FIX;
+  return /^refs\/[^/{}]+\//.test(template.split("{")[0])
+    ? null
+    : OPAQUE_DELETE_REF_FIX;
+}
+
+/** The fix the ref element of an `update-ref -d` group earns, null when it
+ *  names a ref outside refs/heads/. What it reads is check M's header. */
+function deleteRefFix(element, noDeref) {
+  const ref = element === undefined ? "" : deleteRefText(element.text);
+  const spelled = spelledRefFix(ref, noDeref);
+  return spelled === undefined ? OPAQUE_DELETE_REF_FIX : spelled;
+}
+
+/** Check M over one file. `corpus.primitive` turns true on reading the
+ *  primitive's own `update-ref -d` group (git/branches/delete.rs, fn
+ *  delete_branch_ref_at), which reportEmptyBranchDeleteScope requires. */
+export function checkLocalBranchDeletes(
+  file,
+  _src,
+  lines,
+  hits,
+  allowlist = LOCAL_BRANCH_DELETE_ALLOWLIST,
+  corpus = undefined,
+) {
+  const { code, masked, unterminated } = lexRust(lines.join("\n"));
+  const lineOf = (at) => code.slice(0, at).split("\n").length;
+  const report = (at, fn, fix, failClosed = false) =>
+    hits.push({
+      file,
+      line: lineOf(at),
+      fn,
+      allowlisted:
+        !failClosed && allowlist.some((e) => e.file === file && e.fn === fn),
+      fix,
+      ...(failClosed ? { failClosed } : {}),
+    });
+  if (unterminated >= 0) {
+    report(
+      unterminated,
+      "<unreadable>",
+      "check M: a literal or comment opening here never closes — fix the source, or the lexer in scripts/check-rust-invariants.mjs",
+      true,
+    );
+  }
+  const tests = testModuleSpans(masked);
+  const functions = rustFunctions(masked);
+  const opens = new Set([...masked.matchAll(/\[/g)].map((m) => m.index));
+  for (const m of masked.matchAll(/\bvec\s*!\s*[({]/g)) {
+    opens.add(m.index + m[0].length - 1);
+  }
+  for (const at of opens) {
+    if (tests.some(([s, e]) => at > s && at < e)) continue;
+    const body = bracketBody(code, at);
+    const end = at + body.length + 1;
+    const elements = argvElements(body);
+    const values = elements.map((e) => diffArgLiteral(e.text));
+    if (!values.includes("branch") && !values.includes("update-ref")) continue;
+    const fn = functions.filter((f) => at > f.open && at < f.close).at(-1);
+    const name = fn?.name ?? "<top level>";
+    const stack = [];
+    let bounded = code[end] === ")]}"["([{".indexOf(masked[at])];
+    for (let k = at; k <= end && bounded; k++) {
+      const ch = masked[k];
+      if ("([{".includes(ch)) stack.push(ch);
+      else if (")]}".includes(ch)) {
+        if (stack.pop() !== "([{"[")]}".indexOf(ch)]) bounded = false;
+      }
+    }
+    if (!bounded || stack.length) {
+      report(
+        at,
+        name,
+        "check M: cannot bound this git argv group — fix its delimiters or extend the parser",
+        true,
+      );
+      continue;
+    }
+    let verb;
+    for (let k = 0; k < values.length; k++) {
+      const value = values[k];
+      if (value === undefined) break;
+      if (!value.startsWith("-")) {
+        verb = k;
+        break;
+      }
+      if (GIT_VALUE_OPTIONS.has(value)) k++;
+    }
+    const flags = verb === undefined ? values : values.slice(verb + 1);
+    // Without a resolved verb, git branch's options are not known to apply: no skip.
+    const branchFlag = hasBranchDeleteFlag(flags, verb !== undefined);
+    const refDelete = flags.some(isRefDeleteFlag);
+    if (verb === undefined) {
+      if (
+        (values.includes("branch") && branchFlag) ||
+        (values.includes("update-ref") && refDelete)
+      )
+        report(
+          at,
+          name,
+          "check M: cannot resolve the verb of this group holding a branch or update-ref delete flag — use a literal git verb or extend the parser",
+          true,
+        );
+      continue;
+    }
+    if (values[verb] === "branch") {
+      if (branchFlag) report(at, name, LOCAL_BRANCH_DELETE_FIX);
+    } else if (values[verb] === "update-ref" && refDelete) {
+      if (corpus && file === "git/branches/delete.rs" && name === "delete_branch_ref_at")
+        corpus.primitive = true;
+      const { ref, noDeref } = updateRefOperand(
+        elements.slice(verb + 1),
+        values.slice(verb + 1),
+      );
+      const fix = deleteRefFix(ref, noDeref);
+      if (fix) report(at, name, fix);
+    }
+  }
+}
+
+/** A run whose corpus never held the primitive's own `update-ref -d` read
+ *  nothing check M exists for: a hit, never a pass. */
+export function reportEmptyBranchDeleteScope(hits, corpus) {
+  if (corpus?.primitive !== true)
+    hits.push({
+      file: "git/branches/delete.rs",
+      line: 0,
+      fn: "<empty scope>",
+      allowlisted: false,
+      failClosed: true,
+      fix: BRANCH_DELETE_SCOPE_FIX,
+    });
+}
+
 // ---------------------------------------------------------------------- main
 
+// Violations drop exact repeats (a corpus-wide refusal recurs once per scanned file);
+// the allowlisted count and staleness read the raw hits, where distinct sites on one
+// line can report identically. An entry naming a refused file is never judged stale
+// or retired: an unread file has no hits, and the Rust sources failure explains it.
+export function tallyHits(check, refusedFiles = new Set()) {
+  const raw = check.hits.filter((h) => !h.allowlisted);
+  const seen = new Set();
+  const violations = raw.filter((h) => {
+    const key = JSON.stringify([h.file, h.line, h.fn, h.fix]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const { failing: stale, retired } = splitStaleEntries(
+    check.allowlist.filter((e) => !refusedFiles.has(e.file)),
+    check.hits,
+  );
+  return {
+    violations,
+    allowlisted: check.hits.length - raw.length,
+    stale,
+    retired,
+  };
+}
+
 function main() {
+  const hangGuardCorpus = { definition: false, spans: 0 };
+  const hangGuard = {
+    name: "L. test git spawns on the product timeout",
+    run: (file, src, lines, hits) =>
+      checkTestHangGuard(
+        file,
+        src,
+        lines,
+        hits,
+        TEST_HANG_GUARD_ALLOWLIST,
+        hangGuardCorpus,
+      ),
+    allowlist: TEST_HANG_GUARD_ALLOWLIST,
+    note: TEST_HANG_GUARD_NOTE,
+    hits: [],
+  };
+  const branchDeleteCorpus = { primitive: false };
+  const branchDelete = {
+    name: "M. local branch ref delete outside the primitive",
+    run: (file, src, lines, hits) =>
+      checkLocalBranchDeletes(
+        file,
+        src,
+        lines,
+        hits,
+        LOCAL_BRANCH_DELETE_ALLOWLIST,
+        branchDeleteCorpus,
+      ),
+    allowlist: LOCAL_BRANCH_DELETE_ALLOWLIST,
+    hits: [],
+  };
   const CHECKS = [
     {
       name: "A. refspec templates",
@@ -2873,6 +3897,8 @@ function main() {
       allowlist: DIFF_DRIVER_ALLOWLIST,
       hits: [],
     },
+    hangGuard,
+    branchDelete,
   ];
 
   const files = rustFiles(SRC);
@@ -2880,24 +3906,45 @@ function main() {
     CHECKS,
     files.map((path) => relative(SRC, path).replace(/\\/g, "/")),
   );
+  const refused = [];
   for (const path of files) {
-    // Normalise CRLF: on Windows a git checkout materialises these files with
-    // CRLF, and a trailing `\r` would leak into every reported line.
+    // The read normalises CRLF: on Windows a git checkout materialises these files
+    // with CRLF, and a trailing `\r` would leak into every reported line.
     const rel = relative(SRC, path).replace(/\\/g, "/");
-    const src =
-      testMarkerCorpus?.get(rel) ??
-      readFileSync(path, "utf8").replace(/\r\n/g, "\n");
+    const read = testMarkerCorpus?.get(rel) ?? readRustSource(path);
+    if (read.error !== undefined) {
+      refused.push({
+        file: rel,
+        line: 0,
+        fn: "<unreadable>",
+        allowlisted: false,
+        fix: `the Rust invariants read UTF-8 text only: ${rel} holds ${read.error}`,
+      });
+      continue;
+    }
+    const src = read.src;
     const lines = src.split("\n");
     for (const check of CHECKS) check.run(rel, src, lines, check.hits);
   }
+  reportEmptyHangGuardScope(hangGuard.hits, hangGuardCorpus);
+  reportEmptyBranchDeleteScope(branchDelete.hits, branchDeleteCorpus);
 
   let failed = false;
+  if (refused.length > 0) {
+    failed = true;
+    process.stderr.write(
+      `Rust sources: FAIL (${files.length} files, ${refused.length} unreadable)\n`,
+    );
+    for (const v of refused) {
+      process.stderr.write(`  src-tauri/src/${v.file}:${v.line}  fn ${v.fn}\n`);
+      process.stderr.write(`    ${v.fix}\n`);
+    }
+  }
+  const refusedFiles = new Set(refused.map((v) => v.file));
   for (const check of CHECKS) {
-    const violations = check.hits.filter((h) => !h.allowlisted);
-    const allowlisted = check.hits.length - violations.length;
-    const { failing: stale, retired } = splitStaleEntries(
-      check.allowlist,
-      check.hits,
+    const { violations, allowlisted, stale, retired } = tallyHits(
+      check,
+      refusedFiles,
     );
     for (const e of retired) {
       process.stdout.write(

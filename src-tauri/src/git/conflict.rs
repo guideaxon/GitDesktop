@@ -14,16 +14,16 @@ use tauri::State;
 
 use crate::error::{AppError, AppResult};
 use crate::git::runner::{
-    acquire_repo_lock, run_git, run_git_raw, run_git_raw_index_retry, DEFAULT_TIMEOUT,
+    acquire_repo_lock, run_git, run_git_raw, run_git_raw_index_retry, GitOutput, DEFAULT_TIMEOUT,
     LOCK_WAIT_TIMEOUT,
 };
 use crate::state::AppState;
 
-/// Cap on a conflicted file's working-tree size for AI resolution. Past this the
-/// three sides blow the model's context and the round-trip stops being useful;
-/// the UI disables the action for files this big (truncated diffs) and this is
-/// the backstop.
-const RESOLVE_MAX_BYTES: usize = 256_000;
+/// Display cap on a conflicted file's working bytes: equal to diff.rs's
+/// `VIEWER_MAX_BYTES`, so the conflict pane shows what the diff viewer would.
+/// Stage blobs read uncapped, since a modify/delete's survivor must still name
+/// the removal. The AI limit is the frontend's prompt budget, not this.
+const CONFLICT_DISPLAY_MAX_BYTES: usize = 1_000_000;
 
 /// Twin of ConflictFileView.tsx's NOT_CONFLICTED_COPY, pinned equal by
 /// scripts/conflict-walk-refusal.test.mjs: the pane matches this refusal by text.
@@ -31,8 +31,16 @@ pub(crate) const NOT_CONFLICTED_REFUSAL: &str = "This file is no longer conflict
 
 /// Twins of conflict-prefilter.ts's TOO_LARGE_REFUSAL and BINARY_REFUSAL, pinned
 /// equal by scripts/conflict-prefilter.test.mjs: "Resolve all" skips by this text.
-pub(crate) const RESOLVE_TOO_LARGE_REFUSAL: &str = "file is too large for AI conflict resolution";
+pub(crate) const RESOLVE_TOO_LARGE_REFUSAL: &str =
+    "file is too large to show for conflict resolution";
 pub(crate) const RESOLVE_BINARY_REFUSAL: &str = "binary file — resolve this conflict by hand";
+
+/// Twin of conflict-prefilter.ts's SUBMODULE_REFUSAL and api/submodules.ts's
+/// SUBMODULE_CONFLICT_REFUSAL, pinned equal by scripts/conflict-prefilter.test.mjs.
+pub(crate) const SUBMODULE_REFUSAL: &str = "submodule conflict — pick a commit to resolve it";
+
+/// The index mode of a gitlink (a submodule pointer).
+pub(crate) const GITLINK_MODE: &str = "160000";
 
 /// The clean and marked versions of one conflicted file.
 #[derive(Serialize)]
@@ -159,7 +167,7 @@ fn conflict_path_refusal(path: &str, why: &str) -> AppError {
 
 /// Refuse leading-dash paths with a sentence before the three `invalid path:` refusals;
 /// the shared gate then refuses or returns git's spelling.
-fn conflict_rel_path(path: &str) -> AppResult<String> {
+pub(crate) fn conflict_rel_path(path: &str) -> AppResult<String> {
     if path.starts_with('-') {
         return Err(conflict_path_refusal(path, "its path starts with \"-\""));
     }
@@ -206,7 +214,11 @@ fn leaf_is_directory_link(_base: &str, _rel: &str) -> std::io::Result<bool> {
 /// other leaf link when `include_leaf` (`CONFLICT_LINKED_LEAF`). `base` must be
 /// the root the caller's read or write joins, so the walk covers exactly the
 /// path that gets opened.
-async fn refuse_linked_path(base: &str, path: &str, include_leaf: bool) -> AppResult<()> {
+pub(crate) async fn refuse_linked_path(
+    base: &str,
+    path: &str,
+    include_leaf: bool,
+) -> AppResult<()> {
     let (walk_base, walk_rel) = (base.to_string(), path.to_string());
     let why = tauri::async_runtime::spawn_blocking(move || -> std::io::Result<_> {
         use crate::git::ops::linked_component;
@@ -230,7 +242,7 @@ async fn refuse_linked_path(base: &str, path: &str, include_leaf: bool) -> AppRe
 }
 
 /// Reads a blob from an unmerged index stage (1 = base, 2 = ours, 3 = theirs).
-/// `present` is the caller's `unmerged_stages` listing: a stage missing from it
+/// `present` is the caller's [`unmerged_entries`] stages: a stage missing from it
 /// (a side added or deleted the file) is `None` without a spawn. A listed stage
 /// whose read fails is re-listed once: gone now means an outside resolve landed
 /// after the listing (`None`, agreeing with the index); still listed is an
@@ -265,28 +277,62 @@ async fn stage_blob(
 }
 
 /// The unmerged index stages present for `spec` (1 = base, 2 = ours, 3 = theirs).
-/// Empty when the path isn't conflicted at all. The presence truth for both the
-/// take-a-side removal gate and `git_conflict_sides`' blob reads.
+/// Empty when the path isn't conflicted at all. [`stage_blob`]'s re-list after a
+/// failed read: whether that stage is still listed.
 ///
 /// One `ls-files -u` spawn answers for every stage and returns only mode/sha/stage
 /// metadata; `git show :N:` costs the same spawn but materializes the whole blob
-/// (up to the 256 KB cap, binary bytes included) just to test for presence.
+/// (binary bytes included, at any size) just to test for presence.
 async fn unmerged_stages(repo: &str, spec: &str) -> AppResult<Vec<u8>> {
-    let out = run_git(Some(repo), &["ls-files", "-u", "--", spec], DEFAULT_TIMEOUT).await?;
+    Ok(unmerged_entries(repo, spec)
+        .await?
+        .into_iter()
+        .map(|entry| entry.stage)
+        .collect())
+}
+
+/// One unmerged index record.
+pub(crate) struct UnmergedEntry {
+    pub path: String,
+    pub mode: String,
+    pub sha: String,
+    pub stage: u8,
+}
+
+/// One `ls-files -u -z -- <spec>` spawn; every listed record, path verbatim. A
+/// literal pathspec naming a folder also lists the entries under it, so a caller
+/// deciding about one path filters on `entry.path` itself.
+pub(crate) async fn unmerged_entries(repo: &str, spec: &str) -> AppResult<Vec<UnmergedEntry>> {
+    let out = run_git(
+        Some(repo),
+        &["ls-files", "-u", "-z", "--", spec],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
     Ok(out
         .stdout_lossy()
-        .lines()
-        // `<mode> <sha> <stage>\t<path>` — read the stage from the metadata half
-        // only, so a path containing whitespace can't shift the field index.
-        .filter_map(|line| {
-            line.split('\t')
-                .next()?
-                .split_whitespace()
-                .nth(2)?
-                .parse()
-                .ok()
+        .split('\0')
+        // `<mode> <sha> <stage>\t<path>`: the metadata half is split alone, so a
+        // path containing whitespace can't shift a field.
+        .filter_map(|record| {
+            let (meta, path) = record.split_once('\t')?;
+            let mut meta = meta.split(' ');
+            let (mode, sha, stage) = (meta.next()?, meta.next()?, meta.next()?);
+            Some(UnmergedEntry {
+                path: path.to_string(),
+                mode: mode.to_string(),
+                sha: sha.to_string(),
+                stage: stage.parse().ok()?,
+            })
         })
         .collect())
+}
+
+/// Whether `path` itself (never an entry under it) has a gitlink stage.
+fn has_gitlink_stage(entries: &[UnmergedEntry], path: &str) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.path == path && entry.mode == GITLINK_MODE)
 }
 
 /// Whether the path matches any of the user's AI-ignore `exclude` patterns —
@@ -336,23 +382,56 @@ pub async fn git_conflict_sides(
 
     let ai_ignored = is_ai_ignored(&repo_path, &path, &exclude).await?;
 
-    let present = unmerged_stages(&repo_path, &crate::git::pathspec::literal(&path)).await?;
+    let spec = crate::git::pathspec::literal(&path);
+    let entries = unmerged_entries(&repo_path, &spec).await?;
     #[cfg(test)]
     let _ = CONFLICT_SIDES_LISTED_HOOK.try_with(|hook| hook());
+    // Before the working read: a submodule's folder is no text to merge, and the
+    // pane reads such a conflict through `git_submodule_conflict` instead.
+    if has_gitlink_stage(&entries, &path) {
+        return Err(AppError::InvalidArgument(SUBMODULE_REFUSAL.into()));
+    }
+    // A submodule conflict just resolved reads as resolved, not as an `Io` error
+    // on its folder, so the pane's re-read after an accept lands "no longer
+    // conflicted".
+    if entries.is_empty()
+        && crate::git::submodule::index_gitlink(&repo_path, &path, &spec)
+            .await?
+            .is_some()
+    {
+        return Ok(ConflictSides {
+            working: String::new(),
+            base: None,
+            ours: None,
+            theirs: None,
+            ai_ignored,
+            working_exists: false,
+            working_undecodable: false,
+            undecodable: false,
+            working_hash: None,
+            working_matches_survivor: None,
+        });
+    }
+    let present: Vec<u8> = entries.iter().map(|entry| entry.stage).collect();
 
     // NotFound means the file is gone (a side or the user deleted it): it reads
     // as "" with `working_exists` false. Every other read failure refuses the
     // whole read, so no caller can mistake an unreadable file for a marker-free
     // one.
-    let (working_bytes, working_exists) =
-        match tokio::fs::read(Path::new(&repo_path).join(&path)).await {
-            Ok(bytes) => (bytes, true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
-            Err(e) => return Err(AppError::Io(e)),
-        };
-    if working_bytes.len() > RESOLVE_MAX_BYTES {
-        return Err(AppError::InvalidArgument(RESOLVE_TOO_LARGE_REFUSAL.into()));
-    }
+    let full = Path::new(&repo_path).join(&path);
+    let read = tauri::async_runtime::spawn_blocking(move || {
+        let file = std::fs::File::open(full)?;
+        let len = file.metadata()?.len();
+        read_capped(len, CONFLICT_DISPLAY_MAX_BYTES, || Ok(file))
+    })
+    .await
+    .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+    let (working_bytes, working_exists) = match read {
+        Ok(Some(bytes)) => (bytes, true),
+        Ok(None) => return Err(AppError::InvalidArgument(RESOLVE_TOO_LARGE_REFUSAL.into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+        Err(e) => return Err(AppError::Io(e)),
+    };
     // A binary conflict (a NUL byte, git's own text/binary heuristic) can't be
     // merged as text — a resolution would write garbage UTF-8 over the file.
     if working_bytes.contains(&0) {
@@ -392,6 +471,185 @@ pub async fn git_conflict_sides(
         working_hash,
         working_matches_survivor,
     })
+}
+
+/// Reads at most `cap` bytes; `None` when the stat'd `len` or the bytes read
+/// exceed it. The `take(cap + 1)` arm refuses a file that grew after the stat.
+fn read_capped<R: std::io::Read>(
+    len: u64,
+    cap: usize,
+    open: impl FnOnce() -> std::io::Result<R>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    if len > cap as u64 {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    open()?.take(cap as u64 + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= cap).then_some(bytes))
+}
+
+/// Whether a working file holds conflict markers, read at any size.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkerScan {
+    /// False when the file is gone; `markers` and `binary` are then false too.
+    pub exists: bool,
+    pub markers: bool,
+    /// A NUL byte was found; the scan stops there with `markers` false.
+    pub binary: bool,
+}
+
+/// Scans `path`'s working bytes for conflict markers with no size cap, so a
+/// file past the sides read's display cap can still be gated on its markers.
+/// Bounded in time instead: past `MARKER_SCAN_BUDGET` from the call it errs.
+/// Gated like `git_conflict_sides`; reads the one file and spawns no git.
+#[tauri::command]
+pub async fn git_conflict_marker_scan(repo_path: String, path: String) -> AppResult<MarkerScan> {
+    let deadline = std::time::Instant::now() + MARKER_SCAN_BUDGET;
+    let path = conflict_rel_path(&path)?;
+    refuse_linked_path(&repo_path, &path, true).await?;
+    let full = Path::new(&repo_path).join(&path);
+    let bound = deadline.saturating_duration_since(std::time::Instant::now()) + MARKER_SCAN_GRACE;
+    let scan = run_blocking_bounded(bound, move || {
+        scan_markers(std::fs::File::open(full)?, MARKER_SCAN_CHUNK, || {
+            std::time::Instant::now() >= deadline
+        })
+    })
+    .await;
+    match scan {
+        Ok((markers, binary)) => Ok(MarkerScan {
+            exists: true,
+            markers,
+            binary,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(MarkerScan {
+            exists: false,
+            markers: false,
+            binary: false,
+        }),
+        Err(e) => Err(AppError::Io(e)),
+    }
+}
+
+const MARKER_SCAN_CHUNK: usize = 64 * 1024;
+
+/// How long a marker scan may read before it gives up; the stage gate reads
+/// any scan error as "couldn't check" and asks first.
+const MARKER_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+const MARKER_SCAN_TIMED_OUT: &str = "file took too long to check for conflict markers";
+
+/// How long past its budget the command waits on a scan, so the scan's own deadline
+/// check answers first whenever its reads return.
+const MARKER_SCAN_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Runs `work` on the blocking pool and answers `TimedOut` (the scan's own error) once
+/// `bound` passes, since the scan's deadline is checked only between reads and an open or
+/// read that stalls never reaches it. The stalled thread can't be cancelled and finishes
+/// on its own.
+async fn run_blocking_bounded<T: Send + 'static>(
+    bound: std::time::Duration,
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let handle = tauri::async_runtime::spawn_blocking(work);
+    match tokio::time::timeout(bound, handle).await {
+        Ok(joined) => joined.map_err(|e| std::io::Error::other(e.to_string()))?,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            MARKER_SCAN_TIMED_OUT,
+        )),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScanLine {
+    /// The next byte starts a line.
+    Start,
+    /// A line-start run of `n` copies of the marker byte `c`.
+    Run(u8, usize),
+    /// A 7+ run ended at an `E2` that may open a U+2028/U+2029 terminator.
+    Candidate,
+    /// Inside a line that can no longer start a marker.
+    Mid,
+    /// A marker was seen; only a NUL can still change the verdict.
+    Found,
+}
+
+/// Whether the bytes hold a conflict marker, or `(false, true)` when they hold a
+/// NUL anywhere (the sides read's binary test), which ends the scan. Reads
+/// `chunk` bytes at a time, carrying state across chunk edges, and errs
+/// `TimedOut` once `deadline_passed` answers true, asked before every read (the
+/// first included, so an expired deadline reads nothing). The check is injected
+/// so tests pin where it runs without racing a clock.
+///
+/// Mirrors `hasConflictMarkers` (conflict-parse.ts) token for token, pinned by
+/// the shared table conflict-marker-cases.json: `^(<{7,}|>{7,}|\|{7,})( |\t|$)`
+/// under the `m` flag, so a line starts at offset 0 or after LF, CR, U+2028 or
+/// U+2029 (JS's terminators; not U+0085 or form feed). Raw bytes agree with the
+/// regex over `from_utf8_lossy` text: lossy decoding never folds an ASCII byte
+/// into U+FFFD and always decodes a complete E2 80 A8/A9, and a BOM is U+FEFF.
+fn scan_markers<R: std::io::Read>(
+    mut reader: R,
+    chunk: usize,
+    mut deadline_passed: impl FnMut() -> bool,
+) -> std::io::Result<(bool, bool)> {
+    let mut buf = vec![0u8; chunk.max(1)];
+    let mut line = ScanLine::Start;
+    // Progress through an E2 80 (A8|A9) sequence: 0 none, 1 saw E2, 2 saw E2 80.
+    let mut e2 = 0u8;
+    loop {
+        if deadline_passed() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                MARKER_SCAN_TIMED_OUT,
+            ));
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        for &b in &buf[..n] {
+            if b == 0 {
+                return Ok((false, true));
+            }
+            if matches!(line, ScanLine::Found) {
+                continue;
+            }
+            let wide_term = e2 == 2 && (b == 0xA8 || b == 0xA9);
+            e2 = match (e2, b) {
+                (_, 0xE2) => 1,
+                (1, 0x80) => 2,
+                _ => 0,
+            };
+            let term = b == b'\n' || b == b'\r' || wide_term;
+            line = match line {
+                ScanLine::Run(c, k) if b == c => ScanLine::Run(c, k + 1),
+                ScanLine::Run(_, k) if k >= 7 => {
+                    if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                        ScanLine::Found
+                    } else if b == 0xE2 {
+                        ScanLine::Candidate
+                    } else {
+                        ScanLine::Mid
+                    }
+                }
+                ScanLine::Candidate if wide_term => ScanLine::Found,
+                ScanLine::Candidate if e2 == 2 => ScanLine::Candidate,
+                ScanLine::Start if matches!(b, b'<' | b'>' | b'|') => ScanLine::Run(b, 1),
+                _ if term => ScanLine::Start,
+                _ => ScanLine::Mid,
+            };
+        }
+    }
+    let found = match line {
+        ScanLine::Found => true,
+        ScanLine::Run(_, k) => k >= 7,
+        _ => false,
+    };
+    Ok((found, false))
 }
 
 #[cfg(test)]
@@ -530,7 +788,13 @@ pub(crate) async fn git_checkout_conflict_side_core(
     // Gated on the path being unmerged RIGHT NOW: on an already-resolved path
     // `git rm` exits 0 and deletes the file, turning a stale second click into
     // data loss.
-    let stages = unmerged_stages(&repo_path, &spec).await?;
+    let entries = unmerged_entries(&repo_path, &spec).await?;
+    // `checkout --theirs` leaves a submodule's folder alone (exit 0) and `add` would
+    // then stage its CURRENT checkout as the chosen side.
+    if has_gitlink_stage(&entries, &path) {
+        return Err(AppError::InvalidArgument(SUBMODULE_REFUSAL.into()));
+    }
+    let stages: Vec<u8> = entries.iter().map(|entry| entry.stage).collect();
     if !stages.is_empty() && !stages.contains(&stage) {
         run_git(Some(&repo_path), &["rm", "--", &spec], DEFAULT_TIMEOUT).await?;
         return Ok(());
@@ -570,7 +834,8 @@ pub(crate) async fn git_checkout_conflict_side_core(
 /// (proposed-vs-ours). Round-trips through a throwaway temp dir + `git diff
 /// --no-index` so the output is byte-for-byte the same shape every other diff in
 /// the app renders (the viewer supplies its own display filename, so the temp
-/// paths never surface).
+/// paths never surface). Exit 0 succeeds, and exit 1 succeeds only when stdout
+/// contains a diff line; every other exit is an error.
 #[tauri::command]
 pub async fn git_diff_contents(old: String, new: String) -> AppResult<String> {
     let dir =
@@ -581,8 +846,12 @@ pub async fn git_diff_contents(old: String, new: String) -> AppResult<String> {
     let old_path = dir.path().join("ours");
     let new_path = dir.path().join("proposed");
     let result = async {
-        tokio::fs::write(&old_path, &old).await.map_err(AppError::Io)?;
-        tokio::fs::write(&new_path, &new).await.map_err(AppError::Io)?;
+        tokio::fs::write(&old_path, &old)
+            .await
+            .map_err(AppError::Io)?;
+        tokio::fs::write(&new_path, &new)
+            .await
+            .map_err(AppError::Io)?;
         let out = run_git_raw(
             None,
             &[
@@ -597,19 +866,26 @@ pub async fn git_diff_contents(old: String, new: String) -> AppResult<String> {
             DEFAULT_TIMEOUT,
         )
         .await?;
-        // `--no-index` exits 1 when the files differ (the common case); only a
-        // code above that is a real failure.
-        if out.code > 1 {
-            return Err(AppError::Git {
-                code: out.code,
-                stderr: out.stderr,
-            });
-        }
-        Ok(out.stdout_lossy())
+        diff_contents_result(out)
     }
     .await;
     let _ = tokio::task::spawn_blocking(move || dir.close()).await;
     result
+}
+
+fn diff_contents_result(out: GitOutput) -> AppResult<String> {
+    if !crate::forge::pr_content::no_index_diff_ok(out.code, &out.stdout) {
+        let text = out.full_failure_text();
+        return Err(AppError::Git {
+            code: out.code,
+            stderr: if text.is_empty() {
+                "git diff printed no diff".into()
+            } else {
+                text
+            },
+        });
+    }
+    Ok(out.stdout_lossy())
 }
 
 /// `git_resolve_conflict_core`'s write-then-add without the path gate, the literal
@@ -621,15 +897,42 @@ pub(crate) async fn resolve_for_test(repo: &str, path: &str, content: &str) {
     tokio::fs::write(Path::new(repo).join(path), content)
         .await
         .unwrap();
-    run_git(Some(repo), &["add", "--", path], DEFAULT_TIMEOUT)
-        .await
-        .unwrap();
+    run_git(
+        Some(repo),
+        &["add", "--", path],
+        crate::git::runner::TEST_GIT_HANG_GUARD,
+    )
+    .await
+    .unwrap();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::runner::run_git;
+    use crate::git::runner::{run_git, TestGitEnv, TEST_GIT_HANG_GUARD};
+
+    #[test]
+    fn diff_contents_checks_exit_code_and_output() {
+        let output = |code, stdout: &str, stderr: &str| GitOutput {
+            code,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.into(),
+        };
+        let killed = diff_contents_result(output(-1, "diff --git a b\n", ""));
+        assert!(matches!(killed, Err(AppError::Git { code: -1, .. })));
+
+        let message = "error: Could not access 'x'";
+        let missing = diff_contents_result(output(1, "", message));
+        assert!(matches!(missing, Err(AppError::Git { code: 1, stderr }) if stderr == message));
+
+        let diff = "diff --git a b\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(diff_contents_result(output(1, diff, "")).unwrap(), diff);
+        assert_eq!(diff_contents_result(output(0, "", "")).unwrap(), "");
+        assert!(matches!(
+            diff_contents_result(output(2, "", "")),
+            Err(AppError::Git { code: 2, .. })
+        ));
+    }
 
     #[tokio::test]
     async fn private_temp_diff_contents_concurrent_calls_stay_separate() {
@@ -752,6 +1055,14 @@ mod tests {
                 expected
             );
             assert_eq!(
+                git_conflict_marker_scan(repo.clone(), path.into())
+                    .await
+                    .err()
+                    .expect("conflict path must refuse the scan")
+                    .to_string(),
+                expected
+            );
+            assert_eq!(
                 git_resolve_conflict_core(
                     &state,
                     repo.clone(),
@@ -870,7 +1181,11 @@ mod tests {
         let (dir, repo) = temp_repo(tag);
         let git = |args: Vec<&'static str>| {
             let repo = repo.clone();
-            async move { run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap() }
+            async move {
+                run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                    .await
+                    .unwrap()
+            }
         };
         git(vec!["init"]).await;
         git(vec!["config", "user.email", "t@t"]).await;
@@ -892,7 +1207,7 @@ mod tests {
         std::fs::write(&file, ours).unwrap();
         git(vec!["commit", "-am", "ours"]).await;
         // The merge is expected to conflict (non-zero exit), so run it raw.
-        run_git_raw(Some(&repo), &["merge", "feature"], DEFAULT_TIMEOUT)
+        run_git_raw(Some(&repo), &["merge", "feature"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         (dir, repo)
@@ -922,10 +1237,14 @@ mod tests {
     async fn checkout_side_takes_one_side_and_clears() {
         // ours → the current branch's version, conflict cleared.
         let (_dir, repo) = conflicted_repo("ours-side", "file.txt", &[]).await;
-        run_git(Some(&repo), &["checkout", "--ours", "--", "file.txt"], DEFAULT_TIMEOUT)
-            .await
-            .unwrap();
-        run_git(Some(&repo), &["add", "--", "file.txt"], DEFAULT_TIMEOUT)
+        run_git(
+            Some(&repo),
+            &["checkout", "--ours", "--", "file.txt"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        run_git(Some(&repo), &["add", "--", "file.txt"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         // Normalize line endings: git autocrlf may rewrite \n → \r\n on checkout.
@@ -935,21 +1254,31 @@ mod tests {
                 .replace("\r\n", "\n"),
             "ours\n"
         );
-        assert!(run_git(Some(&repo), &["ls-files", "-u"], DEFAULT_TIMEOUT)
-            .await
-            .unwrap()
-            .stdout_lossy()
-            .trim()
-            .is_empty());
+        assert!(
+            run_git(Some(&repo), &["ls-files", "-u"], TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap()
+                .stdout_lossy()
+                .trim()
+                .is_empty()
+        );
 
         // theirs → the incoming version.
         let (_dir2, repo2) = conflicted_repo("theirs-side", "file.txt", &[]).await;
-        run_git(Some(&repo2), &["checkout", "--theirs", "--", "file.txt"], DEFAULT_TIMEOUT)
-            .await
-            .unwrap();
-        run_git(Some(&repo2), &["add", "--", "file.txt"], DEFAULT_TIMEOUT)
-            .await
-            .unwrap();
+        run_git(
+            Some(&repo2),
+            &["checkout", "--theirs", "--", "file.txt"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        run_git(
+            Some(&repo2),
+            &["add", "--", "file.txt"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(Path::new(&repo2).join("file.txt"))
                 .unwrap()
@@ -1001,7 +1330,7 @@ mod tests {
         let staged = run_git(
             Some(&repo),
             &["diff", "--cached", "--name-only"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap()
@@ -1012,12 +1341,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn unmerged_entries_carry_each_record_and_stages_project_them() {
+        let (_dir, repo) = conflicted_repo("entries", "dir name/file.txt", &[]).await;
+        let spec = crate::git::pathspec::literal("dir name/file.txt");
+        let entries = unmerged_entries(&repo, &spec).await.unwrap();
+        let stages: Vec<u8> = entries.iter().map(|e| e.stage).collect();
+        assert_eq!(stages, [1, 2, 3]);
+        for entry in &entries {
+            assert_eq!(entry.path, "dir name/file.txt");
+            assert_eq!(entry.mode, "100644");
+            assert_eq!(entry.sha.len(), 40, "{}", entry.sha);
+        }
+        // Each side's own blob, so no two stages share a sha.
+        assert_ne!(entries[1].sha, entries[2].sha);
+        assert_eq!(unmerged_stages(&repo, &spec).await.unwrap(), [1, 2, 3]);
+        // A folder's pathspec lists the records under it; the gitlink verdict reads
+        // only the exact path.
+        let folder = unmerged_entries(&repo, &crate::git::pathspec::literal("dir name"))
+            .await
+            .unwrap();
+        assert_eq!(folder.len(), 3);
+        assert!(!has_gitlink_stage(&folder, "dir name"));
+    }
+
     async fn git_ok(repo: &str, args: &[&str]) {
-        run_git(Some(repo), args, DEFAULT_TIMEOUT).await.unwrap();
+        run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
     }
 
     async fn stdout_of(repo: &str, args: &[&str]) -> String {
-        run_git(Some(repo), args, DEFAULT_TIMEOUT)
+        run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy()
@@ -1076,7 +1431,7 @@ mod tests {
         git_ok(&repo, &["commit", "-m", "ours"]).await;
 
         // The merge is expected to conflict (non-zero exit), so run it raw.
-        run_git_raw(Some(&repo), &["merge", "feature"], DEFAULT_TIMEOUT)
+        run_git_raw(Some(&repo), &["merge", "feature"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         (dir, repo)
@@ -1205,7 +1560,7 @@ mod tests {
             let (_dir, repo) = conflicted_repo("resolved-edits", "file.txt", &[]).await;
             let file = Path::new(&repo).join("file.txt");
             std::fs::write(&file, "resolved outside the app\n").unwrap();
-            run_git(Some(&repo), &["add", "--", "file.txt"], DEFAULT_TIMEOUT)
+            run_git(Some(&repo), &["add", "--", "file.txt"], TEST_GIT_HANG_GUARD)
                 .await
                 .unwrap();
             assert!(stdout_of(&repo, &["ls-files", "-u", "--", "file.txt"])
@@ -1251,7 +1606,7 @@ mod tests {
     async fn a_resolved_then_deleted_path_refuses_both_sides() {
         let (_dir, repo) = conflicted_repo("resolved-deleted", "file.txt", &[]).await;
         let file = Path::new(&repo).join("file.txt");
-        run_git(Some(&repo), &["add", "--", "file.txt"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "--", "file.txt"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         std::fs::remove_file(&file).unwrap();
@@ -1371,6 +1726,7 @@ mod tests {
             let ran = std::sync::Arc::clone(&ran);
             std::sync::Arc::new(move || {
                 let status = std::process::Command::new("git")
+                    .test_git_env()
                     .args(["add", "--", "file.txt"])
                     .current_dir(&repo)
                     .status()
@@ -1481,7 +1837,10 @@ mod tests {
         // Pins the premise: without a live conflict here the post-state asserts
         // nothing.
         let before = stdout_of(&repo, &["ls-files", "-u"]).await;
-        assert!(before.contains("file.txt"), "fixture not conflicted: {before}");
+        assert!(
+            before.contains("file.txt"),
+            "fixture not conflicted: {before}"
+        );
 
         let state = AppState::default();
         crate::git::stage::git_stage_core(
@@ -1521,13 +1880,21 @@ mod tests {
         // `file.txt` must flag `docs/file.txt` too — a missed depth is a leak.
         std::fs::create_dir_all(Path::new(&repo).join("docs")).unwrap();
         std::fs::write(Path::new(&repo).join("docs").join("file.txt"), "nested\n").unwrap();
-        run_git(Some(&repo), &["add", "--", "docs/file.txt"], DEFAULT_TIMEOUT)
-            .await
-            .unwrap();
+        run_git(
+            Some(&repo),
+            &["add", "--", "docs/file.txt"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
 
-        let nested = git_conflict_sides(repo.clone(), "docs/file.txt".into(), vec!["file.txt".into()])
-            .await
-            .unwrap();
+        let nested = git_conflict_sides(
+            repo.clone(),
+            "docs/file.txt".into(),
+            vec!["file.txt".into()],
+        )
+        .await
+        .unwrap();
         assert!(
             nested.ai_ignored.ignored,
             "a bare name matches at any depth"
@@ -1535,15 +1902,17 @@ mod tests {
 
         // ...while a leading `/` anchors to the repo root: the nested copy is
         // free, the root one is still flagged.
-        let anchored_nested =
-            git_conflict_sides(repo.clone(), "docs/file.txt".into(), vec!["/file.txt".into()])
-                .await
-                .unwrap();
+        let anchored_nested = git_conflict_sides(
+            repo.clone(),
+            "docs/file.txt".into(),
+            vec!["/file.txt".into()],
+        )
+        .await
+        .unwrap();
         assert!(!anchored_nested.ai_ignored.ignored);
-        let anchored_root =
-            git_conflict_sides(repo, "file.txt".into(), vec!["/file.txt".into()])
-                .await
-                .unwrap();
+        let anchored_root = git_conflict_sides(repo, "file.txt".into(), vec!["/file.txt".into()])
+            .await
+            .unwrap();
         assert!(anchored_root.ai_ignored.ignored);
     }
 
@@ -1581,7 +1950,7 @@ mod tests {
     async fn resolve_writes_and_clears_the_conflict() {
         let (_dir, repo) = conflicted_repo("resolve", "file.txt", &[]).await;
         // Before: the path is unmerged (`ls-files -u` lists it).
-        let unmerged = run_git(Some(&repo), &["ls-files", "-u"], DEFAULT_TIMEOUT)
+        let unmerged = run_git(Some(&repo), &["ls-files", "-u"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy();
@@ -1590,17 +1959,21 @@ mod tests {
         // Resolving writes the chosen content and stages it.
         crate::git::conflict::resolve_for_test(&repo, "file.txt", "merged\n").await;
 
-        let after = run_git(Some(&repo), &["ls-files", "-u"], DEFAULT_TIMEOUT)
+        let after = run_git(Some(&repo), &["ls-files", "-u"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy();
         assert!(after.trim().is_empty(), "conflict should be cleared");
         let disk = std::fs::read_to_string(Path::new(&repo).join("file.txt")).unwrap();
         assert_eq!(disk, "merged\n");
-        let staged = run_git(Some(&repo), &["diff", "--cached", "--name-only"], DEFAULT_TIMEOUT)
-            .await
-            .unwrap()
-            .stdout_lossy();
+        let staged = run_git(
+            Some(&repo),
+            &["diff", "--cached", "--name-only"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap()
+        .stdout_lossy();
         assert!(staged.contains("file.txt"));
     }
 
@@ -2000,23 +2373,7 @@ mod tests {
     /// elsewhere.
     fn directory_link(link: &Path, target: &Path) {
         #[cfg(windows)]
-        {
-            let made = std::process::Command::new("cmd")
-                .args([
-                    "/C",
-                    "mklink",
-                    "/J",
-                    &link.to_string_lossy(),
-                    &target.to_string_lossy(),
-                ])
-                .output()
-                .expect("run mklink");
-            assert!(
-                made.status.success(),
-                "mklink /J failed: {}",
-                String::from_utf8_lossy(&made.stderr)
-            );
-        }
+        crate::test_junction::make_junction(link, target);
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, link).unwrap();
     }
@@ -2037,6 +2394,11 @@ mod tests {
             .err()
             .expect("a linked ancestor must refuse the read");
         assert_eq!(read.to_string(), linked_refusal("sub/file.txt"));
+        let scan = git_conflict_marker_scan(repo.clone(), "sub/file.txt".into())
+            .await
+            .err()
+            .expect("a linked ancestor must refuse the scan");
+        assert_eq!(scan.to_string(), linked_refusal("sub/file.txt"));
         let write = git_resolve_conflict_core(
             &AppState::default(),
             repo,
@@ -2060,11 +2422,16 @@ mod tests {
         std::fs::write(&victim, "precious\n").unwrap();
         std::fs::remove_file(dir.path().join("file.txt")).unwrap();
         std::os::unix::fs::symlink(&victim, dir.path().join("file.txt")).unwrap();
-        let error = git_conflict_sides(repo, "file.txt".into(), vec![])
+        let error = git_conflict_sides(repo.clone(), "file.txt".into(), vec![])
             .await
             .err()
             .expect("a linked survivor must refuse the read");
         assert_eq!(error.to_string(), leaf_refusal("file.txt"));
+        let scan = git_conflict_marker_scan(repo, "file.txt".into())
+            .await
+            .err()
+            .expect("a linked survivor must refuse the scan");
+        assert_eq!(scan.to_string(), leaf_refusal("file.txt"));
     }
 
     #[cfg(unix)]
@@ -2245,6 +2612,11 @@ mod tests {
             .err()
             .expect("a junction leaf must refuse the read");
         assert_eq!(read.to_string(), linked_refusal("file.txt"));
+        let scan = git_conflict_marker_scan(repo.clone(), "file.txt".into())
+            .await
+            .err()
+            .expect("a junction leaf must refuse the scan");
+        assert_eq!(scan.to_string(), linked_refusal("file.txt"));
         let write = git_resolve_conflict_core(
             &AppState::default(),
             repo.clone(),
@@ -2269,5 +2641,278 @@ mod tests {
         }
         assert_eq!(std::fs::read(&victim).unwrap(), b"precious\n");
         assert_eq!(stdout_of(&repo, &["ls-files", "-u"]).await, before);
+    }
+
+    fn too_large(result: AppResult<ConflictSides>) -> String {
+        result
+            .err()
+            .expect("past the display cap must refuse")
+            .to_string()
+    }
+
+    const TOO_LARGE_TEXT: &str =
+        "invalid argument: file is too large to show for conflict resolution";
+
+    /// Text of exactly `len` bytes, no NUL, in short lines.
+    fn text_of_len(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| if i % 64 == 63 { b'\n' } else { b'a' })
+            .collect()
+    }
+
+    #[test]
+    fn read_capped_refuses_past_the_cap_and_a_file_grown_since_the_stat() {
+        let read = |len: u64, bytes: &[u8]| {
+            read_capped(len, 8, || Ok(std::io::Cursor::new(bytes.to_vec()))).unwrap()
+        };
+        assert_eq!(read(8, b"12345678"), Some(b"12345678".to_vec()));
+        assert_eq!(read(0, b""), Some(Vec::new()));
+        // Stat'd under the cap, but the reader runs longer: grown since the stat.
+        assert_eq!(read(4, b"123456789"), None);
+        // Over the cap by its stat: refused without opening.
+        let opened = std::cell::Cell::new(false);
+        let refused = read_capped(9, 8, || {
+            opened.set(true);
+            Ok(std::io::Cursor::new(Vec::new()))
+        })
+        .unwrap();
+        assert_eq!(refused, None);
+        assert!(!opened.get());
+    }
+
+    #[tokio::test]
+    async fn sides_read_up_to_the_display_cap() {
+        let (dir, repo) = conflicted_repo("display-cap", "file.txt", &[]).await;
+        let file = dir.path().join("file.txt");
+        for len in [300_000, CONFLICT_DISPLAY_MAX_BYTES] {
+            std::fs::write(&file, text_of_len(len)).unwrap();
+            let sides = sides_of(&repo, "file.txt").await;
+            assert_eq!(sides.working.len(), len);
+            assert!(sides.working_exists);
+        }
+        std::fs::write(&file, text_of_len(CONFLICT_DISPLAY_MAX_BYTES + 1)).unwrap();
+        assert_eq!(
+            too_large(git_conflict_sides(repo, "file.txt".into(), vec![]).await),
+            TOO_LARGE_TEXT
+        );
+    }
+
+    /// The display cap covers the working file only: a survivor blob past it
+    /// still reads, so the pane can name a modify/delete's removal.
+    #[tokio::test]
+    async fn a_stage_blob_past_the_display_cap_still_reads() {
+        let big = text_of_len(CONFLICT_DISPLAY_MAX_BYTES + 1);
+        let (dir, repo) = modify_delete_repo_with("blob-cap", "file.txt", "ours", b"", &big).await;
+        assert_modify_delete(&repo, "file.txt", 3, 2).await;
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, "small\n").unwrap();
+        let sides = sides_of(&repo, "file.txt").await;
+        assert_eq!(sides.working, "small\n");
+        assert!(sides.working_exists);
+        assert!(sides.ours.is_none());
+        assert_eq!(sides.theirs.as_deref().map(str::len), Some(big.len()));
+        assert_eq!(sides.working_matches_survivor, Some(false));
+
+        std::fs::remove_file(&file).unwrap();
+        let sides = sides_of(&repo, "file.txt").await;
+        assert!(!sides.working_exists);
+        assert!(sides.working.is_empty());
+        assert!(sides.ours.is_none());
+        assert_eq!(sides.theirs.as_deref().map(str::len), Some(big.len()));
+        assert_eq!(sides.working_matches_survivor, None);
+    }
+
+    #[tokio::test]
+    async fn marker_scan_reads_past_the_display_cap() {
+        // Big enough sides that the merged working file is ~1.5 MB.
+        let body: Vec<u8> = (0..150_000)
+            .flat_map(|i| format!("line {i:06}\n").into_bytes())
+            .collect();
+        let with_head = |head: &[u8]| [head, body.as_slice()].concat();
+        let (dir, repo) = conflicted_repo_with(
+            "scan-big",
+            "file.txt",
+            &[],
+            &with_head(b"base\n"),
+            &with_head(b"ours\n"),
+            &with_head(b"theirs\n"),
+        )
+        .await;
+        let file = dir.path().join("file.txt");
+        let working = std::fs::read(&file).unwrap();
+        assert!(working.len() > 1_500_000, "{}", working.len());
+        assert_eq!(
+            too_large(git_conflict_sides(repo.clone(), "file.txt".into(), vec![]).await),
+            TOO_LARGE_TEXT
+        );
+        let scan = |repo: &str| git_conflict_marker_scan(repo.to_string(), "file.txt".into());
+        let found = scan(&repo).await.unwrap();
+        assert!(found.exists && found.markers && !found.binary);
+
+        let unmarked: Vec<u8> = working
+            .split_inclusive(|b| *b == b'\n')
+            .filter(|line| {
+                !(line.starts_with(b"<<<<<<<")
+                    || line.starts_with(b"=======")
+                    || line.starts_with(b">>>>>>>"))
+            })
+            .flatten()
+            .copied()
+            .collect();
+        std::fs::write(&file, &unmarked).unwrap();
+        let clean = scan(&repo).await.unwrap();
+        assert!(clean.exists && !clean.markers && !clean.binary);
+
+        std::fs::write(&file, [b"<<<<<<< ours\n".as_slice(), b"\0"].concat()).unwrap();
+        let binary = scan(&repo).await.unwrap();
+        assert!(binary.exists && !binary.markers && binary.binary);
+        std::fs::write(&file, b"a\0\n<<<<<<< ours\n").unwrap();
+        let binary = scan(&repo).await.unwrap();
+        assert!(binary.exists && !binary.markers && binary.binary);
+
+        std::fs::remove_file(&file).unwrap();
+        let gone = scan(&repo).await.unwrap();
+        assert!(!gone.exists && !gone.markers && !gone.binary);
+    }
+
+    /// A working file that exists but can't be read is an error, never a
+    /// marker-free verdict.
+    #[tokio::test]
+    async fn marker_scan_of_an_unreadable_file_fails() {
+        let (dir, repo) = conflicted_repo("scan-unreadable", "file.txt", &[]).await;
+        let file = dir.path().join("file.txt");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        match git_conflict_marker_scan(repo, "file.txt".into()).await {
+            Err(AppError::Io(e)) => assert_ne!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
+            Err(other) => panic!("expected AppError::Io, got {other:?}"),
+            Ok(_) => panic!("an unreadable working file must not scan as Ok"),
+        }
+    }
+
+    #[test]
+    fn marker_scan_wire_keys() {
+        let json = serde_json::to_value(MarkerScan {
+            exists: true,
+            markers: false,
+            binary: true,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "exists": true, "markers": false, "binary": true })
+        );
+    }
+
+    fn bytes_of_hex(hex: &str) -> Vec<u8> {
+        assert!(hex.len().is_multiple_of(2), "{hex}");
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The table scripts/conflict-marker-cases.test.mjs runs against
+    /// `hasConflictMarkers`, at chunk sizes that split runs and terminators.
+    #[test]
+    fn scan_markers_matches_the_shared_table() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            hex: String,
+            markers: bool,
+        }
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("conflict-marker-cases.json")).unwrap();
+        assert!(cases.len() >= 20);
+        for case in &cases {
+            let bytes = bytes_of_hex(&case.hex);
+            for chunk in [1, 2, 3, 7, 8, 64 * 1024] {
+                assert_eq!(
+                    scan_markers(bytes.as_slice(), chunk, never_passed()).unwrap(),
+                    (case.markers, false),
+                    "{} at chunk {chunk}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scan_markers_reads_a_nul_anywhere_as_binary() {
+        assert_eq!(
+            scan_markers(b"<<<<<<< x\n\0".as_slice(), 4, never_passed()).unwrap(),
+            (false, true)
+        );
+        assert_eq!(
+            scan_markers(b"a\0<<<<<<< x\n".as_slice(), 4, never_passed()).unwrap(),
+            (false, true)
+        );
+    }
+
+    fn never_passed() -> impl FnMut() -> bool {
+        || false
+    }
+
+    /// Counts its reads, serving `<` forever.
+    struct CountingReader {
+        reads: usize,
+    }
+
+    impl std::io::Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            buf.fill(b'<');
+            Ok(buf.len())
+        }
+    }
+
+    fn assert_timed_out(result: std::io::Result<(bool, bool)>) {
+        let error = result.expect_err("a passed deadline must refuse");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), MARKER_SCAN_TIMED_OUT);
+    }
+
+    /// The zero-budget premise: an already-passed deadline refuses before the
+    /// first read, however fast the reader would answer.
+    #[test]
+    fn scan_markers_with_an_expired_deadline_reads_nothing() {
+        let mut reader = CountingReader { reads: 0 };
+        assert_timed_out(scan_markers(&mut reader, 8, || true));
+        assert_eq!(reader.reads, 0);
+    }
+
+    /// A deadline passing mid-scan stops at the next chunk.
+    #[test]
+    fn scan_markers_stops_at_the_chunk_after_the_deadline() {
+        let mut reader = CountingReader { reads: 0 };
+        let mut checks = 0;
+        let passed_after_first_check = || {
+            checks += 1;
+            checks > 1
+        };
+        assert_timed_out(scan_markers(&mut reader, 8, passed_after_first_check));
+        assert_eq!(reader.reads, 1);
+    }
+
+    /// A blocking scan that stalls past its bound answers `TimedOut` without waiting for
+    /// it; the outer bound turns a hang into a red.
+    #[tokio::test]
+    async fn run_blocking_bounded_answers_a_stalled_scan_at_its_bound() {
+        let stalled = run_blocking_bounded(std::time::Duration::from_millis(20), || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            Ok(())
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_millis(500), stalled)
+            .await
+            .expect("the bound must answer before the stalled scan returns");
+        assert_timed_out(result.map(|()| (false, false)));
+    }
+
+    #[tokio::test]
+    async fn run_blocking_bounded_passes_a_fast_result_through() {
+        let result =
+            run_blocking_bounded(std::time::Duration::from_secs(30), || Ok((true, false))).await;
+        assert_eq!(result.unwrap(), (true, false));
     }
 }

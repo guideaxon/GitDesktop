@@ -119,6 +119,7 @@ const LOCAL_CALLEES = [
   "gitUndoCommit",
   "resolveConflict",
   "checkoutConflictSide",
+  "gitAcceptSubmoduleConflictSide",
   // History rewrites, resets and in-progress operations.
   "gitReset",
   "gitRevert",
@@ -126,6 +127,7 @@ const LOCAL_CALLEES = [
   "gitCherryPickOnto",
   "gitCheckoutCommit",
   "gitRewriteCommits",
+  "gitAmendCommitDates",
   "gitRebaseEdit",
   "gitTag",
   "gitDeleteLocalTag",
@@ -138,6 +140,7 @@ const LOCAL_CALLEES = [
   "gitCreateBranch",
   "gitRenameBranch",
   "gitSetBranchArchived",
+  "gitSetBranchKeepLocal",
   "gitDeleteBranch",
   "gitMerge",
   "gitRebase",
@@ -153,6 +156,9 @@ const LOCAL_CALLEES = [
   "gitMergeLocalPr",
   "gitFinishLocalPrMerge",
   "gitAbortLocalPrMerge",
+  "gitUpdateLocalPrHead",
+  "gitFinishLocalPrUpdate",
+  "gitDiscardLocalPrUpdate",
   "gitAbortRemotePrResolve",
   // Stashes.
   "gitStashAll",
@@ -173,10 +179,13 @@ const LOCAL_CALLEES = [
   "gitSubmoduleRemove",
   "gitSubmoduleSetUrl",
   "gitSubmoduleSetBranch",
+  "gitSubmoduleSetCommit",
   "gitHookWrite",
   "gitHookSetEnabled",
   "gitHookDelete",
   "gitInstallHookManager",
+  "gitKeepLocalHookInstall",
+  "gitKeepLocalHookRemove",
   "moveUserWorktree",
   "lockWorktree",
   "unlockWorktree",
@@ -204,23 +213,35 @@ const NETWORK_CALLEES = [
   "gitPush",
   "gitPushTag",
   "gitDeleteRemoteBranch",
+  // Renames here, then pushes the new name and deletes the old one on the remote.
+  "gitRenameBranchRemote",
   "gitDeleteTagOnOrigin",
   "gitSubmoduleUpdate",
   "gitSubmoduleAdd",
+  "gitSubmoduleFetch",
   "gitMergeRemotePr",
   "gitFinishRemotePrResolve",
   "gitRemoteDefaultBranch",
   // pre-commit `autoupdate` fetches each hook repo's latest tag.
   "gitUpdateHookManager",
+  // Native PR checkout fetches the PR head from the forge before any local write.
+  "nativePrCheckout",
+  "nativePrCheckoutWorktree",
 ];
 
 /** Calls that do no I/O of their own; they neither make nor break a site's class. */
 const NEUTRAL_CALLEES = [
+  // A cached-only route read: getQueryData, no fetch, no I/O.
+  "resolveCheckoutRoute",
+  // A cached-only read of the PR's stack details, taken before the forge merge.
+  "stackLayersMergedWith",
   // A local read beside the writes it gates.
   "gitMergePreview",
   "isDirtyTreeRefusal",
   "literalPathspec",
   "invalidateRepoAfterWrite",
+  // Waits for the submodule's own in-flight reads before the settle; no I/O.
+  "submoduleWriteSettled",
   // Projects board-write bookkeeping and pure plan builders around the gh writes.
   "trackBoardWrite",
   "moveWrite",

@@ -675,6 +675,7 @@ fn parse_numstat_z_rows_bytes(bytes: &[u8]) -> Vec<DiffStatRowBytes> {
                 added,
                 deleted,
                 is_binary,
+                binary_kind: None,
             },
             names,
         });
@@ -862,7 +863,7 @@ mod tests {
     use super::*;
     use crate::git::compare::git_branch_diff;
     use crate::git::diff::git_staged_diff;
-    use crate::git::runner::{run_git, run_git_input};
+    use crate::git::runner::{run_git, run_git_input, TEST_GIT_HANG_GUARD};
     use std::collections::BTreeSet;
     use std::path::Path;
 
@@ -1187,7 +1188,9 @@ mod tests {
             // PARITY platform-dependent.
             vec!["config", "core.ignorecase", "false"],
         ] {
-            run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap();
+            run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
         }
         for rel in FIXTURE {
             let path = Path::new(&repo).join(rel);
@@ -1199,7 +1202,7 @@ mod tests {
             format!("{REPO_GITIGNORE_ONLY}\n"),
         )
         .unwrap();
-        run_git(Some(&repo), &["add", "-A", "-f"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A", "-f"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         (dir, repo)
@@ -1432,7 +1435,9 @@ mod tests {
             vec!["config", "user.name", "T"],
             vec!["config", "core.ignorecase", "false"],
         ] {
-            run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap();
+            run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
         }
         (dir, repo)
     }
@@ -1467,7 +1472,7 @@ mod tests {
                 "-z",
             ],
             Some(b"a.env\0b.txt\0"),
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -1615,7 +1620,7 @@ mod tests {
         run_git(
             Some(&neutral),
             &["init", "-q", "--template="],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -1698,7 +1703,7 @@ mod tests {
                 let argref: Vec<&str> = args.iter().map(String::as_str).collect();
                 // NOT trimmed beyond the surrounding newline: a fixture name ends
                 // in a space, and the assertions below compare names byte for byte.
-                run_git_input(Some(&repo), &argref, input.as_deref(), DEFAULT_TIMEOUT)
+                run_git_input(Some(&repo), &argref, input.as_deref(), TEST_GIT_HANG_GUARD)
                     .await
                     .unwrap()
                     .stdout_lossy()
@@ -1853,7 +1858,7 @@ mod tests {
         run_git(
             Some(&repo),
             &["config", "core.ignorecase", "1"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -1880,7 +1885,7 @@ mod tests {
         let native = run_git(
             Some(&repo),
             &["check-ignore", "--no-index", "--", REPO_GITIGNORE_ONLY],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -1965,11 +1970,7 @@ mod tests {
 
     /// Every verdict for `paths`, keyed by path — the fixtures below all ask
     /// about one path at a time.
-    async fn verdicts_for(
-        repo: &str,
-        paths: &[&str],
-        exclude: &[&str],
-    ) -> Vec<AiIgnoreVerdict> {
+    async fn verdicts_for(repo: &str, paths: &[&str], exclude: &[&str]) -> Vec<AiIgnoreVerdict> {
         git_ai_ignore_verdicts(
             repo.to_string(),
             paths.iter().map(|p| p.to_string()).collect(),
@@ -1980,10 +1981,7 @@ mod tests {
     }
 
     /// The one verdict for `path`, or `None` when no line decided it.
-    fn verdict_for<'a>(
-        verdicts: &'a [AiIgnoreVerdict],
-        path: &str,
-    ) -> Option<&'a AiIgnoreVerdict> {
+    fn verdict_for<'a>(verdicts: &'a [AiIgnoreVerdict], path: &str) -> Option<&'a AiIgnoreVerdict> {
         verdicts.iter().find(|v| v.path == path)
     }
 
@@ -2285,9 +2283,11 @@ mod tests {
             vec!["mv", "secrets.env", "renamed.txt"],
             vec!["commit", "-qam", "rename"],
         ] {
-            run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap();
+            run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
         }
-        let first = run_git(Some(&repo), &["rev-parse", "HEAD~1"], DEFAULT_TIMEOUT)
+        let first = run_git(Some(&repo), &["rev-parse", "HEAD~1"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy()
@@ -2324,12 +2324,12 @@ mod tests {
     /// `git mktree` fed RAW bytes, for a fixture whose name is not valid UTF-8 —
     /// the `run_git` helpers are `&str`-typed and cannot express one.
     fn mktree_raw(repo: &str, input: &[u8]) -> String {
+        use crate::git::runner::TestGitEnv;
         use std::io::Write as _;
         use std::process::{Command, Stdio};
         let mut child = Command::new("git")
             .arg("mktree")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_ATTR_NOSYSTEM", "1")
+            .test_git_env()
             .current_dir(repo)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2361,7 +2361,7 @@ mod tests {
         let base = run_git(
             Some(repo),
             &["commit-tree", &empty_tree, "-m", "empty"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap()
@@ -2371,7 +2371,7 @@ mod tests {
         let head = run_git(
             Some(repo),
             &["commit-tree", &tree, "-p", &base, "-m", "full"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap()
@@ -2387,7 +2387,7 @@ mod tests {
             Some(repo),
             &["hash-object", "-w", "--stdin"],
             Some("x\n"),
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap()
@@ -2565,7 +2565,7 @@ mod tests {
                     args.extend(["-p".to_string(), parent]);
                 }
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                run_git(Some(&repo), &args, DEFAULT_TIMEOUT)
+                run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
                     .await
                     .unwrap()
                     .stdout_lossy()
@@ -2580,7 +2580,7 @@ mod tests {
         let all = run_git(
             Some(&repo),
             &["diff", "--numstat", "-z", &format!("{base}...{head}")],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2765,7 +2765,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("root.txt"), "ROOT_MARKER\n").unwrap();
-        run_git(Some(&repo), &["add", "-A", "-f"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A", "-f"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
 
@@ -2835,7 +2835,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), "a\n").unwrap();
         std::fs::write(root.join("b.rs"), "b\n").unwrap();
         std::fs::write(root.join("docs").join("c.md"), "c\n").unwrap();
-        run_git(Some(&repo), &["add", "-A", "-f"], DEFAULT_TIMEOUT)
+        run_git(Some(&repo), &["add", "-A", "-f"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
 
@@ -2989,11 +2989,15 @@ mod tests {
         let root = Path::new(&repo);
         std::fs::write(root.join("a.txt"), "a\n").unwrap();
         for args in [vec!["add", "-A"], vec!["commit", "-qm", "one"]] {
-            run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap();
+            run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
         }
         std::fs::write(root.join("b.txt"), "b\n").unwrap();
         for args in [vec!["add", "-A"], vec!["commit", "-qm", "two"]] {
-            run_git(Some(&repo), &args, DEFAULT_TIMEOUT).await.unwrap();
+            run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
         }
 
         let out = git_branch_diff(

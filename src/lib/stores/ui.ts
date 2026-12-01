@@ -3,6 +3,26 @@ import { normPath } from "@/lib/git/path";
 import type { CommitAuthor, RemoteLens, RepoInfo } from "@/lib/git/types";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import { retargetAmendPin } from "@/lib/stores/draft-pin";
+import {
+  armCarry,
+  armLinkHop,
+  type BoardReturnRequest,
+  dropRepository,
+  EMPTY_NAV_HISTORY,
+  type NavHistory,
+  type NavRestoreOptions,
+  type NavSegmentTarget,
+  type NavTargetCheck,
+  pruneHiddenTabs,
+  readNavAnchor,
+  readNavLens,
+  recordNavigation,
+  restoreStep,
+  restoreTarget,
+  syncLens,
+  takeCarry,
+  takeLinkHop,
+} from "@/lib/stores/nav-history";
 import { holdNavigation } from "@/lib/stores/navigator-hold";
 import { startViewTransition } from "@/lib/view-transition";
 
@@ -30,6 +50,10 @@ const OVERLAY_VIEWS: Record<OverlayView, true> = {
 function isOverlayView(v: AppView): v is OverlayView {
   return v in OVERLAY_VIEWS;
 }
+/** Why History offers no single commit for Edit dates: several are selected,
+ *  or Search all history is searching. */
+export type HistoryDatesHold = "multi-select" | "search";
+
 export type RepoTab =
   | "changes"
   | "history"
@@ -100,6 +124,12 @@ export type SettingsTarget =
   | "editor"
   | "terminal"
   | "updates";
+/** Elements inside a Settings panel a deep link can land on, each keyed to the
+ *  panel that hosts it: the anchor applies only while that panel is active. */
+export const SETTINGS_ANCHOR_PANEL = {
+  "agent-sandbox": "ai",
+} as const satisfies Record<string, SettingsTarget>;
+export type SettingsAnchor = keyof typeof SETTINGS_ANCHOR_PANEL;
 
 export interface SelectedPr {
   kind: "local" | "remote";
@@ -235,6 +265,8 @@ const CROSS_REPO_RESET: Partial<UiState> = {
   amendingBranch: null,
   activeDraftKey: null,
   draftKeyRemaps: {},
+  navHistory: EMPTY_NAV_HISTORY,
+  boardReturn: null,
 };
 
 /** Key a queued merge by the SAME identity the PR view uses — repo + number +
@@ -279,7 +311,7 @@ function isEmptyDraft(d: CommitDraft): boolean {
   );
 }
 
-interface UiState {
+export interface UiState {
   view: AppView;
   /** Underlying view to return to when an overlay (settings, help, explore, my
    *  work) closes. */
@@ -287,6 +319,10 @@ interface UiState {
   /** Settings section to jump to when opening Settings; null = leave as-is.
    *  Consumed (and cleared) by SettingsScreen once applied. */
   settingsTarget: SettingsTarget | null;
+  /** Element in that section to scroll to and focus; null = the panel's top.
+   *  Consumed once by its host, or dropped by SettingsScreen when the active panel
+   *  isn't the anchor's, so a later visit never re-scrolls. */
+  settingsAnchor: SettingsAnchor | null;
   /** Whether the MCP-registry browser (Settings → MCP servers) is open. In the store so the
    *  command palette can deep-link to it in one atomic navigation, whether or not the panel
    *  is mounted yet. */
@@ -391,6 +427,11 @@ interface UiState {
   } | null;
   selectedFile: SelectedFile | null;
   selectedCommitHash: string | null;
+  /** Why History's commit detail holds Edit dates: History offers no single
+   *  commit to act on. Owned by HistoryPanel's publish effect (null while it
+   *  isn't mounted or shown), so no repo switch resets it. Not a selection
+   *  field: Back/Forward never records it. */
+  historyDatesHold: HistoryDatesHold | null;
   /** Commit selected on the Compare tab. Separate from `selectedCommitHash` (History's) so
    *  neither clobbers the other. Reset when the compare branch changes — a commit from one
    *  branch's compare list may not exist in another's. */
@@ -414,6 +455,23 @@ interface UiState {
    *  Lets a generation started before the rename recognise its own draft after it;
    *  a genuine branch switch or a repo switch clears the whole record. */
   draftKeyRemaps: Record<string, string>;
+  /** Back/Forward trail as segments, one per stretch of one repository under one lens.
+   *  Written by the recorder at the bottom of this file, by the history-aware actions
+   *  (goBack, goForward, syncNavLens, setNavHiddenTabs) and by CROSS_REPO_RESET, which
+   *  every repository-changing set spreads, carried ones included: the recorder
+   *  rebuilds the trail of a landing with `carryHistory` from the departing state, and
+   *  a cross-repository restore overrides the reset with its own history in the same
+   *  set. Rules live in nav-history.ts. */
+  navHistory: NavHistory;
+  /** Tabs whose panel does not render now (the Agent tab under Hide AI). Written only by
+   *  setNavHiddenTabs; the history keeps no entry on one except the current entry. */
+  navHiddenTabs: readonly RepoTab[];
+  /** One-shot: the Projects panel should return to this anchor. Armed only by goBack and
+   *  goForward, with the epoch of the press's own bump (a cross-repository restore arms it
+   *  in the same set as its CROSS_REPO_RESET); cleared by the panel's consume while it is the
+   *  active tab, by a later restore to an entry without an anchor, by a syncNavLens
+   *  re-seed and by CROSS_REPO_RESET (a carried landing included). */
+  boardReturn: BoardReturnRequest | null;
   /** Monotonic count of user navigation/selection actions; an async continuation
    *  snapshots it and strands when it moved. Bumped by every action a USER reaches that
    *  changes what is selected or where they are, overlay screens included (their opens
@@ -462,13 +520,22 @@ interface UiState {
     repoName: string;
     ref: string;
     section: PrSection | null;
+    /** Keep the Back/Forward history when this landing changes the repository, or the
+     *  lens of the same repository: it starts a new segment instead of starting over.
+     *  A landing that changes neither records as an unflagged one. The departing stop
+     *  is read at the landing. From the repo view it takes its selection as it was
+     *  before `beforeSelect`, and its anchor from the current tab's provider, read once
+     *  during the landing set; from an overlay it is the stored entry whole, selection
+     *  and anchor included, and no provider is read. */
+    carryHistory?: boolean;
     /** Review to scroll to once the PR's details land; omitted/null = none. */
     reviewId?: string | null;
-    /** Store-external state this navigation depends on (the caller's repo-lens
-     *  write), run inside the SAME view-transition callback as the selection.
-     *  Written outside it, it would land a render early — with View Transitions
-     *  the callback runs in a later task, crossfaded or not — pairing the new lens
-     *  with the old PR number and fetching a pair the user never selected. A
+    /** Store-external state this navigation depends on, run inside the SAME
+     *  view-transition callback as the selection, and only when the landing
+     *  applies: a caller's repo-lens write, or the board's opener ref that the
+     *  history's anchor read takes. With View Transitions the callback runs in a
+     *  later task, crossfaded or not, so a lens write made outside it would pair
+     *  the new lens with the old PR number and fetch a pair never selected. A
      *  {@link UiState.noteUserInteraction} it makes is dropped: this navigation's
      *  request-time bump covers it, and a late one would retire a newer action. */
     beforeSelect?: () => void;
@@ -495,6 +562,8 @@ interface UiState {
     repoPath: string;
     repoName: string;
     number: number;
+    /** Keep the history across this landing; openPr's field of the same name carries the contract. */
+    carryHistory?: boolean;
     /** Store-external state this navigation depends on, run inside the SAME
      *  view-transition callback as the selection (openPr's field of the same
      *  name carries the full rationale). */
@@ -508,6 +577,8 @@ interface UiState {
     repoPath: string;
     repoName: string;
     runId: number;
+    /** Keep the history across this landing; openPr's field of the same name carries the contract. */
+    carryHistory?: boolean;
     /** Deferred-apply re-check; openPr's field of the same name carries the contract. */
     stillValid?: (epochAtRequest: number) => boolean;
     /** Landing side effect; openPr's field of the same name carries the contract. */
@@ -517,6 +588,8 @@ interface UiState {
   openAgentTab: (target: {
     repoPath: string;
     repoName: string;
+    /** Keep the history across this landing; openPr's field of the same name carries the contract. */
+    carryHistory?: boolean;
     /** Deferred-apply re-check; openPr's field of the same name carries the contract. */
     stillValid?: (epochAtRequest: number) => boolean;
     /** Landing side effect; openPr's field of the same name carries the contract. */
@@ -529,6 +602,8 @@ interface UiState {
     repoPath: string;
     repoName: string;
     tab?: RepoTab;
+    /** Keep the history across this landing; openPr's field of the same name carries the contract. */
+    carryHistory?: boolean;
     /** Deferred-apply re-check; openPr's field of the same name carries the contract. */
     stillValid?: (epochAtRequest: number) => boolean;
     /** Landing side effect; openPr's field of the same name carries the contract. */
@@ -539,8 +614,9 @@ interface UiState {
    *  transition sets elsewhere. Pass the full 40-char hash; CommitDetailView fetches by
    *  hash, so any reachable commit resolves even if history hasn't paged that far. */
   openCommit: (hash: string) => void;
-  openSettings: (target?: SettingsTarget) => void;
+  openSettings: (target?: SettingsTarget, anchor?: SettingsAnchor) => void;
   clearSettingsTarget: () => void;
+  clearSettingsAnchor: () => void;
   /** Navigate to Settings → MCP servers and open the registry browser, atomically. */
   openMcpBrowse: () => void;
   setMcpBrowseOpen: (open: boolean) => void;
@@ -637,6 +713,13 @@ interface UiState {
    *  undo removed it), not because the user chose to. A prune, so it never bumps
    *  {@link UiState.interactionEpoch}: a pending amend landing must not strand. */
   clearSelectedCommit: () => void;
+  /** Move the History selection onto a rewrite's new commit after its await lands (the
+   *  edit-dates continuation). A landing, not a user action, so it never bumps
+   *  {@link UiState.interactionEpoch}: a late bump would retire a newer action's continuation. */
+  landSelectedCommit: (hash: string) => void;
+  /** Publish {@link UiState.historyDatesHold}. Written from an effect, so it
+   *  never bumps {@link UiState.interactionEpoch}. */
+  setHistoryDatesHold: (hold: HistoryDatesHold | null) => void;
   selectCompareCommit: (hash: string | null) => void;
   setCommitDraft: (title: string, body: string) => void;
   setCommitTitle: (title: string) => void;
@@ -676,6 +759,29 @@ interface UiState {
     fromBranch: string,
     toBranch: string,
   ) => void;
+  /** One step through {@link UiState.navHistory}. Inside the current segment: one set
+   *  that bumps the epoch once. Into another segment: a navigation bumped at the press,
+   *  held for another repository on its warm-up and `opts.validate`, and landed with the
+   *  segment's lens applied ahead of one set. A target the check answers "gone" or
+   *  "refused" instead loses every stop of its repository, with `opts.onDead` called
+   *  once; one it answers "unknown" keeps them all, sets nothing and calls
+   *  `opts.onUnchecked` once. An empty direction, or any view but the repo, performs
+   *  no set at all. */
+  goBack: (opts?: NavRestoreOptions) => void;
+  goForward: (opts?: NavRestoreOptions) => void;
+  /** Marks the NEXT ui-store change as a link hop; call it on the line immediately
+   *  before the select it describes. The mark dies with its task. The selecting
+   *  navigators (openPr, openIssue, openRun, openCommit) mark their own landing, and a
+   *  tab-only one needs no mark since a tab change always pushes, so a caller never
+   *  marks before a navigator. */
+  markLinkHop: () => void;
+  /** Brings the current segment's lens stamp in step with the live lens of `repoPath`,
+   *  re-seeding the current segment alone at the current location on a mismatch. Never
+   *  bumps the epoch. */
+  syncNavLens: (repoPath: string, lens: RemoteLens) => void;
+  /** Records which tabs do not render and prunes their entries. Never bumps. */
+  setNavHiddenTabs: (tabs: readonly RepoTab[]) => void;
+  clearBoardReturn: () => void;
 }
 
 /** Starts the repo-shell warm-up for `root` and claims the open;
@@ -687,12 +793,19 @@ export type RepoShellWarmup = (root: string) => {
 
 // Injected rather than imported: the warm-up and the open claims live in
 // src/features/repository, and src/lib never imports from src/features.
-let repoShellWarmup: RepoShellWarmup | null = null;
+let repoShellWarmup: { warm: RepoShellWarmup } | null = null;
 
 /** Installs the warm-up every cross-repo landing holds on. Replaces any earlier
- *  one, so a module re-evaluated by HMR re-registers cleanly. */
-export function registerRepoShellWarmup(fn: RepoShellWarmup): void {
-  repoShellWarmup = fn;
+ *  one, so a module re-evaluated by HMR re-registers cleanly. Returns its
+ *  unregister, which clears only while this registration is still the current
+ *  one (each call is its own registration, even for the same `fn`) and never
+ *  restores an earlier provider (that one may have been disposed). */
+export function registerRepoShellWarmup(fn: RepoShellWarmup): () => void {
+  const registration = { warm: fn };
+  repoShellWarmup = registration;
+  return () => {
+    if (repoShellWarmup === registration) repoShellWarmup = null;
+  };
 }
 
 /** The registered warm-up for `root`, or null before registration —
@@ -700,7 +813,7 @@ export function registerRepoShellWarmup(fn: RepoShellWarmup): void {
 export function claimWarmRepoShell(
   root: string,
 ): ReturnType<RepoShellWarmup> | null {
-  return repoShellWarmup ? repoShellWarmup(root) : null;
+  return repoShellWarmup ? repoShellWarmup.warm(root) : null;
 }
 
 export const useUiStore = create<UiState>()((set, get) => {
@@ -786,7 +899,26 @@ export const useUiStore = create<UiState>()((set, get) => {
   // covered, and landing it now would retire a newer action claimed before the
   // callback ran, such as a pending repo open.
   let inBeforeSelect = false;
+
+  // The departing stop a landing reports: the state, and the open repository's lens by
+  // the registered reader, both read before `beforeSelect` runs (it may clear the
+  // selection and flip the lens the departing segment was under).
+  type Departure = { state: UiState; lensFrom: RemoteLens | null };
+  const departureNow = (): Departure => {
+    const state = get();
+    return {
+      state,
+      lensFrom: state.repoPath === null ? null : readNavLens(state.repoPath),
+    };
+  };
+  // Published by every runBeforeSelect at entry and again on exit, so a navigator
+  // reading it on the line after its run gets its own run's record, nested runs
+  // included.
+  let beforeSelectDeparture: Departure | null = null;
+
   const runBeforeSelect = (beforeSelect: (() => void) | undefined) => {
+    const departure = departureNow();
+    beforeSelectDeparture = departure;
     if (!beforeSelect) return;
     // Restored, not cleared: a navigator applied synchronously from inside a
     // `beforeSelect` (reduced motion, no API) must not end the outer run early.
@@ -796,13 +928,181 @@ export const useUiStore = create<UiState>()((set, get) => {
       beforeSelect();
     } finally {
       inBeforeSelect = outer;
+      beforeSelectDeparture = departure;
     }
+  };
+
+  // Reports the landing set that follows; call it immediately before that set, since
+  // any store write in between would spend it. Every `openPr` and `openIssue` landing
+  // reports, since its `beforeSelect` may clear the departing selection; `carryHistory`
+  // alone opts a landing into `recordNavigation`'s rule C.
+  const armCarryTo = (
+    repoPath: string,
+    departure: Departure | null,
+    keepsHistory: boolean,
+  ) => {
+    if (departure === null) return;
+    armCarry({
+      keepsHistory,
+      lensFrom: departure.lensFrom,
+      lens: readNavLens(repoPath),
+      live: departure.state,
+    });
+  };
+
+  // Whether a cross-segment restore still stands, at its settle and again at its
+  // landing: the press's epoch unmoved (any navigation or selection since bumped it),
+  // the repo view, and the step from the live history still crossing into `repoPath`
+  // (a non-bumping prune or lens re-seed can move or remove the target meanwhile).
+  const restoreIsCurrent = (
+    epoch: number,
+    delta: -1 | 1,
+    repoPath: string,
+  ): boolean => {
+    const s = get();
+    if (s.view !== "repo" || s.interactionEpoch !== epoch) return false;
+    const target = restoreTarget(s, delta);
+    return target?.kind === "segment" && target.repoPath === repoPath;
+  };
+
+  // A step inside the current segment is one plain set: it stays in the repository and
+  // lens already shown. A step into another segment bumps at the press and lands with
+  // that segment's recorded lens applied first. Into the same repository under the
+  // other lens it lands with no hold; into another repository it also claims the
+  // warm-up at the press and holds on the warm-up and validation, and a press made
+  // during that hold replaces the pending one. At the settle an "unknown" check sets
+  // nothing, and "gone" and "refused" share one non-bumping drop of the repository's
+  // stops; only "open" lands. No Settings re-check: opening Settings bumps the epoch,
+  // which retires it. The view is tested by comparison so no view key is spelled here
+  // (the leave-guard scan fails a view write outside the store's members).
+  const restoreNav = (delta: -1 | 1, opts?: NavRestoreOptions) => {
+    const s = get();
+    if (s.view !== "repo") return;
+    const target = restoreTarget(s, delta);
+    if (target === null) return;
+    if (target.kind === "entry") {
+      const step = restoreStep(s, delta, readNavAnchor);
+      if (step === null) return;
+      const epoch = s.interactionEpoch + 1;
+      set({
+        ...step.patch,
+        navHistory: step.navHistory,
+        interactionEpoch: epoch,
+        boardReturn: step.anchor ? { anchor: step.anchor, epoch } : null,
+      });
+      return;
+    }
+    const dest: NavSegmentTarget = {
+      repoPath: target.repoPath,
+      repoName: target.repoName,
+      lens: target.lens,
+    };
+    const epochAtRequest = bumpEpochNow();
+    // The departing entry and the anchor are read from live state here, at the
+    // landing: they describe the stop being left, whatever happened during the hold.
+    const land = () =>
+      startViewTransition(
+        () => {
+          if (!restoreIsCurrent(epochAtRequest, delta, dest.repoPath)) return;
+          const step = restoreStep(get(), delta, readNavAnchor);
+          const crossing = step?.crossing;
+          if (!step || crossing?.repoPath !== dest.repoPath) return;
+          const { lens } = crossing;
+          // A lens whose remote is known gone is not applied, and the remote item
+          // minted under it is dropped, as a lens flip drops it: its number would
+          // resolve against the other repository.
+          const lensGone =
+            lens !== null && opts?.lensGone?.(crossing.repoPath, lens) === true;
+          // Inside the landing, before its set, so no commit sees the restored
+          // selection under the lens it was not recorded in.
+          const applyLens = opts?.applyLens;
+          if (lens !== null && applyLens && !lensGone)
+            runBeforeSelect(() => applyLens(crossing.repoPath, lens));
+          const patch = {
+            repoPath: crossing.repoPath,
+            repoName: crossing.repoName,
+            ...(get().repoPath !== crossing.repoPath ? CROSS_REPO_RESET : {}),
+            ...step.patch,
+            ...(lensGone && step.patch.selectedPr?.kind === "remote"
+              ? { selectedPr: null, pendingPrAlign: false }
+              : {}),
+            ...(lensGone && step.patch.selectedIssue?.kind === "remote"
+              ? { selectedIssue: null }
+              : {}),
+          };
+          // The landed segment's other stops hold numbers minted under the gone lens,
+          // so it is re-seeded as "origin" in this set, as the lens sync would later:
+          // an in-segment step must never restore one. Its anchor names a project of
+          // the gone lens's catalog, so no board return is armed.
+          const reseed = lensGone
+            ? syncLens(
+                { ...get(), ...patch, navHistory: step.navHistory },
+                "origin",
+              )
+            : null;
+          set({
+            ...patch,
+            navHistory: reseed ? reseed.navHistory : step.navHistory,
+            boardReturn:
+              reseed?.reseeded || !step.anchor
+                ? null
+                : { anchor: step.anchor, epoch: epochAtRequest },
+          });
+        },
+        { animate: false },
+      );
+    if (dest.repoPath === s.repoPath) {
+      land();
+      return;
+    }
+    // The claim reads the epoch, so it follows the bump; validation runs beside the
+    // warm-up, never after it.
+    const warm = claimWarmRepoShell(dest.repoPath);
+    let check: NavTargetCheck = "open";
+    const validating = opts?.validate?.(dest).then((answer) => {
+      check = answer;
+    });
+    if (!warm && !validating) {
+      land();
+      return;
+    }
+    holdNavigation(
+      {
+        settled: Promise.all([warm?.settled, validating]),
+        stillCurrent: () => warm?.stillCurrent() ?? true,
+      },
+      () => {
+        if (!restoreIsCurrent(epochAtRequest, delta, dest.repoPath)) return;
+        if (check === "unknown") {
+          // A check that could not tell keeps every stop, so the same press can
+          // be tried again; no set at all.
+          opts?.onUnchecked?.(dest, delta);
+          return;
+        }
+        if (check !== "open") {
+          // Never bumps: the user stays put, and the next press resolves against
+          // the pruned history.
+          const { navHistory, navHiddenTabs } = get();
+          set({
+            navHistory: dropRepository(
+              navHistory,
+              dest.repoPath,
+              navHiddenTabs,
+            ),
+          });
+          opts?.onDead?.(dest, delta, check);
+          return;
+        }
+        land();
+      },
+    );
   };
 
   return {
     view: "welcome",
     previousView: "welcome",
     settingsTarget: null,
+    settingsAnchor: null,
     mcpBrowseOpen: false,
     activityOpen: false,
     reconnectTarget: null,
@@ -830,6 +1130,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     selectedTodo: null,
     selectedFile: null,
     selectedCommitHash: null,
+    historyDatesHold: null,
     compareCommitHash: null,
     commitTitle: "",
     commitBody: "",
@@ -841,6 +1142,9 @@ export const useUiStore = create<UiState>()((set, get) => {
     commitDrafts: {},
     activeDraftKey: null,
     draftKeyRemaps: {},
+    navHistory: EMPTY_NAV_HISTORY,
+    navHiddenTabs: [],
+    boardReturn: null,
     interactionEpoch: 0,
     settingsLeaveGuard: null,
     setSettingsLeaveGuard: (guard) => set({ settingsLeaveGuard: guard }),
@@ -900,7 +1204,11 @@ export const useUiStore = create<UiState>()((set, get) => {
           // observer's result synchronously, so the flush below renders the
           // caller's write and this selection in one pass.
           runBeforeSelect(target.beforeSelect);
+          const departure = beforeSelectDeparture;
           const switchingRepo = get().repoPath !== target.repoPath;
+          // After `beforeSelect`, which can write the store and would spend the marks.
+          armLinkHop();
+          armCarryTo(target.repoPath, departure, target.carryHistory === true);
           set({
             view: "repo",
             previousView: "repo",
@@ -955,7 +1263,10 @@ export const useUiStore = create<UiState>()((set, get) => {
         startViewTransition(() => {
           if (target.stillValid?.(epochAtRequest) === false) return;
           runBeforeSelect(target.beforeSelect);
+          const departure = beforeSelectDeparture;
           const switchingRepo = get().repoPath !== target.repoPath;
+          armLinkHop();
+          armCarryTo(target.repoPath, departure, target.carryHistory === true);
           set({
             view: "repo",
             previousView: "repo",
@@ -991,7 +1302,10 @@ export const useUiStore = create<UiState>()((set, get) => {
       const land = () =>
         startViewTransition(() => {
           if (target.stillValid?.(epochAtRequest) === false) return;
+          const departure = departureNow();
           const switchingRepo = get().repoPath !== target.repoPath;
+          armLinkHop();
+          if (target.carryHistory) armCarryTo(target.repoPath, departure, true);
           set({
             view: "repo",
             previousView: "repo",
@@ -1026,7 +1340,9 @@ export const useUiStore = create<UiState>()((set, get) => {
       const land = () =>
         startViewTransition(() => {
           if (target.stillValid?.(epochAtRequest) === false) return;
+          const departure = departureNow();
           const switchingRepo = get().repoPath !== target.repoPath;
+          if (target.carryHistory) armCarryTo(target.repoPath, departure, true);
           set({
             view: "repo",
             previousView: "repo",
@@ -1059,7 +1375,9 @@ export const useUiStore = create<UiState>()((set, get) => {
       const land = () =>
         startViewTransition(() => {
           if (target.stillValid?.(epochAtRequest) === false) return;
+          const departure = departureNow();
           const switchingRepo = get().repoPath !== target.repoPath;
+          if (target.carryHistory) armCarryTo(target.repoPath, departure, true);
           set({
             view: "repo",
             previousView: "repo",
@@ -1087,12 +1405,14 @@ export const useUiStore = create<UiState>()((set, get) => {
     },
     setRepoTab: (tab) =>
       set((s) => ({ repoTab: tab, interactionEpoch: s.interactionEpoch + 1 })),
-    openCommit: (hash) =>
+    openCommit: (hash) => {
+      armLinkHop();
       set((s) => ({
         repoTab: "history",
         selectedCommitHash: hash,
         interactionEpoch: s.interactionEpoch + 1,
-      })),
+      }));
+    },
     // Atomic (a follow-up set() would be clobbered); rationale in the compareCommitHash doc.
     setCompareBranch: (branch) =>
       set((s) => ({
@@ -1184,23 +1504,29 @@ export const useUiStore = create<UiState>()((set, get) => {
         interactionEpoch: s.interactionEpoch + 1,
       })),
     clearSelectedCommit: () => set({ selectedCommitHash: null }),
+    landSelectedCommit: (hash) => set({ selectedCommitHash: hash }),
+    setHistoryDatesHold: (hold) => {
+      if (get().historyDatesHold !== hold) set({ historyDatesHold: hold });
+    },
     selectCompareCommit: (hash) =>
       set((s) => ({
         compareCommitHash: hash,
         interactionEpoch: s.interactionEpoch + 1,
       })),
-    openSettings: (target) => {
+    openSettings: (target, anchor) => {
       bumpEpochNow();
       startViewTransition(() => {
         const { view } = get();
         set({
           view: "settings",
           settingsTarget: target ?? null,
+          settingsAnchor: anchor ?? null,
           previousView: isOverlayView(view) ? get().previousView : view,
         });
       });
     },
     clearSettingsTarget: () => set({ settingsTarget: null }),
+    clearSettingsAnchor: () => set({ settingsAnchor: null }),
     // One atomic update (inside the view transition) so the browse flag isn't
     // clobbered by the deferred set the transition schedules.
     openMcpBrowse: () => {
@@ -1210,6 +1536,7 @@ export const useUiStore = create<UiState>()((set, get) => {
         set({
           view: "settings",
           settingsTarget: "mcp-servers",
+          settingsAnchor: null,
           mcpBrowseOpen: true,
           previousView: isOverlayView(view) ? get().previousView : view,
         });
@@ -1440,5 +1767,46 @@ export const useUiStore = create<UiState>()((set, get) => {
         }
         return result;
       }),
+    goBack: (opts) => restoreNav(-1, opts),
+    goForward: (opts) => restoreNav(1, opts),
+    markLinkHop: () => armLinkHop(),
+    syncNavLens: (repoPath, lens) => {
+      const s = get();
+      // A lens read for another repository says nothing about this history.
+      if (s.view !== "repo" || s.repoPath === null) return;
+      if (s.repoPath !== repoPath) return;
+      const { navHistory, reseeded } = syncLens(s, lens);
+      if (navHistory === s.navHistory) return;
+      // A re-seed drops the board entry a pending return was armed from.
+      if (reseeded) set({ navHistory, boardReturn: null });
+      else set({ navHistory });
+    },
+    setNavHiddenTabs: (tabs) => {
+      const { navHiddenTabs, navHistory } = get();
+      const next = new Set(tabs);
+      const same =
+        next.size === new Set(navHiddenTabs).size &&
+        navHiddenTabs.every((tab) => next.has(tab));
+      if (same) return;
+      set({
+        navHiddenTabs: tabs,
+        navHistory: pruneHiddenTabs(navHistory, tabs),
+      });
+    },
+    clearBoardReturn: () => set({ boardReturn: null }),
   };
+});
+
+// The Back/Forward recorder: the one observer of committed location changes, since the
+// navigators apply in a later task and many writers move the location. Registered here,
+// ahead of every other module's subscriber. Its own write re-enters it, and that pass
+// records nothing, since the history itself moved. The write re-runs every listener, so
+// each later one is called twice per recorded change (nested, then the outer pass): a
+// listener registered after it must react to a field change, never to the call itself.
+// The outer pass reads the live state, so `navHistory` itself reads as changed in both.
+useUiStore.subscribe((next, prev) => {
+  const hop = takeLinkHop();
+  const carry = takeCarry();
+  const navHistory = recordNavigation(next, prev, hop, readNavAnchor, carry);
+  if (navHistory !== next.navHistory) useUiStore.setState({ navHistory });
 });

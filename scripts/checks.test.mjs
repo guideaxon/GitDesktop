@@ -16,6 +16,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -75,6 +76,7 @@ import {
   parsePackageVersions,
   SINGLETONS,
 } from "./check-lockfile-dedupe.mjs";
+import { NEEDS_ENV, needsVerdict } from "./check-needs-success.mjs";
 import {
   cardRefOf,
   frontmatterOf,
@@ -91,27 +93,43 @@ import {
   verdict as reusedViewVerdict,
 } from "./check-reused-view-pending.mjs";
 import {
+  bindingInitializer,
+  braceBody,
   checkBareBranchRevs,
   checkCompareEndpoints,
   checkDiffExternalDrivers,
   checkGhExitAbsence,
+  checkLocalBranchDeletes,
   checkMergeIgnoredGuard,
   checkRefspecTemplates,
   checkSecretArgv,
   checkShortRefNames,
   checkStderrOnlyGitError,
   checkSyncCommands,
+  checkTestHangGuard,
   checkTestMarkerBranches,
+  decodeRustSource,
   enclosingFn,
+  fnAttributes,
   GH_EXIT_ABSENCE_ALLOWLIST,
   ghExitAbsenceScope,
+  gitRunnerDeclarations,
   lexRust,
+  LOCAL_BRANCH_DELETE_ALLOWLIST,
   MERGE_GUARD_ALLOWLIST,
   MERGE_GUARD_NOTE,
+  PLAIN_GIT_RUNNERS,
+  reportEmptyBranchDeleteScope,
   reportEmptyGhScope,
+  reportEmptyHangGuardScope,
   splitStaleEntries,
   staleAllowlistEntries,
+  tallyHits,
+  TEST_HANG_GUARD_ALLOWLIST,
+  TEST_HANG_GUARD_NOTE,
   TEST_MARKER_ALLOWLIST,
+  testAttrsOutsideTestCode,
+  UNGUARDED_GIT_RUNNERS,
 } from "./check-rust-invariants.mjs";
 import {
   diffTrees,
@@ -239,6 +257,77 @@ test("changelog-fragment: invalid inputs fail closed", () => {
   }
 });
 
+// ---------------------------------------------------------- check-needs-success
+
+const needsJson = (results) =>
+  JSON.stringify(
+    Object.fromEntries(
+      Object.entries(results).map(([name, result]) => [
+        name,
+        { result, outputs: {} },
+      ]),
+    ),
+  );
+
+for (const [name, raw, ok] of [
+  ["all success", needsJson({ checks: "success", vitest: "success" }), true],
+  ["one failure", needsJson({ checks: "success", vitest: "failure" }), false],
+  [
+    "one cancelled",
+    needsJson({ checks: "cancelled", vitest: "success" }),
+    false,
+  ],
+  ["one skipped", needsJson({ checks: "success", vitest: "skipped" }), false],
+  // A matrix need reports one aggregate result for all its legs.
+  ["matrix aggregate failure", needsJson({ vitest: "failure" }), false],
+  ["empty object", "{}", false],
+  ["missing env", undefined, false],
+  ["empty string", "", false],
+  ["whitespace only", "  \n", false],
+  ["malformed JSON", "{checks:", false],
+  ["JSON array", "[]", false],
+  ["JSON null", "null", false],
+  ["JSON string", '"success"', false],
+  ["need missing result", '{"checks":{"result":"success"},"vitest":{}}', false],
+  ["need with non-string result", '{"checks":{"result":true}}', false],
+  ["need that is null", '{"checks":null}', false],
+]) {
+  test(`needs-success: ${name}`, () => {
+    const verdict = needsVerdict(raw);
+    assert.equal(verdict.ok, ok);
+    assert.ok(verdict.lines.length > 0);
+  });
+}
+
+test("needs-success: prints each need's result", () => {
+  const { lines } = needsVerdict(
+    needsJson({ checks: "success", vitest: "cancelled" }),
+  );
+  assert.deepEqual(lines, ["checks=success", "vitest=cancelled"]);
+});
+
+test("needs-success: the CLI exits by the verdict and reads only its env var", () => {
+  const gate = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    "check-needs-success.mjs",
+  );
+  const run = (value) => {
+    const env = { ...process.env };
+    delete env[NEEDS_ENV];
+    if (value !== undefined) env[NEEDS_ENV] = value;
+    try {
+      execFileSync(process.execPath, [gate], { env, stdio: "pipe" });
+      return 0;
+    } catch (err) {
+      return err.status;
+    }
+  };
+  assert.equal(run(needsJson({ checks: "success", vitest: "success" })), 0);
+  assert.equal(run(needsJson({ checks: "success", vitest: "failure" })), 1);
+  assert.equal(run(undefined), 1);
+  assert.equal(run("not json"), 1);
+});
+
 // ------------------------------------------------------- check-banned-patterns
 
 /** The named check's scanner, applied to a fixture source string. */
@@ -266,7 +355,11 @@ const binaryMarker = scanner("binary-marker-single-source");
 const nullFallback = scanner("null-suspense-fallback");
 const preparingSlotHide = scanner("preparing-slot-hide");
 const bareGroupLabel = scanner("bare-group-label");
+const unnamedRadioGroup = scanner("unnamed-radio-group");
 const unguardedDispatcher = scanner("unguarded-binding-dispatcher");
+const looseSubmitChord = scanner("loose-submit-chord");
+const rawDefaultBinding = scanner("raw-default-binding-read");
+const chordedArrow = scanner("chorded-arrow-handler");
 const titledDisabledTrigger = scanner("titled-disabled-trigger");
 const titledBadge = scanner("titled-badge");
 const ungatedProducer = scanner("ungated-notification-producer");
@@ -1193,6 +1286,130 @@ test("generate-held-while-submitting sees every real form-hosted chord", () => {
     hosts.length >= 10,
     `expected at least 10 form-hosted chords held on submit, saw ${hosts.length}`,
   );
+});
+
+const draftCreateHold = scanner("draft-create-hold");
+
+/** A create dialog with all four member markers, one per line. */
+function draftHoldFixture({
+  form = "  const form = useAppForm({ onSubmit: async () => create() });",
+  seed = "  useSeedOnOpen(open, seedOnOpen);",
+  reset = "  const seedOnOpen = () => form.reset();",
+  create = "  const create = () => createIssue.mutateAsync(vars);",
+  hook = "",
+} = {}) {
+  return [
+    "export function CreateThingDialog({ open }) {",
+    form,
+    seed,
+    reset,
+    create,
+    hook,
+    "  return null;",
+    "}",
+  ].join("\n");
+}
+
+test("draft-create-hold reports a member without the hook at its useAppForm line", () => {
+  assert.deepEqual(draftCreateHold(draftHoldFixture()), [2]);
+  assert.deepEqual(
+    draftCreateHold(
+      draftHoldFixture({ hook: "  const hold = useDraftCreateHold(form);" }),
+    ),
+    [],
+  );
+});
+
+test("draft-create-hold needs every one of the four markers", () => {
+  for (const missing of ["form", "seed", "reset", "create"]) {
+    assert.deepEqual(
+      draftCreateHold(draftHoldFixture({ [missing]: "  const x = 1;" })),
+      [],
+      `a file without its ${missing} marker is no member`,
+    );
+  }
+});
+
+test("draft-create-hold counts a reset on any receiver ending in orm", () => {
+  assert.deepEqual(
+    draftCreateHold(
+      draftHoldFixture({
+        reset: "  const seedOnOpen = () => createForm.reset();",
+      }),
+    ),
+    [2],
+  );
+});
+
+test("draft-create-hold reads markers in code only, never in comments or strings", () => {
+  const inComments = draftHoldFixture({
+    form: "  // const form = useAppForm({});",
+    seed: "  /* useSeedOnOpen(open, seedOnOpen); */",
+    reset: "  // form.reset();",
+    create: "  // createIssue.mutateAsync(vars);",
+  });
+  assert.deepEqual(draftCreateHold(inComments), []);
+  const inStrings = draftHoldFixture({
+    form: '  const a = "useAppForm(";',
+    seed: "  const b = 'useSeedOnOpen(';",
+    reset: "  const c = `form.reset(`;",
+    create: '  const d = "mutateAsync(";',
+  });
+  assert.deepEqual(draftCreateHold(inStrings), []);
+});
+
+test("draft-create-hold takes no hook call spelled in a comment or a string", () => {
+  assert.deepEqual(
+    draftCreateHold(
+      draftHoldFixture({ hook: "  // const hold = useDraftCreateHold(form);" }),
+    ),
+    [2],
+  );
+  assert.deepEqual(
+    draftCreateHold(
+      draftHoldFixture({ hook: '  const note = "useDraftCreateHold(form)";' }),
+    ),
+    [2],
+  );
+});
+
+test("draft-create-hold refuses a source the mask cannot lex", () => {
+  assert.throws(
+    () =>
+      draftCreateHold(
+        draftHoldFixture({ hook: "  const broken = `unterminated ${ x;" }),
+      ),
+    /draft-create-hold: cannot lex/,
+  );
+});
+
+test("draft-create-hold sees exactly its real members", () => {
+  // A rename of the hook or a marker, or a new member, fails here instead of
+  // leaving the check scanning nothing.
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const check = CHECKS.find((c) => c.name === "draft-create-hold");
+  const adopters = [
+    "src/features/discussions/CreateDiscussionDialog.tsx",
+    "src/features/issues/CreateIssueDialog.tsx",
+    "src/features/issues/CreateLocalIssueDialog.tsx",
+    "src/features/pulls/CreateLocalPrDialog.tsx",
+    "src/features/tags/CreateReleaseDialog.tsx",
+  ];
+  const withoutHook = (source) =>
+    source.replace(/\buseDraftCreateHold\s*\(/g, "useOtherHook(");
+  const members = readdirSync(join(root, "src"), { recursive: true })
+    .map((entry) => `src/${String(entry).split("\\").join("/")}`)
+    .filter(check.appliesTo)
+    .filter((file) => {
+      const source = readFileSync(join(root, file), "utf8");
+      return check.scan(view(withoutHook(source)), file).length > 0;
+    })
+    .sort();
+  assert.deepEqual(members, [...adopters, ...check.allowlist].sort());
+  for (const file of adopters) {
+    const source = readFileSync(join(root, file), "utf8");
+    assert.deepEqual(check.scan(view(source), file), [], file);
+  }
 });
 
 test("lone-activity-boundary flags a JSX Activity in either spelling", () => {
@@ -2680,6 +2897,67 @@ test("bare-group-label allowlists whole files, and exempts vendored ui", () => {
   ]);
 });
 
+test("unnamed-radio-group flags a RadioGroup with neither aria name", () => {
+  for (const source of [
+    "<RadioGroup value={v} onValueChange={setV}>",
+    '<RadioGroup className="flex gap-2">',
+    // A split open tag, and a handler's arrow ahead of where a name would be.
+    "<RadioGroup\n  value={v}\n  onValueChange={(next) => setV(next)}\n>",
+    // A title or a visible caption beside it names nothing.
+    '<RadioGroup title="Merge method" value={v}>',
+    "<RadioGroup />",
+    // A longer attribute ending in the name is not the name.
+    '<RadioGroup data-aria-label="Merge method">',
+    // Blank names name nothing.
+    '<RadioGroup aria-label="">',
+    "<RadioGroup aria-label={undefined}>",
+    "<RadioGroup aria-labelledby={null}>",
+    '<RadioGroup aria-label={""}>',
+    "<RadioGroup aria-label={``}>",
+    // The last spelling of a repeated attribute wins.
+    '<RadioGroup aria-label="Merge method" aria-label="">',
+    // A spread may carry a blank name over one spelled before it.
+    '<RadioGroup aria-label="Merge method" {...groupProps}>',
+    "<RadioGroup {...groupProps}>",
+    // A value the walk can't finish reading fails closed.
+    '<RadioGroup aria-label="Merge method>',
+    // A renamed import or a member tag hides the group from the tag scan.
+    'import { Radio, RadioGroup as ChoiceGroup } from "@/components/ui/radio-group";',
+    'export { RadioGroup as ChoiceGroup } from "@/components/ui/radio-group";',
+    '<UI.RadioGroup aria-label="Merge method">',
+  ])
+    assert.deepEqual(unnamedRadioGroup(source), [1], `should flag ${source}`);
+});
+
+test("unnamed-radio-group leaves named groups and other tags alone", () => {
+  for (const source of [
+    "<RadioGroup aria-labelledby={displayId} value={v}>",
+    '<RadioGroup aria-label="Merge method">',
+    // A name after a handler's arrow still counts.
+    "<RadioGroup\n  onValueChange={(next) => setV(next)}\n  aria-labelledby={id}\n>",
+    // A `>` inside a value is read through.
+    '<RadioGroup onValueChange={(v) => v > 1 && set(v)} aria-label="X">',
+    "<RadioGroup aria-label={`${n} > 0`}>",
+    '<RadioGroup aria-label={open ? "Open" : "Closed"}>',
+    // A name after a spread overrides whatever the spread carries.
+    '<RadioGroup {...groupProps} aria-label="Merge method">',
+    // A JSX comment inside the tag strips to an empty pair.
+    "<RadioGroup {/* named below */} aria-label={ariaLabel}>",
+    'import { Radio, RadioGroup } from "@/components/ui/radio-group";',
+    // Items and other components sharing the prefix are not the group.
+    '<RadioGroupItem value="a" />',
+    "<RadioGroupPrimitive.Root />",
+  ])
+    assert.deepEqual(unnamedRadioGroup(source), [], `should ignore ${source}`);
+  assert.deepEqual(
+    unnamedRadioGroup("// a bare `<RadioGroup>` announces no name"),
+    [],
+  );
+  const check = CHECKS.find((c) => c.name === "unnamed-radio-group");
+  assert.equal(check.appliesTo("src/components/ui/radio-group.tsx"), false);
+  assert.equal(check.appliesTo("src/features/diff/DiffSurface.tsx"), true);
+});
+
 test("unguarded-binding-dispatcher flags a swallowing dispatch with no guard", () => {
   // The shape the class fix closed: a second listener matching the live event
   // against a user binding and swallowing the key, with no editable guard.
@@ -2764,6 +3042,152 @@ test("unguarded-binding-dispatcher flags a HALF-guarded dispatcher", () => {
   assert.deepEqual(unguardedDispatcher(targetsOnly), [4]);
 });
 
+test("unguarded-binding-dispatcher skips a direct string-literal compare only", () => {
+  // A hardcoded chord tested in place is no user binding, in either operand
+  // order, quote style or equality form.
+  for (const line of [
+    'if (eventToBinding(e) === "mod+enter") e.preventDefault();',
+    "if ('mod+enter' == eventToBinding(e)) e.preventDefault();",
+    'if (eventToBinding(e) !== "mod+enter") return; e.preventDefault();',
+  ])
+    assert.deepEqual(unguardedDispatcher(line), [], line);
+  // One literal compare beside a variable compare still dispatches a binding.
+  const mixed = [
+    "function onKeyDown(e) {",
+    '  if (eventToBinding(e) === "mod+enter") e.preventDefault();',
+    "  if (eventToBinding(e) === binding) e.preventDefault();",
+    "}",
+  ].join("\n");
+  assert.deepEqual(unguardedDispatcher(mixed), [3]);
+  // A stored result loses the literal at the call; so does a lookup.
+  const stored = [
+    "function onKeyDown(e) {",
+    "  const b = eventToBinding(e);",
+    '  if (b === "mod+enter") e.preventDefault();',
+    "}",
+  ].join("\n");
+  assert.deepEqual(unguardedDispatcher(stored), [2]);
+  assert.deepEqual(
+    unguardedDispatcher(
+      "if (CHORDS.has(eventToBinding(e) ?? '')) e.preventDefault();",
+    ),
+    [1],
+  );
+});
+
+test("unguarded-binding-dispatcher skips a literal only when it is the whole operand", () => {
+  // A literal joined to more builds a chord at runtime, on either side; a
+  // literal compare beside a variable compare on one line still dispatches.
+  for (const line of [
+    'if (eventToBinding(e) === "mod+" + key) e.preventDefault();',
+    'if (prefix + "enter" === eventToBinding(e)) e.preventDefault();',
+    'if (eventToBinding(e) === "a" || eventToBinding(e) === binding) e.preventDefault();',
+  ])
+    assert.deepEqual(unguardedDispatcher(line), [1], line);
+  // A bounded literal, at each boundary the rule names.
+  for (const line of [
+    'if (eventToBinding(e) === "x") e.preventDefault();',
+    'if (("x" === eventToBinding(e))) e.preventDefault();',
+    'e.preventDefault(); return eventToBinding(e) === "x";',
+    'e.preventDefault(); const r = eventToBinding(e) === "x" ? a : b;',
+    "if (eventToBinding(e) !== 'x') e.preventDefault();",
+  ])
+    assert.deepEqual(unguardedDispatcher(line), [], line);
+});
+
+test("unguarded-binding-dispatcher reads a wrapped literal's neighbouring line", () => {
+  // A literal that ends or starts its line and is joined to more across the
+  // wrap (a blank line between included) still builds a chord at runtime.
+  for (const [lines, hit] of [
+    [['if (eventToBinding(e) === "mod+"', "  + key) e.preventDefault();"], 1],
+    [
+      ['if (eventToBinding(e) === "mod+"', "", "  + key) e.preventDefault();"],
+      1,
+    ],
+    [
+      ["if (prefix +", '  "enter" === eventToBinding(e)) e.preventDefault();'],
+      2,
+    ],
+  ]) {
+    const source = lines.join("\n");
+    assert.deepEqual(unguardedDispatcher(source), [hit], source);
+  }
+  // Wrapped literals closed by a boundary on the neighbouring line.
+  for (const lines of [
+    [
+      'if (eventToBinding(e) === "mod+enter"',
+      ") {",
+      "  e.preventDefault();",
+      "}",
+    ],
+    ['if (eventToBinding(e) === "mod+enter"', "  && x) e.preventDefault();"],
+    ["if (", '  "x" === eventToBinding(e)) e.preventDefault();'],
+  ]) {
+    const source = lines.join("\n");
+    assert.deepEqual(unguardedDispatcher(source), [], source);
+  }
+});
+
+test("unguarded-binding-dispatcher reads `?.` after a literal as more of it", () => {
+  // Optional chaining continues the operand; a ternary's `?` still bounds it.
+  for (const [lines, hit] of [
+    [
+      [
+        'if (eventToBinding(e) === "mod+KEY"?.replace("KEY", k)) e.preventDefault();',
+      ],
+      1,
+    ],
+    [
+      [
+        'if (eventToBinding(e) === "mod+KEY"',
+        '  ?.replace("KEY", k)) e.preventDefault();',
+      ],
+      1,
+    ],
+    [['if (eventToBinding(e) === "mod+KEY" ?.at(0)) e.preventDefault();'], 1],
+  ]) {
+    const source = lines.join("\n");
+    assert.deepEqual(unguardedDispatcher(source), [hit], source);
+  }
+  for (const lines of [
+    ['e.preventDefault(); const r = eventToBinding(e) === "x" ? a : b;'],
+    [
+      'e.preventDefault(); const r = eventToBinding(e) === "x"',
+      "  ? a",
+      "  : b;",
+    ],
+  ]) {
+    const source = lines.join("\n");
+    assert.deepEqual(unguardedDispatcher(source), [], source);
+  }
+});
+
+test("loose-submit-chord flags either-flag-plus-Enter in every spelling", () => {
+  for (const source of [
+    'if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {}',
+    'if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {}',
+    'if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {}',
+    "if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {}",
+  ])
+    assert.deepEqual(looseSubmitChord(source), [1], source);
+  // Wrapped over lines, a different name and `.code`: reported where it starts.
+  assert.deepEqual(
+    looseSubmitChord(
+      'if (\n  (event.ctrlKey ||\n    event.metaKey) &&\n  event.code === "Enter"\n) {}',
+    ),
+    [2],
+  );
+});
+
+test("loose-submit-chord passes the exact chord, a comment and a bare-Enter test", () => {
+  for (const source of [
+    'if (eventToBinding(e) === "mod+enter") {}',
+    '// (e.ctrlKey || e.metaKey) && e.key === "Enter"',
+    'if (e.key === "Enter" && !e.ctrlKey) {}',
+  ])
+    assert.deepEqual(looseSubmitChord(source), [], source);
+});
+
 test("unguarded-binding-dispatcher allowlists the non-rebindable dispatchers", () => {
   const check = CHECKS.find((c) => c.name === "unguarded-binding-dispatcher");
   const files = [
@@ -2782,6 +3206,175 @@ test("unguarded-binding-dispatcher allowlists the non-rebindable dispatchers", (
   assert.deepEqual(runCheck(check, files, views).violations, [
     "src/features/pulls/SomeNewView.tsx:1",
   ]);
+});
+
+test("raw-default-binding-read flags every member-read spelling", () => {
+  assert.deepEqual(rawDefaultBinding("const d = action.defaultBinding;"), [1]);
+  assert.deepEqual(
+    rawDefaultBinding("const d = ACTIONS.find(f)?.defaultBinding ?? null;"),
+    [1],
+  );
+  assert.deepEqual(
+    rawDefaultBinding("const d = action . defaultBinding;"),
+    [1],
+  );
+  // The dot wrapped onto either line still reads the row.
+  assert.deepEqual(
+    rawDefaultBinding("const d = action\n  .defaultBinding;"),
+    [2],
+  );
+  assert.deepEqual(
+    rawDefaultBinding("const d = action?.\n  defaultBinding;"),
+    [1],
+  );
+});
+
+test("raw-default-binding-read passes the resolver's own spellings", () => {
+  for (const source of [
+    "const d = defaultBindingOf(action);",
+    "const d = resolveDefaultBinding(action, false);",
+    '{ id: "x", label: "X", category: "Navigation", defaultBinding: null },',
+    "const r = { ...defaultBinding };",
+    "const d = action.defaultBindingOf;",
+    "// action.defaultBinding in a comment is no read",
+    // The documented blind spots: neither is a member read.
+    "const { defaultBinding } = action;",
+    'const d = action["defaultBinding"];',
+  ]) {
+    assert.deepEqual(rawDefaultBinding(source), [], source);
+  }
+});
+
+test("raw-default-binding-read allowlists the registry's resolver alone", () => {
+  const check = CHECKS.find((c) => c.name === "raw-default-binding-read");
+  const read = view("return action.defaultBinding;");
+  const files = [
+    "src/lib/hotkeys/registry.ts",
+    "src/features/settings/KeyboardSection.tsx",
+    "src/test/some.test.ts",
+  ];
+  const views = new Map(files.map((f) => [f, read]));
+  const result = runCheck(check, files, views);
+  assert.deepEqual(result.violations, [
+    "src/features/settings/KeyboardSection.tsx:1",
+    "src/test/some.test.ts:1",
+  ]);
+  assert.deepEqual(result.stale, []);
+  // The registry no longer reading its rows turns the entry stale.
+  const unread = runCheck(
+    check,
+    files,
+    new Map(files.map((f) => [f, view("return null;")])),
+  );
+  assert.deepEqual(unread.stale, ["src/lib/hotkeys/registry.ts"]);
+});
+
+test("chorded-arrow-handler flags an arrow handler with no chord test", () => {
+  const handler = (key, consume = "e.preventDefault();") =>
+    [`if (e.key === ${key}) {`, `  ${consume}`, "  step(-1);", "}"].join("\n");
+  for (const key of ['"ArrowLeft"', "'ArrowRight'", "`ArrowLeft`"]) {
+    assert.deepEqual(chordedArrow(handler(key)), [1], key);
+  }
+  // A stopPropagation keeps the chord from the window listener just as surely.
+  assert.deepEqual(
+    chordedArrow(handler('"ArrowRight"', "e.stopPropagation();")),
+    [1],
+  );
+  // An object key names the arrow too (a key-to-step table).
+  assert.deepEqual(
+    chordedArrow(
+      [
+        "const STEP = { ArrowLeft: -1, ArrowRight : 1 };",
+        "const d = STEP[e.key];",
+        "if (d) e.preventDefault();",
+      ].join("\n"),
+    ),
+    [1],
+  );
+  // The consuming call may sit anywhere in the file.
+  assert.deepEqual(
+    chordedArrow(
+      [
+        'case "ArrowLeft":',
+        "  break;",
+        "function other(e) {",
+        "  e.preventDefault();",
+        "}",
+      ].join("\n"),
+    ),
+    [1],
+  );
+});
+
+test("chorded-arrow-handler passes guarded and non-handler shapes", () => {
+  for (const source of [
+    // The fix: a chord test anywhere in the file.
+    [
+      "if (hasChordModifier(e)) return;",
+      'if (e.key === "ArrowLeft") e.preventDefault();',
+    ].join("\n"),
+    // An eventToBinding call counts too (its documented blind spot).
+    [
+      "const b = eventToBinding(e);",
+      'if (e.key === "ArrowLeft") e.preventDefault();',
+    ].join("\n"),
+    // Icons, comments and bare identifiers name no key.
+    [
+      'import { ArrowLeftIcon } from "@phosphor-icons/react";',
+      "const icon = { ArrowLeftIcon: ArrowLeftIcon };",
+      '// "ArrowLeft" in a comment is no handler',
+      "e.preventDefault();",
+    ].join("\n"),
+    // A file that names the key but consumes nothing passes it through.
+    'const RESYNC = new Set(["ArrowLeft", "ArrowRight"]);',
+    // Vertical arrows are not Go back's keys.
+    'if (e.key === "ArrowUp") e.preventDefault();',
+  ]) {
+    assert.deepEqual(chordedArrow(source), [], source);
+  }
+});
+
+test("chorded-arrow-handler allowlists the modal-only and self-guarded files", () => {
+  const check = CHECKS.find((c) => c.name === "chorded-arrow-handler");
+  const handler = view('if (e.key === "ArrowLeft") e.preventDefault();');
+  const allowlisted = [
+    "src/features/activity/ActivityDock.tsx",
+    "src/components/image-lightbox.tsx",
+    "src/features/issues/CreateIssueDialog.tsx",
+    "src/features/repo-settings/TopicsField.tsx",
+  ];
+  const files = [
+    ...allowlisted,
+    "src/features/repository/insights/PunchCard.tsx",
+    "src/test/some.test.tsx",
+    "src/components/ui/slider.tsx",
+  ];
+  const result = runCheck(
+    check,
+    files,
+    new Map(files.map((f) => [f, handler])),
+  );
+  // Vendored UI is out of scope; a test file is scanned like any other.
+  assert.deepEqual(result.violations, [
+    "src/features/repository/insights/PunchCard.tsx:1",
+    "src/test/some.test.tsx:1",
+  ]);
+  assert.deepEqual(result.stale, []);
+  // An allowlisted file that gains the guard (or loses its handler) is stale.
+  const guarded = runCheck(
+    check,
+    files,
+    new Map(
+      files.map((f) => [
+        f,
+        view(
+          'if (hasChordModifier(e)) return;\nif (e.key === "ArrowLeft") e.preventDefault();',
+        ),
+      ]),
+    ),
+  );
+  assert.deepEqual(guarded.violations, []);
+  assert.deepEqual(guarded.stale, allowlisted);
 });
 
 test("titled-disabled-trigger flags both spellings of the hover-only reason", () => {
@@ -4844,7 +5437,7 @@ test("a rust allowlist record no hit maps to is stale, matched as (file, fn)", (
     { file: "git/ops.rs", fn: "live_one", rationale: "x" },
     { file: "git/ops.rs", fn: "site_removed", rationale: "x" },
     // Same fn name, different file: the pair must match, not either half.
-    { file: "git/remote.rs", fn: "live_one", rationale: "x" },
+    { file: "git/remote/push.rs", fn: "live_one", rationale: "x" },
   ];
   const hits = [
     { file: "git/ops.rs", fn: "live_one", allowlisted: true },
@@ -4852,7 +5445,7 @@ test("a rust allowlist record no hit maps to is stale, matched as (file, fn)", (
   ];
   assert.deepEqual(
     staleAllowlistEntries(list, hits).map((e) => `${e.file}::${e.fn}`),
-    ["git/ops.rs::site_removed", "git/remote.rs::live_one"],
+    ["git/ops.rs::site_removed", "git/remote/push.rs::live_one"],
   );
   // An empty allowlist (SECRET_ARGV_ALLOWLIST today) is a no-op, not a failure.
   assert.deepEqual(staleAllowlistEntries([], hits), []);
@@ -5123,6 +5716,467 @@ test("marker branches follow one same-file override helper", () => {
   );
 });
 
+const crossFileHolder = `${markerHolder('"feature"', "x_root(&root);")}
+    fn victim() { switch("feature"); }`;
+const crossFileHelper = (setup) => [
+  { file: "holder.rs", src: crossFileHolder },
+  {
+    file: "helpers.rs",
+    src: `#[cfg(test)] mod tests { pub(crate) fn x_root(root: &Path) { ${setup} } }`,
+  },
+];
+
+test("marker branches follow an override helper defined in another corpus file", () => {
+  const hits = markerBranchHits(
+    crossFileHolder,
+    "",
+    crossFileHelper("TestRootOverride::set(root);"),
+  );
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].fn, "holder");
+  assert.match(hits[0].fix, /unique/);
+});
+
+test("marker branches skip a site whose other-file helper sets no override", () => {
+  assert.equal(
+    markerBranchHits(crossFileHolder, "", crossFileHelper("let _ = root;"))
+      .length,
+    0,
+  );
+});
+
+test("marker branches fail closed on a corpus file that does not lex", () => {
+  const hits = markerBranchHits(
+    crossFileHolder,
+    "",
+    crossFileHelper('TestRootOverride::set(root); let _ = "open;'),
+  );
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].file, "helpers.rs");
+  assert.equal(hits[0].fn, "<unreadable>");
+  assert.match(hits[0].fix, /closed literals and comments.*helpers\.rs/);
+});
+
+test("marker branches lex other rows only for a site that needs a helper", () => {
+  const holder = markerHolder('"held-alone"');
+  const corpus = [
+    { file: "holder.rs", src: holder },
+    { file: "helpers.rs", src: 'fn open() { let _ = "open; }' },
+  ];
+  assert.equal(markerBranchHits(holder, "", corpus).length, 0);
+  const own = [];
+  checkTestMarkerBranches("helpers.rs", corpus[1].src, [], own, corpus);
+  assert.equal(own.length, 1);
+  assert.equal(own[0].file, "helpers.rs");
+  assert.equal(own[0].fn, "<unreadable>");
+  assert.match(own[0].fix, /closed literals and comments/);
+});
+
+test("marker branches follow a `use` alias of an override helper in the scanned file", () => {
+  const helper = crossFileHelper("TestRootOverride::set(root);")[1];
+  const holder = (imports) => `${imports}
+    ${markerHolder('"feature"', "install_root(&root);")}
+    fn victim() { switch("feature"); }`;
+  const hitsOf = (imports) => {
+    const src = holder(imports);
+    return markerBranchHits(src, "", [{ file: "holder.rs", src }, helper]);
+  };
+  for (const imports of [
+    "use crate::helpers::tests::x_root as install_root;",
+    `use crate::{
+      helpers::tests::{other, x_root as install_root},
+      self as root,
+    };`,
+  ]) {
+    const hits = hitsOf(imports);
+    assert.equal(hits.length, 1, imports);
+    assert.equal(hits[0].fn, "holder");
+    assert.match(hits[0].fix, /unique/);
+  }
+  for (const imports of [
+    "// use crate::helpers::tests::x_root as install_root;",
+    'const S: &str = "use crate::helpers::tests::x_root as install_root;";',
+  ]) {
+    assert.equal(hitsOf(imports).length, 0, imports);
+  }
+});
+
+const helperCallHits = (imports, call) => {
+  const src = `${imports}
+    ${markerHolder('"feature"', call)}
+    fn victim() { switch("feature"); }`;
+  return markerBranchHits(src, "", [
+    { file: "holder.rs", src },
+    crossFileHelper("TestRootOverride::set(root);")[1],
+  ]);
+};
+
+test("marker branches follow `use` alias chains in either order", () => {
+  const first = "use crate::helpers::tests::x_root as a;";
+  const second = "use self::a as b;";
+  for (const imports of [`${first}\n${second}`, `${second}\n${first}`]) {
+    assert.equal(helperCallHits(imports, "b(&root);").length, 1, imports);
+  }
+  const threeHops = `use self::b as c;\n${second}\n${first}`;
+  assert.equal(helperCallHits(threeHops, "c(&root);").length, 1);
+  const cycle = "use self::p as q;\nuse self::q as p;";
+  assert.equal(helperCallHits(cycle, "q(&root);").length, 0);
+});
+
+test("marker branches count any turbofish mention of an override helper", () => {
+  for (const [imports, call] of [
+    ["", "x_root::<&Path>(&root);"],
+    ["", "crate::helpers::tests::x_root::<&Path>(&root);"],
+    [
+      "use crate::helpers::tests::x_root as install_root;",
+      "install_root::<&Path>(&root);",
+    ],
+    ["", "x_root::<Vec<Box<Path>>>(&root);"],
+    ["", "x_root::<[u8; 4]>(&root);"],
+    ["", "x_root::<(u8, u8)>(&root);"],
+    ["", "x_root::<fn() -> u8>(&root);"],
+    ["", "x_root::<[[u8; 4]; 2]>(&root);"],
+  ]) {
+    assert.equal(helperCallHits(imports, call).length, 1, call);
+  }
+  const noCall = "let f = x_root::<u8>; { other::<u8>(1); }";
+  assert.equal(
+    helperCallHits("", noCall).length,
+    1,
+    `accepted over-match: a turbofish mention without a call counts (${noCall})`,
+  );
+  assert.equal(helperCallHits("", "other::<u8>(1);").length, 0);
+});
+
+test("marker branches fail closed on a corpus row holding a NUL byte", () => {
+  const corpus = crossFileHelper("TestRootOverride::set(root);");
+  corpus[1] = {
+    file: corpus[1].file,
+    src: `${corpus[1].src}${String.fromCharCode(0)}`,
+  };
+  const hits = markerBranchHits(crossFileHolder, "", corpus);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].file, "helpers.rs");
+  assert.equal(hits[0].fn, "<unreadable>");
+  assert.match(hits[0].fix, /binary bytes in helpers\.rs/);
+});
+
+test("decodeRustSource refuses a NUL byte as binary bytes", () => {
+  const nul = String.fromCharCode(0);
+  for (const bytes of [
+    Buffer.from(`fn a() {}${nul}`),
+    Buffer.from([0]),
+    Buffer.from(`${nul}fn a() {}`),
+  ]) {
+    assert.deepEqual(decodeRustSource(bytes), { error: "binary bytes" });
+  }
+});
+
+test("decodeRustSource refuses invalid UTF-8, the NUL test first", () => {
+  for (const bytes of [
+    Buffer.from([0x66, 0x6e, 0xff]),
+    Buffer.from([0xe2, 0x82]),
+    Buffer.from([0xed, 0xa0, 0x80]),
+  ]) {
+    assert.deepEqual(decodeRustSource(bytes), { error: "invalid UTF-8" });
+  }
+  assert.deepEqual(decodeRustSource(Buffer.from([0x66, 0x00, 0xff])), {
+    error: "binary bytes",
+  });
+});
+
+test("decodeRustSource decodes valid text as a utf8 read does, CRLF folded", () => {
+  assert.deepEqual(decodeRustSource(Buffer.from("fn a() {}\r\nfn b() {}\n")), {
+    src: "fn a() {}\nfn b() {}\n",
+  });
+  const bom = decodeRustSource(Buffer.from([0xef, 0xbb, 0xbf, 0x66]));
+  assert.equal(bom.src.length, 2);
+  assert.equal(bom.src.charCodeAt(0), 0xfeff);
+  assert.deepEqual(decodeRustSource(Buffer.alloc(0)), { src: "" });
+  const text = `fn caf${String.fromCharCode(0xe9)}() {}`;
+  assert.deepEqual(decodeRustSource(Buffer.from(text)), { src: text });
+});
+
+test("marker branches fail closed on a corpus row marked unreadable", () => {
+  const corpus = crossFileHelper("TestRootOverride::set(root);");
+  corpus[1] = { file: corpus[1].file, src: "", unreadable: "invalid UTF-8" };
+  const hits = markerBranchHits(crossFileHolder, "", corpus);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].file, "helpers.rs");
+  assert.equal(hits[0].fn, "<unreadable>");
+  assert.match(hits[0].fix, /invalid UTF-8 in helpers\.rs/);
+  corpus[1] = { file: corpus[1].file, src: "", unreadable: 1 };
+  const typed = markerBranchHits(crossFileHolder, "", corpus);
+  assert.equal(typed.length, 1);
+  assert.match(typed[0].fix, /^check I cannot read the Rust corpus/);
+});
+
+test("tallyHits reports a corpus-wide refusal once, counting allowlisted raw", () => {
+  const corpus = [
+    { file: "a.rs", src: "fn a() {}\n" },
+    { file: "b.rs", src: `fn b() {}\n${String.fromCharCode(0)}` },
+    { file: "c.rs", src: "fn c() {}\n" },
+  ];
+  const hits = [];
+  for (const row of corpus) {
+    checkTestMarkerBranches(
+      row.file,
+      row.src,
+      row.src.split("\n"),
+      hits,
+      corpus,
+    );
+  }
+  assert.equal(hits.length, 3);
+  const { violations } = tallyHits({ allowlist: TEST_MARKER_ALLOWLIST, hits });
+  assert.equal(violations.length, 1);
+  assert.equal(violations[0].file, "b.rs");
+
+  const hit = { file: "x.rs", line: 3, fn: "f", fix: "same" };
+  const twin = { ...hit, allowlisted: true };
+  const allowed = tallyHits({
+    allowlist: [{ file: "x.rs", fn: "f" }],
+    hits: [twin, { ...twin }],
+  });
+  assert.equal(allowed.allowlisted, 2);
+  assert.equal(allowed.violations.length, 0);
+  const open = { ...hit, allowlisted: false };
+  for (const other of [
+    { ...open, line: 4 },
+    { ...open, fix: "other" },
+  ]) {
+    assert.equal(
+      tallyHits({ allowlist: [], hits: [open, other] }).violations.length,
+      2,
+    );
+  }
+});
+
+test("tallyHits judges no allowlist entry of a refused file stale", () => {
+  const check = {
+    allowlist: [
+      { file: "b.rs", fn: "f" },
+      { file: "b.rs", fn: "g", retiring: "gone" },
+    ],
+    hits: [],
+  };
+  const judged = tallyHits(check);
+  assert.equal(judged.stale.length, 1);
+  assert.equal(judged.retired.length, 1);
+  const refused = tallyHits(check, new Set(["b.rs"]));
+  assert.equal(refused.stale.length, 0);
+  assert.equal(refused.retired.length, 0);
+  assert.equal(tallyHits(check, new Set(["a.rs"])).stale.length, 1);
+});
+
+// The copy runs main only when its argv path equals its own module path, so the dir
+// is realpath'd and a run that printed nothing fails as a skipped main.
+const runRustSourcesTree = (bBytes, bRel = "b.rs") => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gd-rust-sources-")));
+  try {
+    const script = join(dir, "scripts", "check-rust-invariants.mjs");
+    const src = join(dir, "src-tauri", "src");
+    mkdirSync(dirname(script), { recursive: true });
+    mkdirSync(src, { recursive: true });
+    writeFileSync(
+      script,
+      readFileSync(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "check-rust-invariants.mjs",
+        ),
+      ),
+    );
+    writeFileSync(join(src, "a.rs"), "fn a() {}\n");
+    mkdirSync(dirname(join(src, bRel)), { recursive: true });
+    writeFileSync(join(src, bRel), bBytes);
+    writeFileSync(join(src, "c.rs"), "fn a() {}\n");
+    try {
+      const stdout = execFileSync(process.execPath, [script], {
+        stdio: "pipe",
+      });
+      return { status: 0, stdout: String(stdout), stderr: "" };
+    } catch (error) {
+      return {
+        status: error.status,
+        stdout: String(error.stdout),
+        stderr: String(error.stderr),
+      };
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+test("Rust sources refuse a binary or invalid UTF-8 file on the CLI path", () => {
+  const refusedLine = "  src-tauri/src/b.rs:0  fn <unreadable>";
+  for (const [name, bytes] of [
+    ["NUL", Buffer.from(`fn b() {}${String.fromCharCode(0)}\n`)],
+    ["invalid UTF-8", Buffer.from([0x66, 0x6e, 0xff, 0x0a])],
+  ]) {
+    const run = runRustSourcesTree(bytes);
+    assert.equal(run.status, 1, name);
+    assert.ok(
+      run.stderr.includes("Rust sources: FAIL (3 files, 1 unreadable)\n"),
+      `${name}: ${run.stderr}`,
+    );
+    assert.equal(
+      run.stderr.split("\n").filter((line) => line === refusedLine).length,
+      2,
+      `${name}: one line in Rust sources, one in check I: ${run.stderr}`,
+    );
+    assert.ok(
+      run.stderr.includes(
+        "I. test-held update-marker branch names: FAIL (3 files, 1 violation(s)",
+      ),
+      `${name}: ${run.stderr}`,
+    );
+  }
+  const clean = runRustSourcesTree(Buffer.from("fn b() {}\n"));
+  const output = `${clean.stdout}${clean.stderr}`;
+  assert.notEqual(output, "", "a skipped main prints nothing");
+  assert.ok(!output.includes("Rust sources"), output);
+  // git/compare.rs carries allowlist entries in checks D and G.
+  const listed = "  src-tauri/src/git/compare.rs  fn ";
+  const refusedListed = runRustSourcesTree(
+    Buffer.from([0x66, 0x6e, 0xff, 0x0a]),
+    "git/compare.rs",
+  );
+  assert.ok(
+    refusedListed.stderr.includes(
+      "  src-tauri/src/git/compare.rs:0  fn <unreadable>",
+    ),
+    refusedListed.stderr,
+  );
+  assert.ok(!refusedListed.stderr.includes(listed), refusedListed.stderr);
+  const readListed = runRustSourcesTree(
+    Buffer.from("fn b() {}\n"),
+    "git/compare.rs",
+  );
+  assert.ok(readListed.stderr.includes(listed), readListed.stderr);
+});
+
+test("one reader owns the Rust source refusal", () => {
+  const text = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "check-rust-invariants.mjs"),
+    "utf8",
+  ).replace(/\r\n/g, "\n");
+  const reader = "function readRustSource(path) {";
+  const pinned = (script) => {
+    const at = script.split("readFileSync(").length - 1;
+    const head = script.indexOf(reader);
+    if (at !== 1 || head < 0) return false;
+    const open = head + reader.length - 1;
+    const body = braceBody(script, open);
+    const close = open + 1 + body.length;
+    const call = script.indexOf("readFileSync(");
+    return (
+      body.trim() !== "" && script[close] === "}" && call > open && call < close
+    );
+  };
+  assert.ok(pinned(text));
+  const corpusHead = "function markerCorpus(file, src) {";
+  assert.ok(text.includes(corpusHead));
+  const counted = text.replace(
+    corpusHead,
+    `${corpusHead}\n  readFileSync(path, "utf8");`,
+  );
+  assert.equal(pinned(counted), false, "a second read stays unpinned");
+  const readerBody = "  return decodeRustSource(readFileSync(path));\n}\n";
+  assert.ok(text.includes(readerBody));
+  const moved = text.replace(
+    readerBody,
+    "  return decodeRustSource(readBytes(path));\n}\nconst readBytes = (p) => readFileSync(p);\n",
+  );
+  assert.equal(moved.split("readFileSync(").length - 1, 1);
+  assert.equal(pinned(moved), false, "a read moved out of the reader");
+});
+
+test("marker branches key other-file helpers on the file's text, not its path", () => {
+  const installs = crossFileHelper("TestRootOverride::set(root);");
+  assert.equal(markerBranchHits(crossFileHolder, "", installs).length, 1);
+  const edited = crossFileHelper("let _ = root;");
+  assert.equal(edited[1].file, installs[1].file);
+  assert.equal(markerBranchHits(crossFileHolder, "", edited).length, 0);
+});
+
+// Check I prints OK when it stops evaluating a site, so the real tree must keep every
+// named site; a duplicate row of the scanned text turns each evaluated site into a
+// uniqueness hit. Sites are checked per function: a second marker in one function
+// keeps this green while either of the two is still evaluated.
+test("check I still evaluates every named test-held marker site in the real tree", () => {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const corpus = readdirSync(join(root, "src-tauri/src"), { recursive: true })
+    .map((entry) => String(entry).split("\\").join("/"))
+    .filter((file) => file.endsWith(".rs"))
+    .sort()
+    .map((file) => ({
+      file,
+      src: readFileSync(join(root, "src-tauri/src", file), "utf8").replace(
+        /\r\n/g,
+        "\n",
+      ),
+    }));
+  const missing = (rows) => {
+    const evaluated = new Set();
+    for (const row of rows) {
+      if (!row.src.includes("create_for")) continue;
+      const hits = [];
+      checkTestMarkerBranches(row.file, row.src, [], hits, [
+        ...rows,
+        { file: "<duplicate>", src: row.src },
+      ]);
+      for (const hit of hits)
+        if (
+          hit.fix.startsWith(
+            "check I: test-held update markers must use a branch name unique",
+          )
+        )
+          evaluated.add(`${hit.file} ${hit.fn}`);
+    }
+    return [
+      "git/autostash.rs a_refused_switch_never_stashes",
+      "git/branches/in_use.rs a_live_marker_refuses_delete_and_reset_before_the_checkout_exists",
+      "git/branches/in_use.rs update_holder_refusal_classifies_without_claiming",
+      "git/branches/rename.rs a_rename_that_waited_refuses_an_update_started_during_the_wait",
+      "git/ops.rs rebase_refused_after_replay",
+      "git/ops.rs finalize_base_refuses_while_an_update_holds_the_base_branch",
+      "git/pr_checkout.rs plain_refuses_while_an_update_holds_the_branch",
+    ].filter((site) => !evaluated.has(site));
+  };
+  assert.deepEqual(missing(corpus), [], "check I stopped evaluating these sites");
+  // m1: holder_marker_root no longer installing the override drops rename.rs's site.
+  const mod = corpus.findIndex((row) => row.file === "git/branches/mod.rs");
+  const unset = corpus[mod].src.replace(
+    "TestRootOverride::set(",
+    "TestRootOverride::unset(",
+  );
+  assert.notEqual(unset, corpus[mod].src, "m1 changed nothing");
+  assert.deepEqual(
+    missing(corpus.with(mod, { file: corpus[mod].file, src: unset })),
+    [
+      "git/branches/rename.rs a_rename_that_waited_refuses_an_update_started_during_the_wait",
+    ],
+    "m1",
+  );
+  // m2: an unresolvable binding files "cannot resolve", not an evaluated site.
+  const rename = corpus.findIndex(
+    (row) => row.file === "git/branches/rename.rs",
+  );
+  const unbound = corpus[rename].src.replace(
+    'let branch = "rename-waits-update";',
+    "let branch = name();",
+  );
+  assert.notEqual(unbound, corpus[rename].src, "m2 changed nothing");
+  assert.deepEqual(
+    missing(corpus.with(rename, { file: corpus[rename].file, src: unbound })),
+    [
+      "git/branches/rename.rs a_rename_that_waited_refuses_an_update_started_during_the_wait",
+    ],
+    "m2",
+  );
+});
+
 test("marker branches fail closed on unresolved second arguments", () => {
   for (const arg of [
     'format!("branch-{}", id)',
@@ -5183,8 +6237,122 @@ test("marker branches accept unique direct and bound names with same-function re
       "branch",
       'TestRootOverride::set(&root);\n let branch = "held";\n switch(branch);',
     ],
+    [
+      "branch",
+      'TestRootOverride::set(&root);\n let branch =\n "held";\n switch(branch);',
+    ],
   ]) {
     assert.deepEqual(markerBranchHits(markerHolder(arg, setup)), []);
+  }
+});
+
+test("marker branches: check I's declaration search has the contract block's shared gaps", () => {
+  // These rows pin the shared gaps bindingInitializer's contract names for
+  // check I: each passes today, reading "uniq" where the binding in scope is the
+  // shared name. A row that starts failing means its gap closed, and the block
+  // changes with it.
+  const holder = (...body) =>
+    [
+      "#[cfg(test)] mod tests {",
+      "    fn holder() {",
+      "        TestRootOverride::set(&root);",
+      ...body,
+      "    }",
+      "}",
+    ].join("\n");
+  const call = '        UpdateMarker::create_for(&root.join("live"), branch);';
+  const victim = 'fn victim() { switch("shared"); }';
+  for (const [gap, src] of [
+    [
+      "inner block closed before the site",
+      holder(
+        '        let branch = "shared";',
+        '        { let branch = "uniq"; keep(branch); }',
+        call,
+      ),
+    ],
+    [
+      "tuple pattern",
+      holder(
+        '        let branch = "uniq";',
+        '        let (_x, branch) = (1, "shared");',
+        call,
+      ),
+    ],
+    [
+      "let-else pattern",
+      holder(
+        '        let branch = "uniq";',
+        '        let Some(branch) = Some("shared") else { return };',
+        call,
+      ),
+    ],
+    [
+      "if let pattern",
+      holder(
+        '        let branch = "uniq";',
+        '        if let Some(branch) = Some("shared") {',
+        "    " + call,
+        "        }",
+      ),
+    ],
+    [
+      "for binding",
+      holder(
+        '        let branch = "uniq";',
+        '        for branch in ["shared"] {',
+        "    " + call,
+        "        }",
+      ),
+    ],
+    [
+      "closure parameter",
+      holder(
+        '        let branch = "uniq";',
+        '        ["shared"].iter().for_each(|branch| {',
+        "    " + call,
+        "        });",
+      ),
+    ],
+    [
+      "match-arm binding",
+      holder(
+        '        let branch = "uniq";',
+        '        match Some("shared") {',
+        "            Some(branch) => {",
+        "        " + call,
+        "            }",
+        "            None => {}",
+        "        }",
+      ),
+    ],
+    [
+      "let mut reassigned",
+      holder(
+        '        let mut branch = "uniq";',
+        '        branch = "shared";',
+        call,
+      ),
+    ],
+    [
+      "cfg-gated alternatives",
+      holder(
+        "        #[cfg(windows)]",
+        '        let branch = "shared";',
+        "        #[cfg(not(windows))]",
+        '        let branch = "uniq";',
+        call,
+      ),
+    ],
+  ]) {
+    assert.deepEqual(markerBranchHits(src, victim), [], gap);
+    // With every binding the shared name, the same fixture reports.
+    const shared = markerBranchHits(
+      src.replaceAll('"uniq"', '"shared"'),
+      victim,
+    );
+    assert.equal(shared.length, 1, gap);
+    assert.match(shared[0].fix, /unique/, gap);
   }
 });
 
@@ -5365,7 +6533,7 @@ test("merge guard ignores test modules and literals but scans production after t
 
 test("merge guard allowlists only the named fresh-checkout function", () => {
   const src = 'async fn verify_pin_and_merge() { run(&["merge", sha]); }';
-  const hits = mergeGuardHits(src, "git/branches.rs");
+  const hits = mergeGuardHits(src, "git/branches/update.rs");
   assert.equal(hits.length, 1);
   assert.equal(hits[0].allowlisted, true);
   assert.equal(mergeGuardHits(src, "fixture.rs")[0].allowlisted, false);
@@ -5787,6 +6955,16 @@ test("merge guard requires every builder reference and alias to guard", () => {
   );
 });
 
+test("merge guard reads `r#use` as a binding, not an import", () => {
+  const hits = mergeGuardHits(
+    "fn caller() { let r#use = plain_merge_argv(repo, plain, flag); }",
+  );
+  assert.deepEqual(
+    hits.map((h) => [h.fn, h.allowlisted]),
+    [["caller", false]],
+  );
+});
+
 test("merge guard states its function scope and its blind spots", () => {
   const [hit] = mergeGuardHits(unguarded('run(&["merge", sha]);'));
   assert.match(hit.fix, /no dominance/);
@@ -5831,7 +7009,7 @@ test("merge guard unions the arms of an if or match verb", () => {
   for (const body of [
     'let op = if mode == "rebase" { "rebase" } else { "fetch" };\nrun(&[op, sha]);',
     'let op = if a { "merge" } else { other() };\nrun(&[op, sha]);',
-    // The shape at remote.rs/autostash.rs: an op label that never reaches argv.
+    // The shape at remote/pull.rs and autostash.rs: an op label that never reaches argv.
     'let op = if mode == "rebase" { "rebase" } else { "merge" };\nrefuse_mid_op_for(&repo, op);',
   ]) {
     assert.deepEqual(mergeGuardHits(unguarded(body)), [], body);
@@ -6578,6 +7756,28 @@ test("bare-rev check fails closed on a binding it cannot resolve as safe", () =>
     ...Array.from({ length: 45 }, () => "    noop();"),
     '    run(&["rev-list", branch]);',
     "}",
+    "async fn same_line(repo: &str, name: &str) {",
+    "    let base = branch_first_rev(repo, name).await; let base = name;",
+    '    run(&["merge-base", "HEAD", base]);',
+    "}",
+    // A declaration after the use on its line, or initializer text after it,
+    // does not answer for it.
+    "async fn later_let(repo: &str, branch: &str) {",
+    '    let r = format!("{branch}..HEAD"); let branch = branch_first_rev(repo, branch).await;',
+    "}",
+    "async fn later_argv(repo: &str, branch: &str) {",
+    '    run(&["merge-base", branch, "HEAD"]); let branch = branch_first_rev(repo, branch).await;',
+    "}",
+    "async fn wrapped_init(repo: &str, name: &str) {",
+    "    let base =",
+    '        name; run(&["merge-base", "HEAD", base]); let _t = branch_first_rev(repo, name);',
+    "}",
+    "async fn self_init(repo: &str, base: &str) {",
+    "    let base = pick(",
+    '        run(&["merge-base", "HEAD", base]),',
+    "        branch_first_rev(repo, base).await,",
+    "    );",
+    "}",
   ].join("\n");
   const hits = [];
   checkBareBranchRevs("fixture.rs", src, src.split("\n"), hits);
@@ -6585,9 +7785,1284 @@ test("bare-rev check fails closed on a binding it cannot resolve as safe", () =>
     hits.map((h) => [h.fn, h.line]),
     [
       ["rebinds", 3],
+      ["later_let", 59],
       ["far", 52],
+      ["same_line", 56],
+      ["later_argv", 62],
+      ["wrapped_init", 66],
+      ["self_init", 70],
     ],
   );
+});
+
+test("bare-rev check reads no binding out of a string literal", () => {
+  // A string spelling a safe `let` declares nothing: `base` stays the parameter.
+  // The pattern's own `let` is read where it starts, never at a string's, and
+  // no string makes a real initializer safe, inside it or after it.
+  const src = [
+    "async fn spelled(repo: &str, base: &str) {",
+    '    let note = "let base = branch_first_rev(repo, x);";',
+    '    run(&["merge-base", "HEAD", base]);',
+    "}",
+    "async fn pattern(repo: &str, pair: (&str, &str)) {",
+    '    let ("a=b", base) = pair else { return }; let _s = "let base = branch_first_rev(x)";',
+    '    run(&["merge-base", "HEAD", base]);',
+    "}",
+    "async fn after_pattern(repo: &str, pair: (&str, &str)) {",
+    '    let ("a=b", base) = pair else { return }; let _s = "let base = "; let _t = branch_first_rev(x);',
+    '    run(&["merge-base", "HEAD", base]);',
+    "}",
+    "async fn argument(repo: &str, base: &str) {",
+    '    let base = pick(base, "branch_first_rev(");',
+    '    run(&["merge-base", "HEAD", base]);',
+    "}",
+  ].join("\n");
+  const hits = [];
+  checkBareBranchRevs("fixture.rs", src, src.split("\n"), hits);
+  assert.deepEqual(
+    hits.map((h) => [h.fn, h.line]),
+    [
+      ["spelled", 3],
+      ["pattern", 7],
+      ["after_pattern", 11],
+      ["argument", 15],
+    ],
+  );
+});
+
+test("bare-rev check reads an exact_branch_tip binding as safe", () => {
+  // The exact tip read is a resolver; a name that only contains it is not.
+  const src = [
+    "async fn exact(repo: &str, branch: &str) {",
+    "    let Some(head) = exact_branch_tip(repo, branch).await? else {",
+    "        return;",
+    "    };",
+    '    run(&["merge-base", "--is-ancestor", &head, "HEAD"]);',
+    "    let target = not_exact_branch_tip(repo, branch).await;",
+    '    run(&["rev-list", &target]);',
+    "}",
+  ].join("\n");
+  const hits = [];
+  checkBareBranchRevs("fixture.rs", src, src.split("\n"), hits);
+  assert.deepEqual(
+    hits.map((h) => [h.fn, h.line]),
+    [["exact", 7]],
+  );
+});
+
+test("binding lookup: check G passes each known gap its contract block names", () => {
+  // These rows pin bindingInitializer's known gaps: each passes today. A row
+  // that starts failing means its gap closed, and the block changes with it.
+  const fn = (...body) =>
+    ["async fn f(branch: &str, repo: &str, xs: &[&str]) {", ...body, "}"].join(
+      "\n",
+    );
+  const use = '    run(&["merge-base", branch, "HEAD"]);';
+  const safe = "    let branch = branch_first_rev(repo, branch).await;";
+  const hitsOf = (src) => {
+    const hits = [];
+    checkBareBranchRevs("fixture.rs", src, src.split("\n"), hits);
+    return hits;
+  };
+  for (const [gap, src] of [
+    [
+      "inner block closed before the use",
+      fn("    if x {", "    " + safe, "        keep(branch);", "    }", use),
+    ],
+    [
+      "if let used after its block",
+      fn(
+        "    if let Some(branch) = branch_first_rev(repo, branch).await {",
+        "        keep(branch);",
+        "    }",
+        use,
+      ),
+    ],
+    [
+      "while let used after its block",
+      fn(
+        "    while let Some(branch) = branch_first_rev(repo, branch).await {",
+        "        keep(branch);",
+        "    }",
+        use,
+      ),
+    ],
+    ["for binding", fn(safe, "    for branch in xs {", "    " + use, "    }")],
+    [
+      "closure parameter",
+      fn(safe, "    xs.iter().for_each(|branch| {", "    " + use, "    });"),
+    ],
+    [
+      "match-arm binding",
+      fn(
+        safe,
+        "    match pick(xs) {",
+        "        Some(branch) => {",
+        "        " + use,
+        "        }",
+        "        None => {}",
+        "    }",
+      ),
+    ],
+    [
+      "let mut reassigned",
+      fn(
+        "    let mut branch = branch_first_rev(repo, branch).await;",
+        "    branch = xs[0];",
+        use,
+      ),
+    ],
+    [
+      "cfg-gated alternatives",
+      fn(
+        "    #[cfg(not(windows))]",
+        "    let branch = xs[0];",
+        "    #[cfg(windows)]",
+        safe,
+        use,
+      ),
+    ],
+    [
+      "use inside its own initializer",
+      fn(
+        "    let branch = match branch_first_rev(repo, branch).await {",
+        "        Ok(rev) => rev,",
+        '        Err(_) => run(&["merge-base", branch, "HEAD"]),',
+        "    };",
+      ),
+    ],
+    [
+      "struct pattern renaming the field",
+      fn("    let Tips { branch: tip, .. } = branch_tips(repo).await;", use),
+    ],
+  ]) {
+    assert.deepEqual(hitsOf(src), [], gap);
+    // Without the resolver call the same fixture reports, so the row is live.
+    const open = src.replace(/\b(?:branch_first_rev|branch_tips)\(/g, "pick(");
+    assert.ok(hitsOf(open).length > 0, gap);
+  }
+});
+
+test("binding lookup: check D passes each known gap its contract block names", () => {
+  // These rows pin bindingInitializer's known gaps for check D, which reads no
+  // pattern binding: each passes today. A row that starts failing means its gap
+  // closed, and the block changes with it.
+  const fn = (...body) =>
+    [
+      "fn f(report: String, out: Out, xs: Vec<Out>) -> AppError {",
+      ...body,
+      "}",
+    ].join("\n");
+  const ctor = (pad = "    ") => [
+    pad + "AppError::Git {",
+    pad + "    code: 1,",
+    pad + "    stderr: report,",
+    pad + "}",
+  ];
+  const shaped = "    let report = out.full_failure_text();";
+  const hitsOf = (src) => {
+    const hits = [];
+    checkStderrOnlyGitError("fixture.rs", src, src.split("\n"), hits);
+    return hits;
+  };
+  for (const [gap, src] of [
+    [
+      "inner block closed before the use",
+      fn(
+        "    if x {",
+        "    " + shaped,
+        "        keep(report);",
+        "    }",
+        ...ctor(),
+      ),
+    ],
+    [
+      "for binding",
+      fn(
+        shaped,
+        "    for report in xs {",
+        "        return AppError::Git {",
+        "            code: 1,",
+        "            stderr: report,",
+        "        };",
+        "    }",
+        "    todo!()",
+      ),
+    ],
+    [
+      "match-arm binding",
+      fn(
+        shaped,
+        "    match pick(xs) {",
+        "        Some(report) => AppError::Git {",
+        "            code: 1,",
+        "            stderr: report,",
+        "        },",
+        "        None => todo!(),",
+        "    }",
+      ),
+    ],
+    [
+      "let mut reassigned",
+      fn(
+        "    let mut report = out.full_failure_text();",
+        "    report = out.stderr;",
+        ...ctor(),
+      ),
+    ],
+    [
+      "cfg-gated alternatives",
+      fn(
+        "    #[cfg(not(windows))]",
+        "    let report = out.stderr;",
+        "    #[cfg(windows)]",
+        shaped,
+        ...ctor(),
+      ),
+    ],
+    [
+      "let-else pattern",
+      fn(
+        shaped,
+        "    let Some(report) = pick(out.stderr.clone()) else { todo!() };",
+        ...ctor(),
+      ),
+    ],
+    [
+      "tuple pattern",
+      fn(
+        shaped,
+        "    let (code, report) = (1, out.stderr.clone());",
+        ...ctor(),
+      ),
+    ],
+    [
+      "if let pattern",
+      fn(
+        shaped,
+        "    if let Some(report) = pick(out.stderr.clone()) {",
+        "        return AppError::Git {",
+        "            code: 1,",
+        "            stderr: report,",
+        "        };",
+        "    }",
+        "    todo!()",
+      ),
+    ],
+  ]) {
+    assert.deepEqual(hitsOf(src), [], gap);
+    // Shaped from stderr alone, the same fixture reports, so the row is live.
+    const open = src.replace(/out\.full_failure_text\(\)/g, "out.stderr");
+    assert.ok(hitsOf(open).length > 0, gap);
+  }
+});
+
+test("binding lookup: the verdict-design passes of checks D and G hold", () => {
+  // These rows pin the contract block's verdict-design paragraph: each passes
+  // today, and its twin, one spelling away, reports. A row that starts failing
+  // means the verdict changed, and the block changes with it.
+  const gfn = (...body) =>
+    ["async fn f(branch: &str, repo: &str, xs: &[&str]) {", ...body, "}"].join(
+      "\n",
+    );
+  const dfn = (...body) =>
+    [
+      "fn f(report: String, out: Out, xs: Vec<Out>) -> AppError {",
+      ...body,
+      "}",
+    ].join("\n");
+  const ctor = (value) => [
+    "    AppError::Git {",
+    "        code: 1,",
+    "        stderr: " + value + ",",
+    "    }",
+  ];
+  const G = (src) => {
+    const hits = [];
+    checkBareBranchRevs("fixture.rs", src, src.split("\n"), hits);
+    return hits.map((h) => h.line);
+  };
+  const D = (src) => {
+    const hits = [];
+    checkStderrOnlyGitError("fixture.rs", src, src.split("\n"), hits);
+    return hits.map((h) => h.line);
+  };
+  const arms = (first) =>
+    gfn(
+      "    let branch = match pick {",
+      "        true => " + first + ",",
+      "        false => branch.to_string(),",
+      "    };",
+      '    run(&["merge-base", branch, "HEAD"]);',
+    );
+  for (const [label, run, src, twin, twinLines] of [
+    [
+      "G: a resolver call in one match arm",
+      G,
+      arms("branch_first_rev(repo, branch).await"),
+      arms("pick(branch)"),
+      [6],
+    ],
+    [
+      "D: a value that is not a plain identifier",
+      D,
+      dfn("    let report = out.stderr;", ...ctor("report.clone()")),
+      dfn("    let report = out.stderr;", ...ctor("report")),
+      [3],
+    ],
+    [
+      "D: an alias hop that is not a plain identifier",
+      D,
+      dfn("    let report = shape(&out);", ...ctor("report")),
+      dfn("    let report = shape(&out.stderr);", ...ctor("report")),
+      [3],
+    ],
+    [
+      "D: full_failure_text( in one match arm",
+      D,
+      dfn(
+        "    let report = match x {",
+        "        A => out.stderr,",
+        "        B => out.full_failure_text(),",
+        "    };",
+        ...ctor("report"),
+      ),
+      dfn(
+        "    let report = match x {",
+        "        A => out.stderr,",
+        "    };",
+        ...ctor("report"),
+      ),
+      [5],
+    ],
+    [
+      "D: a call's .stderr",
+      D,
+      dfn(...ctor("output().stderr")),
+      dfn(...ctor("out.stderr")),
+      [2],
+    ],
+    [
+      "D: a ?'s .stderr",
+      D,
+      dfn(...ctor("run(x).await?.stderr")),
+      dfn(...ctor("run(x).await.stderr")),
+      [2],
+    ],
+  ]) {
+    assert.deepEqual(run(src), [], label);
+    assert.deepEqual(run(twin), twinLines, label);
+  }
+});
+
+test("binding lookup: its bounds hold as the contract block states them", () => {
+  const gfn = (...body) =>
+    ["async fn f(branch: &str, repo: &str, xs: &[&str]) {", ...body, "}"].join(
+      "\n",
+    );
+  const dfn = (...body) =>
+    [
+      "fn f(report: String, out: Out, xs: Vec<Out>) -> AppError {",
+      ...body,
+      "}",
+    ].join("\n");
+  const G = (src) => {
+    const hits = [];
+    checkBareBranchRevs("fixture.rs", src, src.split("\n"), hits);
+    return hits.map((h) => h.line);
+  };
+  const D = (src) => {
+    const hits = [];
+    checkStderrOnlyGitError("fixture.rs", src, src.split("\n"), hits);
+    return hits.map((h) => h.line);
+  };
+  const use = '    run(&["merge-base", branch, "HEAD"]);';
+  const safe = "    let branch = branch_first_rev(repo, branch).await;";
+  const filler = (n) =>
+    Array.from({ length: n }, (_, i) => "    keep(" + i + ");");
+  const ctor = [
+    "    AppError::Git {",
+    "        code: 1,",
+    "        stderr: report,",
+    "    }",
+  ];
+  const block = (kind, second) =>
+    gfn(
+      "    " + kind + " let Some(branch) = pick(xs) {",
+      "        let t = " + second + ";",
+      "    " + use,
+      "    }",
+    );
+  for (const [label, run, src, lines] of [
+    [
+      "a declaration 39 lines above the use is read",
+      G,
+      gfn(safe, ...filler(38), use),
+      [],
+    ],
+    ["one 40 lines above is not", G, gfn(safe, ...filler(39), use), [42]],
+    [
+      "the walk stops at a nested fn line",
+      G,
+      gfn(safe, "    fn inner() {", "        keep(1);", "    }", use),
+      [6],
+    ],
+    [
+      "the text runs over five further lines",
+      G,
+      gfn(
+        "    let branch = pick(",
+        "        a,",
+        "        b,",
+        "        c,",
+        "        d,",
+        "    ).or(branch_first_rev(repo, branch).await);",
+        use,
+      ),
+      [],
+    ],
+    [
+      "but not a sixth",
+      G,
+      gfn(
+        "    let branch = pick(",
+        "        a,",
+        "        b,",
+        "        c,",
+        "        d,",
+        "        e,",
+        "    ).or(branch_first_rev(repo, branch).await);",
+        use,
+      ),
+      [9],
+    ],
+    [
+      "a ; inside a string ends the text",
+      G,
+      gfn(
+        '    let branch = pick("a;",',
+        "        branch_first_rev(repo, branch).await);",
+        use,
+      ),
+      [4],
+    ],
+    [
+      "the rest of the ; line is read (G)",
+      G,
+      gfn(
+        "    let branch = xs[0]; keep(branch_first_rev(repo, x).await);",
+        use,
+      ),
+      [],
+    ],
+    [
+      "the same line without the call reports",
+      G,
+      gfn("    let branch = xs[0]; keep(x);", use),
+      [3],
+    ],
+    [
+      "the rest of the ; line is read (D)",
+      D,
+      dfn(
+        "    let report = out.stderr; keep(out.full_failure_text());",
+        ...ctor,
+      ),
+      [],
+    ],
+    [
+      "the same line without the call reports (D)",
+      D,
+      dfn("    let report = out.stderr; keep(1);", ...ctor),
+      [3],
+    ],
+    [
+      "an if let's block is read",
+      G,
+      block("if", "branch_first_rev(repo, other).await"),
+      [],
+    ],
+    ["the same block without the call reports", G, block("if", "other"), [4]],
+    [
+      "a while let's block is read",
+      G,
+      block("while", "branch_first_rev(repo, other).await"),
+      [],
+    ],
+    [
+      "a second declaration after the use on its line is not read",
+      G,
+      gfn(
+        "    let branch = branch_first_rev(repo, branch).await;" +
+          use.slice(3) +
+          " let branch = xs[0];",
+      ),
+      [],
+    ],
+    [
+      "one before the use on its line leaves no answer",
+      G,
+      gfn(
+        "    let branch = branch_first_rev(repo, branch).await; let branch = xs[0];" +
+          use.slice(3),
+      ),
+      [2],
+    ],
+  ]) {
+    assert.deepEqual(run(src), lines, label);
+  }
+  // `where` receives the declaration's line and the column of its `let`.
+  const where = {};
+  const text = bindingInitializer(["    if let Some(r) = x {"], 0, "r", {
+    patterns: true,
+    before: Infinity,
+    where,
+  });
+  assert.equal(text, "x {");
+  assert.deepEqual(where, { line: 0, col: 7 });
+});
+
+function branchDeleteHits(src, allowlist = [], file = "git/fixture.rs", corpus) {
+  const hits = [];
+  checkLocalBranchDeletes(file, src, src.split("\n"), hits, allowlist, corpus);
+  return hits;
+}
+
+test("branch-delete check flags branch delete flags in production code", () => {
+  const src = [
+    "async fn deletes(repo: &str, name: &str) {",
+    '    run(&["branch", "-D", "--", name]);',
+    '    run(&["branch", "-d", name]);',
+    '    run(&["branch", "--delete", name]);',
+    '    run(&["branch", "-qD", name]);',
+    '    run(&["branch", "-df", name]);',
+    '    run(&vec!["-C", repo, "branch", "-D", name]);',
+    "    run(&[",
+    '        "branch",',
+    '        "-D",',
+    "        name,",
+    "    ]);",
+    '    run(&vec!["branch".to_string(), "-D".into(), name]);',
+    '    run(&["branch", "--del", name]);',
+    '    run(&["branch", "--d", name]);',
+    "}",
+  ].join("\n");
+  const hits = branchDeleteHits(src);
+  assert.deepEqual(
+    hits.map((h) => [h.fn, h.line]),
+    [2, 3, 4, 5, 6, 7, 8, 13, 14, 15].map((line) => ["deletes", line]),
+  );
+  for (const h of hits) {
+    assert.equal(h.allowlisted, false);
+    assert.equal("failClosed" in h, false);
+    assert.match(h.fix, /check M: a local branch ref delete goes only through git::branches::delete_branch_ref_at/);
+  }
+});
+
+test("branch-delete check reads a required option value as a value, never a flag", () => {
+  const hitsOf = (argv) => branchDeleteHits(`fn f(name: &str, key: &str) { run(&${argv}); }`);
+  // git takes each `-`-led element here as the option's value and deletes nothing.
+  for (const argv of [
+    '["branch", "--sort", "-committerdate"]',
+    '["branch", "--sort", "-creatordate"]',
+    '["branch", "--sort", "-authordate"]',
+    '["branch", "--sort", "-taggerdate"]',
+    '["branch", "--format", "-d"]',
+    '["branch", "--points-at", "-D"]',
+    '["branch", "--set-upstream-to", "-d", name]',
+    '["branch", "-u", "-D", name]',
+    '["branch", "--sort", key]',
+  ]) {
+    assert.deepEqual(hitsOf(argv), [], argv);
+  }
+  // Each of these is reported: the flag sits outside the value, the value is stuck
+  // to its option, the option's value is optional, or a value option is itself
+  // another's value. An abbreviated option is not known, so its value is read.
+  for (const argv of [
+    '["branch", "--sort", "-committerdate", "-D", name]',
+    '["branch", "-D", "--sort", "-committerdate", name]',
+    '["branch", "--sort=-committerdate", "-d", name]',
+    '["branch", "--sort", key, "-D", name]',
+    '["branch", "--sort", "--sort", "-d", name]',
+    '["branch", "--format", "--points-at", "-d", name]',
+    '["branch", "--color", "-d", name]',
+    '["branch", "--column", "-d", name]',
+    '["branch", "--abbrev", "-d", name]',
+    '["branch", "--so", "-committerdate"]',
+  ]) {
+    const hits = hitsOf(argv);
+    assert.deepEqual(hits.map((h) => [h.fn, h.line]), [["f", 1]], argv);
+    assert.match(hits[0].fix, /a local branch ref delete goes only through/, argv);
+  }
+});
+
+test("branch-delete check skips an option value only where it can trust the position", () => {
+  const U = undefined;
+  const hitsOf = (elems) =>
+    branchDeleteHits(
+      `fn f(name: &str) { run(&[${elems.map((v) => (v === U ? "name" : JSON.stringify(v))).join(", ")}]); }`,
+    );
+  // [reported, the elements after "branch"]; U is a non-literal.
+  const rows = [
+    // Only known elements precede the value option, so its value is skipped.
+    [false, ["--sort", "-committerdate"]],
+    [false, ["--sort", "-creatordate"]],
+    [false, ["--format", "-d"]],
+    [false, ["--points-at", "-D"]],
+    [false, ["--set-upstream-to", "-d", U]],
+    [false, ["-u", "-D", U]],
+    // Pins only the over-broad direction: a non-literal is never a flag.
+    [false, ["--sort", U]],
+    [false, ["--sort", "-committerdate", "--format", "-D", U]],
+    [false, ["-a", "--sort", "-committerdate"]],
+    [false, ["--sort", "-committerdate", "--format", U]],
+    [false, ["--format=%(refname)", "--sort", "-committerdate"]],
+    [false, ["-t", "--sort", "-D", U]],
+    [false, ["-u", "y", "--sort", "-D", U]],
+    // A delete flag outside any value.
+    [true, ["--sort", "-committerdate", "-D", U]],
+    [true, ["-D", "--sort", "-committerdate", U]],
+    [true, ["--sort=-committerdate", "-d", U]],
+    [true, ["--sort", U, "-D", U]],
+    [true, ["--sort", "--sort", "-d", U]],
+    [true, ["--format", "--points-at", "-d", U]],
+    [true, ["--color", "-d", U]],
+    [true, ["--column", "-d", U]],
+    [true, ["--abbrev", "-d", U]],
+    // git reads the value option as an earlier element's value and deletes x.
+    [true, ["--so", "--sort", "-D", U]],
+    [true, ["--form", "-u", "-D", U]],
+    [true, [U, "-u", "-D", U]],
+    [true, ["-fu", "--sort", "-D", "--no-set-upstream-to", U]],
+    [true, ["-vu", "-u", "-D", "--no-set-upstream-to", U]],
+    [true, ["--force", "--sort", "--sort", "-D", U]],
+    [true, ["--verbose", "--sort", "--sort", "-D", U]],
+    [true, [U, "--sort", "--sort", "-D", U]],
+    // Reported, though git keeps x: git reads the delete-shaped element as an
+    // option's value.
+    [true, ["--so", "-committerdate"]],
+    [true, ["-fu", "-u", "-u", "-D", "--no-set-upstream-to", U]],
+    // After an element that may take a value, nothing is skipped.
+    [true, ["--verbose", "--sort", "-committerdate"]],
+    [true, ["--", "--sort", "-D", U]],
+  ];
+  for (const [reported, tail] of rows) {
+    const label = JSON.stringify(["branch", ...tail]);
+    const hits = hitsOf(["branch", ...tail]);
+    assert.equal(hits.length, reported ? 1 : 0, label);
+    if (reported) {
+      assert.equal("failClosed" in hits[0], false, label);
+      assert.match(
+        hits[0].fix,
+        /a local branch ref delete goes only through/,
+        label,
+      );
+    }
+  }
+  // Without a resolved verb nothing is skipped either, and the hit fails closed.
+  for (const elems of [
+    [U, "branch", "--so", "--sort", "-D", U],
+    [U, "branch", "--sort", "-D", U],
+    ["-C", "branch", U, "--sort", "-D", U],
+    ["-C", "branch", "--sort", "-D", U],
+  ]) {
+    const hits = hitsOf(elems);
+    const label = JSON.stringify(elems);
+    assert.equal(hits.length, 1, label);
+    assert.equal(hits[0].failClosed, true, label);
+    assert.match(hits[0].fix, /cannot resolve the verb/, label);
+  }
+});
+
+test("branch-delete check flags update-ref -d on a branch ref", () => {
+  const src = [
+    "async fn deletes(repo: &str, n: &str, tip: &str, msg: &str) {",
+    '    run(&["update-ref", "-d", "refs/heads/x"]);',
+    '    run(&["update-ref", "-d", &format!("refs/heads/{n}")]);',
+    "    let full_ref = branch_full_ref(n)?;",
+    '    run(&["update-ref", "--no-deref", "-d", &full_ref, tip]);',
+    '    run(&["update-ref", "-m", msg, "-d", "refs/heads/x"]);',
+    '    run(&["update-ref", "-d", "HEAD"]);',
+    '    let r = "refs/heads/x";',
+    '    run(&["update-ref", "-d", r]);',
+    '    let full = format!("refs/heads/{n}");',
+    '    run(&["update-ref", "-d", full.as_str(), tip]);',
+    "}",
+  ].join("\n");
+  const hits = branchDeleteHits(src);
+  assert.deepEqual(
+    hits.map((h) => [h.fn, h.line]),
+    [2, 3, 5, 6, 7, 9, 11].map((line) => ["deletes", line]),
+  );
+  for (const h of hits) {
+    assert.equal(h.allowlisted, false);
+    assert.equal("failClosed" in h, false);
+    assert.match(h.fix, /delete_branch_ref_at/);
+  }
+  // Spelled branch refs earn the branch fix; a variable is opaque, even one
+  // bound to a branch literal or template.
+  for (const i of [0, 1, 3, 4]) {
+    assert.match(hits[i].fix, /a local branch ref delete goes only through/);
+  }
+  for (const i of [2, 5, 6]) {
+    assert.match(hits[i].fix, /cannot resolve this `update-ref -d` ref/);
+  }
+});
+
+test("branch-delete check reads a ref as Rust cooks it, refs/heads/ in any ASCII case", () => {
+  // A template's escapes and line continuations cook before format! reads it,
+  // and a case-folding disk deletes the loose branch through refs/HEADS/<name>.
+  const src = (...body) => ["fn f(n: &str) {", ...body, "}"].join("\n");
+  const use = (ref) => `    run(&["update-ref", "-d", ${ref}]);`;
+  for (const body of [
+    [use(String.raw`&format!("refs/\x68eads/{n}")`)],
+    [use(String.raw`&format!("refs/h\u{65}ads/{n}")`)],
+    [use(String.raw`&format!("refs/\u{68}eads/{n}")`)],
+    ['    run(&["update-ref", "-d", &format!("refs/\\', '        heads/{n}")]);'],
+    [use(String.raw`format!("refs/\x68eads/{n}").as_str()`)],
+    [use('"refs/HEADS/x"')],
+    [use('&format!("refs/Heads/{n}")')],
+    [use('&format!["refs/heads/{n}"]')],
+    ['    run(&["update-ref", "-d", "refs/\\', '\t heads/x"]);'],
+  ]) {
+    const hits = branchDeleteHits(src(...body));
+    const label = body.join("\n");
+    assert.equal(hits.length, 1, label);
+    assert.equal("failClosed" in hits[0], false, label);
+    assert.match(hits[0].fix, /a local branch ref delete goes only through/, label);
+  }
+  // A raw template keeps its backslash at run time, so it names no branch; a
+  // continuation keeps a no-break space, so the namespace is not refs/heads/;
+  // only ASCII letters fold, so a long s (U+017F) spells no refs/heads/.
+  for (const body of [
+    [use(String.raw`&format!(r"refs/\x68eads/{n}")`)],
+    [use(String.raw`&format!(r#"refs/\x68eads/{n}"#)`)],
+    [use('&format!{"refs/tags/{n}"}')],
+    ['    run(&["update-ref", "-d", "refs/\\', `${String.fromCharCode(0xa0)}heads/x"]);`],
+    [use(`"refs/head${String.fromCharCode(0x17f)}/x"`)],
+  ]) {
+    assert.deepEqual(branchDeleteHits(src(...body)), [], body.join("\n"));
+  }
+  // A method chained onto any spelling of format! can rewrite it, and an
+  // escape Rust refuses leaves the literal unread: both are opaque.
+  for (const body of [
+    [use('&format!["refs/tags/{n}"].replace("tags", "heads")')],
+    [use('&format!{"refs/tags/{n}"}.to_lowercase()')],
+    [use('&format ! ("refs/tags/{n}").replace("tags", "heads")')],
+    [use('&format!("refs/remotes/o/{n}").replace("remotes/o", "heads")')],
+    [use(String.raw`&format!("refs/\u{110000}eads/{n}")`)],
+    [use(String.raw`"refs/\u{110000}eads/x"`)],
+    [use(String.raw`"refs/\u{_}heads/x"`)],
+    [use(String.raw`"refs/\u{d800}heads/x"`)],
+    [use(String.raw`"refs/\u{0000068}eads/x"`)],
+    [use(String.raw`"refs/\u{}heads/x"`)],
+    [String.raw`    let r = "refs/\u{110000}eads/x";`, use("r")],
+    [String.raw`    let r = format!("refs/h\x65ads/{n}");`, use("&r")],
+  ]) {
+    const label = body.join("\n");
+    const hits = branchDeleteHits(src(...body));
+    assert.equal(hits.length, 1, label);
+    assert.match(hits[0].fix, /cannot resolve this `update-ref -d` ref/, label);
+  }
+});
+
+test("branch-delete check finds an update-ref delete in any option order", () => {
+  // git permutes update-ref's options: each of these deletes the branch.
+  const orders = (ref) => [
+    `["update-ref", "-d", "--no-deref", ${ref}]`,
+    `["update-ref", "-d", "-m", "msg", ${ref}]`,
+    `["update-ref", ${ref}, "-d"]`,
+    `["update-ref", "--no-deref", "-d", ${ref}, oid]`,
+    `["update-ref", "-dm", msg, ${ref}]`,
+    `["update-ref", "-d", "--", ${ref}]`,
+  ];
+  const src = (argv) =>
+    [
+      "fn f(n: &str, oid: &str, msg: &str) {",
+      "    let full_ref = branch_full_ref(n)?;",
+      `    run(&${argv});`,
+      "}",
+    ].join("\n");
+  for (const [ref, fix] of [
+    ['"refs/heads/x"', /a local branch ref delete goes only through/],
+    ["&full_ref", /cannot resolve this `update-ref -d` ref/],
+  ]) {
+    for (const argv of orders(ref)) {
+      const hits = branchDeleteHits(src(argv));
+      assert.deepEqual(hits.map((h) => [h.fn, h.line]), [["f", 3]], argv);
+      assert.equal("failClosed" in hits[0], false, argv);
+      assert.match(hits[0].fix, fix, argv);
+    }
+  }
+  for (const argv of [
+    '["update-ref", "-d", "--no-deref", "refs/tags/x"]',
+    '["update-ref", "-d", "-m", "msg", "refs/remotes/o/x"]',
+    '["update-ref", "-dm", msg, "refs/remotes/o/x", oid]',
+    '["update-ref", "-d", "--", "refs/tags/x"]',
+  ]) {
+    assert.deepEqual(branchDeleteHits(src(argv)), [], argv);
+  }
+  // An option the check does not know, before the ref, leaves the ref unread.
+  for (const argv of [
+    '["update-ref", "-d", "--deref", "refs/tags/x"]',
+    '["update-ref", "-0", "-d", "refs/tags/x"]',
+  ]) {
+    const hits = branchDeleteHits(src(argv));
+    assert.deepEqual(hits.map((h) => [h.fn, h.line]), [["f", 3]], argv);
+    assert.match(hits[0].fix, /cannot resolve this `update-ref -d` ref/, argv);
+  }
+});
+
+test("branch-delete check reads every variable ref as opaque, whatever binds it", () => {
+  const fn = (...body) => ["fn f(r: &str, n: &str, xs: &[&str]) {", ...body, "}"].join("\n");
+  // No declaration is resolved: a `let` of a tag, remote or branch literal or
+  // template, one on the use's own line, a mutable, shadowed or block-scoped
+  // binding, a `for`, closure, pattern or match-arm binding, a parameter.
+  for (const src of [
+    fn('    let r = format!("refs/remotes/o/{n}").replace("remotes/o", "heads");', '    run(&["update-ref", "-d", &r]);'),
+    fn('    let mut r = "refs/tags/x".to_string();', '    r = format!("refs/heads/{n}");', '    run(&["update-ref", "-d", &r]);'),
+    fn('    let mut r = String::from("refs/tags/x");', '    run(&["update-ref", "-d", &r]);'),
+    fn('    let q = "refs/tags/x";', '    let r = q;', "    r += n;", '    run(&["update-ref", "-d", r]);'),
+    fn('    let r = "refs/remotes/o/x";', '    for r in xs { run(&["update-ref", "-d", r]); }'),
+    fn('    let r = "refs/remotes/o/x";', '    xs.iter().for_each(|r| { run(&["update-ref", "-d", r]); });'),
+    fn('    let r = "refs/remotes/o/x";', "    xs.iter().for_each(|x| {", "        let (_, r) = split(x);", '        run(&["update-ref", "-d", r]);', "    });"),
+    fn('    let r = "refs/tags/x";', '    if let Some(r) = branch_ref(n) { run(&["update-ref", "-d", r]); }'),
+    fn('    let r = "refs/tags/x";', '    match branch_ref(n) { Some(r) => run(&["update-ref", "-d", r]), None => {} }'),
+    fn("    {", '        let r = "refs/tags/x";', "        keep(r);", "    }", '    run(&["update-ref", "-d", r]);'),
+    fn('    let r = "-m";', '    run(&["update-ref", "-d", r, "refs/heads/x"]);'),
+    fn('    let note = r#"let r = "refs/tags/x";"#;', '    run(&["update-ref", "-d", r]);'),
+    fn('    let note = r#"', '        let r = "refs/tags/x";', '    "#;', '    run(&["update-ref", "-d", r]);'),
+    fn('    let r = "refs/tags/x";', "    for r in xs {", '        let note = r#"let r = "refs/tags/x";"#;', '        run(&["update-ref", "-d", r]);', "    }"),
+    fn('    let r = "refs/tags/x"; let r = format!("refs/heads/{n}");', '    run(&["update-ref", "-d", &r]);'),
+    fn('    let r = "refs/tags/x"; let r = r.replace("tags", "heads");', '    run(&["update-ref", "-d", &r]);'),
+    fn('    let r = "refs/tags/x"; xs.iter().for_each(|r| run(&["update-ref", "-d", r]));'),
+    fn('    run(&["update-ref", "-d", r]); let r = "refs/tags/x";'),
+    fn("    run(&[", '        "update-ref", "-d",', '        r]); let r = "refs/tags/x";'),
+    fn('    let r = "refs/tags/x";', '    for r in xs { run(&["update-ref", "-d", r]); } let r = "refs/tags/y";'),
+    fn("    {", '        let r = "refs/tags/x";', '    } run(&["update-ref", "-d", r]);'),
+    fn('    let r = format!("refs/heads/{n}");', '    let note = r#"let r = "refs/tags/x";"#;', '    run(&["update-ref", "-d", &r]);'),
+    fn('    let r = format!("refs/heads/{n}");', '    run(&["update-ref", "-d", &r]); let r = "refs/tags/x";'),
+    fn('    let r = "refs/tags/x";', '    if r == "x" { keep(r); }', '    let s = "r = 1 | r |";', '    run(&["update-ref", "-d", r]);'),
+    fn('    let r = "refs/tags/x";', "    {", "        keep(r);", "    }", '    run(&["update-ref", "-d", r]);'),
+    fn('    let p = "refs/remotes/o/x".to_string();', '    run(&["update-ref", "-d", p.as_str()]);'),
+    fn('    let r = "refs/tags/x";', '    run(&["update-ref", "-d", r]);'),
+    fn('    let r: &str = "refs/tags/x";', '    run(&["update-ref", "-d", r]);'),
+    fn("    let r =", '        "refs/tags/x";', '    run(&["update-ref", "-d", r]);'),
+    fn('    let r = format!("refs/remotes/o/{n}");', '    run(&["update-ref", "-d", &r]);'),
+    fn('    let note = "let r = 1;"; let r = "refs/tags/x";', '    run(&["update-ref", "-d", r]);'),
+    fn('    let r = "refs/tags/x"; run(&["update-ref", "-d", r]);'),
+    fn('    let r = "refs/tags/x";', '    run(&["update-ref", "-d", r]); xs.iter().for_each(|r| keep(r));'),
+    fn('    let r = "refs/tags/x";', '    run(&["update-ref", "-d", r]); for r in xs { keep(r); }'),
+    fn('    let r = "refs/tags/x"; run(&["update-ref", "-d", r]); let r = "refs/tags/y";'),
+    fn('    let p = "refs/remotes/origin/x";', '    run(&["update-ref", "-d", &p]);'),
+  ]) {
+    const hits = branchDeleteHits(src);
+    assert.equal(hits.length, 1, src);
+    assert.equal("failClosed" in hits[0], false, src);
+    assert.match(hits[0].fix, /cannot resolve this `update-ref -d` ref/, src);
+  }
+});
+
+test("branch-delete check reads a ref bound beside closures and `||` as opaque", () => {
+  const fn = (ns, between) =>
+    [
+      "fn f(n: &str, xs: &[&str], a: bool, b: bool, x: bool, y: bool) {",
+      `    let pin = format!("refs/${ns}/x/{n}");`,
+      between,
+      '    run(&["update-ref", "-d", &pin]);',
+      "}",
+    ].join("\n");
+  // Whatever sits between the `let` and the use, an operator or a closure
+  // parameter of the same name, the variable is opaque in either namespace.
+  for (const between of [
+    "    if a || pin.is_empty() || b { return; }",
+    "    if x || pin.is_empty() { return; }",
+    "    if pin.is_empty() || y { return; }",
+    "    let m = a || pin.len() | 1;",
+    "    let m = 1 | pin.len() || b;",
+    // rustfmt's wrapped condition: the operator starts a continuation line.
+    [
+      "    if a",
+      "        || pin.is_empty()",
+      "        || b",
+      "    {",
+      "        return;",
+      "    }",
+    ].join("\n"),
+    [
+      "    if a || pin.is_empty() ||",
+      "        b",
+      "    {",
+      "        return;",
+      "    }",
+    ].join("\n"),
+    // A zero-parameter closure binds nothing.
+    "    let c = || pin.len();",
+    "    let c = move || pin.len();",
+  ]) {
+    for (const ns of ["gitdesktop", "heads"]) {
+      const hits = branchDeleteHits(fn(ns, between));
+      assert.equal(hits.length, 1, between);
+      assert.match(
+        hits[0].fix,
+        /cannot resolve this `update-ref -d` ref/,
+        between,
+      );
+    }
+  }
+  for (const between of [
+    "    xs.iter().for_each(|pin| keep(pin));",
+    "    xs.iter().for_each(|a, pin| keep(pin));",
+    "    let g = move |pin: &str| keep(pin);",
+    "    xs.iter().for_each(|(pin, _)| keep(pin));",
+    "    let g = |pin| a || b;",
+    "    let g = a | pin | b;",
+    "    let g = |pin: &'static str||| run(pin);",
+    "    let g = |_x: u8||pin: &str| run(pin);",
+    "    let g = |pin: &'static str||x: u8| run(pin);",
+    "    let g = |pin: &'static str|| x: u8| run(pin);",
+    "    let g = |pin: u8||| true;",
+    "    let g = |pin||x| x;",
+    "    let g = |pin: &'static str| || run(pin);",
+    "    let g = |pin: &'static str || x: u8| run(pin);",
+    "    let g = |pin: &'static str ||\n        x: u8| run(pin);",
+    "    let g = |_a: u8\n        || pin: &str| run(pin);",
+    "    let g = || |pin: &str| run(pin);",
+    "    let g = |(Err(e)|Ok(pin))|keep(pin);",
+  ]) {
+    for (const ns of ["gitdesktop", "heads"]) {
+      const hits = branchDeleteHits(fn(ns, between));
+      assert.equal(hits.length, 1, between);
+      assert.match(
+        hits[0].fix,
+        /cannot resolve this `update-ref -d` ref/,
+        between,
+      );
+    }
+  }
+});
+
+test("branch-delete check passes non-delete and non-branch argv", () => {
+  for (const argv of [
+    '["branch", "-f", n, "HEAD"]',
+    '["branch", "--force", n]',
+    '["branch", "-m", "--", a, b]',
+    '["branch", &flag, "--", b]',
+    '["branch", "--no-delete", "--", b]',
+    '["update-ref", "--no-deref", "-d", "HEAD"]',
+    '["update-ref", "-d", &format!("refs/remotes/{r}/{n}")]',
+    '["update-ref", "--no-deref", "-d", "MERGE_AUTOSTASH", &stash]',
+    '["update-ref", "-d", "refs/gitdesktop/pin"]',
+    '["update-ref", "refs/heads/x", sha]',
+    '["update-ref", "--no-deref", "-m", "restored", full_ref, tip, &absent]',
+    '["tag", "-d", name]',
+    '["push", "origin", "--delete", "x"]',
+    '["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]',
+    '["pick", "drop", "update-ref", "-d"]',
+  ]) {
+    assert.deepEqual(branchDeleteHits(`fn keep() { run(&${argv}); }`), [], argv);
+  }
+});
+
+test("branch-delete check: each kind of site its header lists as not seen gives no hit", () => {
+  // These rows pin check M's "Not seen" list: each gives no hit today. A row
+  // that starts reporting means the check now sees it, and the header changes
+  // with it.
+  const fn = (...body) =>
+    ["fn f(n: &str, flag: &str, verb: &str, xs: &[&str]) {", ...body, "}"].join(
+      "\n",
+    );
+  for (const [kind, body] of [
+    ["a delete flag held in a variable", ['    run(&["branch", flag, n]);']],
+    [
+      "a delete flag held in a format!",
+      ['    run(&["branch", &format!("-{flag}"), n]);'],
+    ],
+    ["a branch verb held in a variable", ['    run(&[verb, "-D", n]);']],
+    [
+      "an update-ref verb held in a variable",
+      ['    run(&[verb, "-d", "refs/heads/x"]);'],
+    ],
+    [
+      "update-ref's -d held in a variable",
+      ['    run(&["update-ref", flag, "refs/heads/x"]);'],
+    ],
+    [
+      "a git program element before branch",
+      ['    run(&["git", "branch", "-D", n]);'],
+    ],
+    [
+      "a git program element before update-ref",
+      ['    run(&["git", "update-ref", "-d", "refs/heads/x"]);'],
+    ],
+    [
+      "a cmd /C git argv",
+      ['    run(&["/C", "git", "update-ref", "-d", "refs/heads/x"]);'],
+    ],
+    [
+      "argv assembled across statements",
+      [
+        '    let del = ["-D", n];',
+        '    run(&[&["branch"][..], &del[..]].concat());',
+      ],
+    ],
+    [
+      "argv assembled across functions",
+      ['    run(&[&["branch"][..], &delete_flags(n)[..]].concat());'],
+    ],
+    [
+      "argv grown by .push",
+      [
+        '    let mut a = vec!["branch"];',
+        '    a.push("-D");',
+        "    a.push(n);",
+        "    run(&a);",
+      ],
+    ],
+    [
+      "argv grown by .extend",
+      [
+        '    let mut a = vec!["update-ref"];',
+        '    a.extend(["-d", "refs/heads/x"]);',
+        "    run(&a);",
+      ],
+    ],
+    [
+      "a builder chain",
+      ['    Command::new("git").arg("branch").arg("-D").arg(n);'],
+    ],
+    ["a command inside one string", ['    sh("git branch -D x");']],
+    [
+      "an update-ref --stdin delete instruction",
+      ['    run_input(&["update-ref", "--stdin"], "delete refs/heads/x");'],
+    ],
+    [
+      "an update-ref to the all-zero oid",
+      [
+        '    run(&["update-ref", "refs/heads/x", "0000000000000000000000000000000000000000"]);',
+      ],
+    ],
+    [
+      "a symbolic ref other than HEAD",
+      ['    run(&["update-ref", "-d", "main-worktree/HEAD"]);'],
+    ],
+    ["symbolic-ref -d", ['    run(&["symbolic-ref", "-d", "refs/heads/x"]);']],
+    [
+      "symbolic-ref --delete",
+      ['    run(&["symbolic-ref", "--delete", "refs/heads/x"]);'],
+    ],
+    ["a rename with -m", ['    run(&["branch", "-m", n, "y"]);']],
+    ["a rename with -M", ['    run(&["branch", "-M", n, "y"]);']],
+    ["push . --delete <name>", ['    run(&["push", ".", "--delete", n]);']],
+    ["push . :<name>", ['    run(&["push", ".", &format!(":{n}")]);']],
+    ["push . :refs/heads/x", ['    run(&["push", ".", ":refs/heads/x"]);']],
+    [
+      "a loose ref file removed from disk",
+      ['    std::fs::remove_file(git_dir.join("refs/heads/x"))?;'],
+    ],
+  ]) {
+    assert.deepEqual(branchDeleteHits(fn(...body)), [], kind);
+  }
+  // The same fixture with a delete the check sees reports.
+  assert.equal(
+    branchDeleteHits(fn('    run(&["branch", "-D", n]);')).length,
+    1,
+  );
+});
+
+test("branch-delete check ignores comments and test modules", () => {
+  for (const argv of [
+    '["branch", "-D", "--", name]',
+    '["update-ref", "-d", "refs/heads/x"]',
+    '["update-ref", "-d", "HEAD"]',
+  ]) {
+    // The same argv in production code is a hit, so each case below is live.
+    assert.equal(branchDeleteHits(`fn f() { run(&${argv}); }`).length, 1, argv);
+    for (const src of [
+      ["fn f() {", `    // run(&${argv});`, "}"],
+      ["fn f() {", `    /// run(&${argv});`, "}"],
+      ["fn f() {", `    /* run(&${argv}); */`, "}"],
+      ["#[cfg(test)]", "mod tests {", `    fn helper() { run(&${argv}); }`, "}"],
+      ["#[cfg(test)] #[allow(dead_code)] mod t {", `    fn helper() { run(&${argv}); }`, "}"],
+    ]) {
+      assert.deepEqual(branchDeleteHits(src.join("\n")), [], src.join(" / "));
+    }
+  }
+});
+
+test("branch-delete check honours its allowlist by file and fn", () => {
+  const src = [
+    "fn primitive() {",
+    '    run(&["update-ref", "-d", "refs/heads/x"]);',
+    "}",
+    "fn other() {",
+    '    run(&["update-ref", "-d", "refs/heads/x"]);',
+    "}",
+  ].join("\n");
+  const verdicts = (list) =>
+    branchDeleteHits(src, list, "git/branches/delete.rs").map((h) => [h.fn, h.allowlisted]);
+  const row = (file) => [{ file, fn: "primitive", rationale: "r" }];
+  assert.deepEqual(
+    branchDeleteHits(src, [], "git/branches/delete.rs").map((h) => [h.fn, h.line]),
+    [
+      ["primitive", 2],
+      ["other", 5],
+    ],
+  );
+  assert.deepEqual(verdicts(row("git/branches/delete.rs")), [
+    ["primitive", true],
+    ["other", false],
+  ]);
+  assert.deepEqual(verdicts(row("git/ops.rs")), [
+    ["primitive", false],
+    ["other", false],
+  ]);
+  assert.deepEqual(verdicts([]), [
+    ["primitive", false],
+    ["other", false],
+  ]);
+});
+
+test("branch-delete check fails closed on unreadable input", () => {
+  for (const [src, reason, fn] of [
+    ['fn f() { let s = "unterminated', /never closes/, "<unreadable>"],
+    ['fn f() { run(&["branch", "-D", x', /cannot bound/, "f"],
+    ['fn f() { run(&["update-ref", "-d", x', /cannot bound/, "f"],
+    ['fn f() { run(&[x, "branch", "-D", y]); }', /cannot resolve the verb/, "f"],
+    ['fn f() { run(&[x, "update-ref", "-d", y]); }', /cannot resolve the verb/, "f"],
+  ]) {
+    // Even a row naming the reported fn leaves these hits unallowlisted.
+    const hits = branchDeleteHits(src, [{ file: "git/fixture.rs", fn, rationale: "r" }]);
+    assert.deepEqual(hits.map((h) => [h.fn, h.line]), [[fn, 1]], src);
+    assert.equal(hits[0].allowlisted, false, src);
+    assert.equal(hits[0].failClosed, true, src);
+    assert.match(hits[0].fix, reason);
+  }
+});
+
+test("branch-delete check: allowlist rows each carry a rationale", () => {
+  assert.ok(LOCAL_BRANCH_DELETE_ALLOWLIST.length > 0);
+  const seen = new Set();
+  for (const row of LOCAL_BRANCH_DELETE_ALLOWLIST) {
+    assert.equal(typeof row.file, "string");
+    assert.equal(typeof row.fn, "string");
+    assert.equal(typeof row.rationale, "string", `${row.file} ${row.fn}`);
+    assert.ok(row.rationale.trim().length > 0, `${row.file} ${row.fn}`);
+    const key = `${row.file} fn ${row.fn}`;
+    assert.ok(!seen.has(key), `duplicate row ${key}`);
+    seen.add(key);
+  }
+});
+
+test("branch-delete check fails closed on an opaque update-ref ref", () => {
+  const opaque = (body) => ["fn opaque(&self, ref_param: &str) {", body, "}"].join("\n");
+  for (const body of [
+    '    run(&["update-ref", "--no-deref", "-d", self.name(), cur]);',
+    '    run(&["update-ref", "-d", ref_param]);',
+    '    run(&["update-ref", "-d", &self.target]);',
+    '    run(&["update-ref", "-d", &pin_ref(n)]);',
+    '    for name in ["AUTO_MERGE"] { run(&["update-ref", "--no-deref", "-d", name]); }',
+    '    run(&["update-ref", "-d", &format!("{prefix}{n}")]);',
+    '    run(&["update-ref", "-d"]);',
+  ]) {
+    const hits = branchDeleteHits(opaque(body));
+    assert.deepEqual(hits.map((h) => [h.fn, h.line]), [["opaque", 2]], body);
+    assert.equal(hits[0].allowlisted, false, body);
+    assert.equal("failClosed" in hits[0], false, body);
+    assert.match(hits[0].fix, /cannot resolve/, body);
+    assert.match(hits[0].fix, /delete_branch_ref_at/, body);
+  }
+  // Unlike the unreadable-input arms, an opaque ref is allowlistable.
+  const listed = branchDeleteHits(
+    opaque('    run(&["update-ref", "--no-deref", "-d", self.name(), cur]);'),
+    [{ file: "git/fixture.rs", fn: "opaque", rationale: "r" }],
+  );
+  assert.deepEqual(listed.map((h) => [h.fn, h.allowlisted]), [["opaque", true]]);
+  for (const body of [
+    '    run(&["update-ref", "--no-deref", "-d", "CHERRY_PICK_HEAD"]);',
+    '    run(&["update-ref", "-d", "refs/gitdesktop/pr-checkout/1-2"]);',
+  ]) {
+    assert.deepEqual(branchDeleteHits(opaque(body)), [], body);
+  }
+});
+
+test("branch-delete check's corpus records the primitive's own delete", () => {
+  const group = 'run(&["update-ref", "--no-deref", "-d", &full_ref, tip]);';
+  const primitive = (name = "delete_branch_ref_at", body = group) =>
+    [`async fn ${name}(repo: &str, full_ref: &str, tip: &str) {`, `    ${body}`, "}"].join("\n");
+  const corpusOf = (src, file = "git/branches/delete.rs", corpus = { primitive: false }) => {
+    branchDeleteHits(src, [], file, corpus);
+    return corpus;
+  };
+  assert.deepEqual(corpusOf(primitive()), { primitive: true });
+  assert.deepEqual(corpusOf(primitive(), "git/other.rs"), { primitive: false });
+  assert.deepEqual(corpusOf(primitive("delete_branch_ref_moved")), { primitive: false });
+  assert.deepEqual(corpusOf(primitive(undefined, `// ${group}`)), { primitive: false });
+  assert.deepEqual(
+    corpusOf(["#[cfg(test)]", "mod tests {", primitive(), "}"].join("\n")),
+    { primitive: false },
+  );
+  assert.deepEqual(
+    corpusOf(primitive(undefined, 'run(&["branch", "-D", n]);')),
+    { primitive: false },
+  );
+  // A later file without the primitive never clears what an earlier one set.
+  assert.deepEqual(corpusOf("fn x() {}", "git/ops.rs", { primitive: true }), {
+    primitive: true,
+  });
+});
+
+test("branch-delete check's empty corpus is a hit, never a pass", () => {
+  for (const corpus of [{ primitive: false }, undefined]) {
+    const hits = [];
+    reportEmptyBranchDeleteScope(hits, corpus);
+    assert.deepEqual(
+      hits.map((h) => [h.file, h.fn, h.allowlisted]),
+      [["git/branches/delete.rs", "<empty scope>", false]],
+    );
+    assert.equal(hits[0].line, 0);
+    assert.equal(hits[0].failClosed, true);
+    assert.match(hits[0].fix, /delete_branch_ref_at/);
+  }
+  const hits = [];
+  reportEmptyBranchDeleteScope(hits, { primitive: true });
+  assert.deepEqual(hits, []);
+});
+
+test("branch-delete check goes red on an in-memory mutation of the real primitive", () => {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const src = readFileSync(join(root, "src-tauri/src/git/branches/delete.rs"), "utf8")
+    .split("\r\n")
+    .join("\n");
+  const run = (text) => {
+    const corpus = { primitive: false };
+    const hits = branchDeleteHits(text, LOCAL_BRANCH_DELETE_ALLOWLIST, "git/branches/delete.rs", corpus);
+    return { pairs: hits.map((h) => [h.fn, h.allowlisted]), primitive: corpus.primitive };
+  };
+  assert.deepEqual(run(src), {
+    pairs: [["delete_branch_ref_at", true]],
+    primitive: true,
+  });
+  const moved = src.replace(/\bfn delete_branch_ref_at\(/, "fn delete_branch_ref_moved(");
+  assert.notEqual(moved, src);
+  assert.deepEqual(run(moved), {
+    pairs: [["delete_branch_ref_moved", false]],
+    primitive: false,
+  });
+  const smuggled = [
+    src,
+    "async fn smuggled(repo: &str, name: &str) {",
+    '    let _ = run_git_raw(Some(repo), &["branch", "-D", "--", name], DEFAULT_TIMEOUT).await;',
+    "}",
+    "",
+  ].join("\n");
+  assert.deepEqual(run(smuggled), {
+    pairs: [
+      ["delete_branch_ref_at", true],
+      ["smuggled", false],
+    ],
+    primitive: true,
+  });
 });
 
 test("a retiring allowlist entry with no match notes, a plain one fails", () => {
@@ -6748,6 +9223,74 @@ test("an unresolvable stderr binding fails closed", () => {
   assert.equal(hits.length, 1);
   assert.equal(hits[0].fn, "passthrough");
   assert.match(hits[0].fix, /cannot resolve/);
+  // A second declaration on the binding's line leaves no one initializer.
+  const shadowed = [
+    "async fn shadowed(out: GitOutput) -> AppError {",
+    "    let report = out.full_failure_text(); let report = out.stderr;",
+    "    AppError::Git {",
+    "        code: out.code,",
+    "        stderr: report,",
+    "    }",
+    "}",
+  ].join("\n");
+  const same = [];
+  checkStderrOnlyGitError("fixture.rs", shadowed, shadowed.split("\n"), same);
+  assert.deepEqual(
+    same.map((h) => h.fn),
+    ["shadowed"],
+  );
+  assert.match(same[0].fix, /cannot resolve/);
+  // Nor does a declaration after the field on its line answer for it.
+  const later = [
+    "async fn later(out: GitOutput, report: String) -> AppError {",
+    "    let e = AppError::Git { code: out.code, stderr: report }; let report = out.full_failure_text();",
+    "    e",
+    "}",
+  ].join("\n");
+  const after = [];
+  checkStderrOnlyGitError("fixture.rs", later, later.split("\n"), after);
+  assert.deepEqual(
+    after.map((h) => h.fn),
+    ["later"],
+  );
+  assert.match(after[0].fix, /cannot resolve/);
+  // A lookup without the use's column answers nothing.
+  assert.equal(bindingInitializer(['    let r = "x"; use(r);'], 0, "r"), null);
+});
+
+test("a string spelling a stderr binding's declaration declares nothing", () => {
+  // The `let` is located outside literals, so `report` stays the parameter.
+  const src = [
+    "async fn spelled(code: i32, report: String) -> AppError {",
+    '    let note = "let report = full_failure_text(o);";',
+    "    AppError::Git {",
+    "        code,",
+    "        stderr: report,",
+    "    }",
+    "}",
+  ].join("\n");
+  const hits = [];
+  checkStderrOnlyGitError("fixture.rs", src, src.split("\n"), hits);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].fn, "spelled");
+  assert.match(hits[0].fix, /cannot resolve/);
+  // Nor does a string after a real initializer shape it.
+  const trailing = [
+    "async fn trailing(out: GitOutput) -> AppError {",
+    '    let report = String::from_utf8_lossy(&out.stderr).into_owned(); let _m = "full_failure_text(";',
+    "    AppError::Git {",
+    "        code: out.code,",
+    "        stderr: report,",
+    "    }",
+    "}",
+  ].join("\n");
+  const shaped = [];
+  checkStderrOnlyGitError("fixture.rs", trailing, trailing.split("\n"), shaped);
+  assert.deepEqual(
+    shaped.map((h) => h.fn),
+    ["trailing"],
+  );
+  assert.match(shaped[0].fix, /full_failure_text/);
 });
 
 test("failure_text() substitution is caught apart from the combining helper", () => {
@@ -6803,14 +9346,27 @@ test("a chain of stderr aliases is followed to its shaping", () => {
     "        stderr: report,",
     "    }",
     "}",
+    // Each hop is read before the previous hop's declaration, so a later
+    // redeclaration of `raw` is not the value `report` took.
+    "async fn rebound_hop(out: GitOutput) -> AppError {",
+    "    let raw = out.stderr.clone();",
+    "    let report = raw;",
+    "    let raw = out.full_failure_text();",
+    "    keep(raw);",
+    "    AppError::Git {",
+    "        code: out.code,",
+    "        stderr: report,",
+    "    }",
+    "}",
   ].join("\n");
   const hits = [];
   checkStderrOnlyGitError("fixture.rs", src, src.split("\n"), hits);
   assert.deepEqual(
     hits.map((h) => h.fn),
-    ["chained_bad"],
+    ["chained_bad", "rebound_hop"],
   );
   assert.match(hits[0].fix, /full_failure_text/);
+  assert.match(hits[1].fix, /report on STDOUT/);
 });
 
 test("a cycle of stderr aliases fails closed", () => {
@@ -7120,6 +9676,714 @@ test("check J's empty scope lands on J wherever it sits in the list", () => {
   assert.deepEqual(quiet.hits, []);
   // Losing J from the list fails loudly rather than misrouting.
   assert.throws(() => reportEmptyGhScope([k], []), /check J is missing/);
+});
+
+function hangGuardHits(
+  src,
+  file = "git/fixture.rs",
+  allowlist = TEST_HANG_GUARD_ALLOWLIST,
+  corpus = undefined,
+) {
+  const hits = [];
+  checkTestHangGuard(file, src, src.split("\n"), hits, allowlist, corpus);
+  return hits;
+}
+
+const hangGuardModule = (body) =>
+  `#[cfg(test)]\nmod tests {\n    use super::*;\n${body}\n}\n`;
+
+const hangGuardSites = (hits) => hits.map((h) => `${h.fn}:${h.line}`);
+
+test("check L flags a helper in a test module, its methods and its closures", () => {
+  const src = hangGuardModule(
+    [
+      "    async fn git(dir: &Path, args: &[&str]) -> String {",
+      "        run_git(Some(dir), args, DEFAULT_TIMEOUT).await.unwrap().stdout",
+      "    }",
+      "    pub(crate) fn sync_helper(dir: &Path) {",
+      "        let spawn = |args: &[&str]| run_git_raw(dir, args, DEFAULT_TIMEOUT);",
+      "        spawn(&[]);",
+      "    }",
+      "    impl Fixture {",
+      "        async fn install(&self) {",
+      "            run_git(Some(&self.dir), &[], crate::git::runner::DEFAULT_TIMEOUT).await;",
+      "        }",
+      "    }",
+    ].join("\n"),
+  );
+  const hits = hangGuardHits(src);
+  assert.deepEqual(hangGuardSites(hits), [
+    "git:5",
+    "sync_helper:8",
+    "install:13",
+  ]);
+  for (const h of hits) {
+    assert.equal(h.file, "git/fixture.rs");
+    assert.equal(h.allowlisted, false);
+    assert.match(h.fix, /TEST_GIT_HANG_GUARD/);
+  }
+});
+
+test("check L flags a nested fn inside a test fn as a helper", () => {
+  const src = hangGuardModule(
+    [
+      "    #[tokio::test]",
+      "    async fn a_test() {",
+      "        async fn run(repo: &str, args: &[&str]) {",
+      "            let _ = run_git(Some(repo), args, DEFAULT_TIMEOUT).await;",
+      "        }",
+      '        run("r", &[]).await;',
+      "    }",
+    ].join("\n"),
+  );
+  assert.deepEqual(hangGuardSites(hangGuardHits(src)), ["run:7"]);
+});
+
+test("check L skips qualifiers before reading a cfg(test) fn's attributes", () => {
+  const src = [
+    "#[cfg(test)]",
+    "/// A racing writer for the lock tests.",
+    "pub(crate) async fn racing_git(dir: &Path) {",
+    "    run_git(Some(dir), &[], crate::git::runner::DEFAULT_TIMEOUT).await;",
+    "}",
+    "#[cfg(test)]",
+    'pub unsafe extern "C" fn ffi_helper() {',
+    "    let _ = DEFAULT_TIMEOUT;",
+    "}",
+    "#[cfg(test)]",
+    "pub(in crate::git) const fn budget() -> Duration {",
+    "    DEFAULT_TIMEOUT",
+    "}",
+  ].join("\n");
+  assert.deepEqual(hangGuardSites(hangGuardHits(src)), [
+    "racing_git:4",
+    "ffi_helper:8",
+    "budget:12",
+  ]);
+});
+
+test("check L reads a test fn as a test fn, however its attributes are spelled", () => {
+  const src = hangGuardModule(
+    [
+      "    #[test]",
+      "    fn plain() { let _ = DEFAULT_TIMEOUT; }",
+      "    #[tokio::test]",
+      "    async fn tokio_bare() { let _ = DEFAULT_TIMEOUT; }",
+      '    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]',
+      "    async fn tokio_args() { let _ = DEFAULT_TIMEOUT; }",
+      "    /// Doc comment above the attributes.",
+      "    #[tokio::test]",
+      "    // A note between attributes.",
+      '    #[ignore = "slow ] fn decoy"]',
+      "    /** Block doc. */",
+      '    #[should_panic(expected = "#[test]")]',
+      "    async fn interleaved() {",
+      "        let pick = || start_planned_rebase(None, DEFAULT_TIMEOUT);",
+      "        pick();",
+      "    }",
+      "    #[test] fn one_line() { DEFAULT_TIMEOUT; }",
+    ].join("\n"),
+  );
+  assert.deepEqual(hangGuardHits(src), []);
+});
+
+test("check L leaves production, use lines, comments and literals alone", () => {
+  const src = [
+    "use crate::git::runner::{run_git, DEFAULT_TIMEOUT};",
+    "pub async fn product(dir: &Path) {",
+    "    run_git(Some(dir), &[], DEFAULT_TIMEOUT).await;",
+    "}",
+    "#[cfg(any(unix, test))]",
+    "fn shared_with_production() { let _ = DEFAULT_TIMEOUT; }",
+    "const BUDGET: Duration = DEFAULT_TIMEOUT;",
+    hangGuardModule(
+      [
+        "    use crate::git::runner::{",
+        "        run_git,",
+        "        DEFAULT_TIMEOUT,",
+        "    };",
+        "    use crate::git::runner::DEFAULT_TIMEOUT as _;",
+        "    fn helper() {",
+        "        // DEFAULT_TIMEOUT in a line comment",
+        "        /* DEFAULT_TIMEOUT in a /* nested */ block */",
+        '        let a = "DEFAULT_TIMEOUT";',
+        '        let b = r#"DEFAULT_TIMEOUT"#;',
+        "        let c = DEFAULT_TIMEOUT_MS;",
+        "        run_git(None, &[], TEST_GIT_HANG_GUARD);",
+        "    }",
+      ].join("\n"),
+    ),
+  ].join("\n");
+  assert.deepEqual(hangGuardHits(src), []);
+});
+
+test("check L allowlists a (file, fn) row and reports a stale row", () => {
+  const src = hangGuardModule(
+    [
+      "    async fn start_with_todo(repo: &str) {",
+      "        start_planned_rebase(repo, DEFAULT_TIMEOUT, DEFAULT_TIMEOUT).await;",
+      "    }",
+    ].join("\n"),
+  );
+  const row = {
+    file: "git/ops.rs",
+    fn: "start_with_todo",
+    rationale: "fixture",
+  };
+  const hits = hangGuardHits(src, "git/ops.rs", [row]);
+  assert.deepEqual(
+    hits.map((h) => h.allowlisted),
+    [true, true],
+  );
+  assert.deepEqual(splitStaleEntries([row], hits).failing, []);
+  // Another file's row never covers this one.
+  assert.deepEqual(
+    hangGuardHits(src, "git/branches/mod.rs", [row]).map((h) => h.allowlisted),
+    [false, false],
+  );
+  // A row whose function no longer passes DEFAULT_TIMEOUT is stale.
+  const gone = hangGuardHits(
+    src.replaceAll("DEFAULT_TIMEOUT", "TEST_GIT_HANG_GUARD"),
+    "git/ops.rs",
+    [row],
+  );
+  assert.deepEqual(gone, []);
+  assert.deepEqual(splitStaleEntries([row], gone).failing, [row]);
+});
+
+test("check L's live allowlist is the one product-argument row", () => {
+  assert.deepEqual(
+    TEST_HANG_GUARD_ALLOWLIST.map((e) => `${e.file}::${e.fn}`),
+    ["git/ops.rs::start_with_todo"],
+  );
+  for (const e of TEST_HANG_GUARD_ALLOWLIST)
+    assert.ok(e.rationale.length > 20, e.fn);
+});
+
+test("check L fails closed on a file it cannot lex", () => {
+  for (const src of [
+    hangGuardModule(
+      '    fn helper() { let s = "never closed; DEFAULT_TIMEOUT }',
+    ),
+    hangGuardModule("    fn helper() { /* never closed DEFAULT_TIMEOUT }"),
+  ]) {
+    const hits = hangGuardHits(src, "git/fixture.rs", [
+      { file: "git/fixture.rs", fn: "<unreadable>", rationale: "fixture" },
+    ]);
+    assert.deepEqual(
+      hits.map((h) => [h.fn, h.allowlisted]),
+      [["<unreadable>", false]],
+    );
+  }
+});
+
+test("check L fails closed on a test-module token outside any fn", () => {
+  for (const item of [
+    "    const BUDGET: Duration = DEFAULT_TIMEOUT;",
+    "    static BUDGET: Duration = DEFAULT_TIMEOUT;",
+  ]) {
+    const hits = hangGuardHits(hangGuardModule(item));
+    assert.deepEqual(hangGuardSites(hits), ["<unreadable>:4"], item);
+    assert.match(hits[0].fix, /outside any function/);
+  }
+  // A brace in a signature is read as the body, so the real body's token
+  // lands outside any fn: the same verdict, under a message that names it.
+  const braced = hangGuardHits(
+    hangGuardModule("    fn h() -> Foo<{ N }> { DEFAULT_TIMEOUT }"),
+  );
+  assert.deepEqual(hangGuardSites(braced), ["<unreadable>:4"]);
+  assert.match(braced[0].fix, /a fn whose signature holds a brace/);
+});
+
+test("check L reads `r#use` as a binding, not an import", () => {
+  const src = hangGuardModule(
+    [
+      "    async fn fixture() {",
+      "        let r#use = run_git(None, &[], DEFAULT_TIMEOUT).await;",
+      "        let reuse = run_git(None, &[], DEFAULT_TIMEOUT).await;",
+      "    }",
+    ].join("\n"),
+  );
+  assert.deepEqual(hangGuardSites(hangGuardHits(src)), [
+    "fixture:5",
+    "fixture:6",
+  ]);
+});
+
+test("check L fails closed on an attribute run it cannot read", () => {
+  for (const before of ["#[test", "test]", "x[0]"]) {
+    const src = hangGuardModule(
+      `    ${before} async fn helper() { let _ = DEFAULT_TIMEOUT; }`,
+    );
+    const hits = hangGuardHits(src);
+    assert.deepEqual(hangGuardSites(hits), ["<unreadable>:4"], before);
+    assert.equal(hits[0].allowlisted, false);
+    assert.match(hits[0].fix, /attribute run before fn helper/);
+  }
+  // The reader itself: a balanced run reads, an unbalanced one does not.
+  const masked = lexRust(
+    "#[tokio::test(x)]\n/// doc\npub async fn t() {}",
+  ).masked;
+  assert.deepEqual(fnAttributes(masked, masked.indexOf("fn")), [
+    "#[tokio::test(x)]",
+  ]);
+  const open = lexRust("{ test] fn t() {} }").masked;
+  assert.equal(fnAttributes(open, open.indexOf("fn")), null);
+});
+
+test("check L reads past a module's inner attribute to the helper after it", () => {
+  const src = [
+    "#[cfg(test)]",
+    "mod tests {",
+    "    #![allow(dead_code)]",
+    "    fn helper() { let _ = DEFAULT_TIMEOUT; }",
+    "}",
+  ].join("\n");
+  assert.deepEqual(hangGuardSites(hangGuardHits(src)), ["helper:4"]);
+});
+
+const runnerSites = (hits) =>
+  hits.map((h) => `${h.fn}:${h.line}:${h.arm}:${h.callee}`);
+
+test("check L's runner arm flags a direct runner argument in a test fn", () => {
+  const src = hangGuardModule(
+    [
+      "    #[test]",
+      "    fn plain() {",
+      '        block_on(run_git(Some("r"), &["status"], DEFAULT_TIMEOUT));',
+      "    }",
+      '    #[tokio::test(flavor = "multi_thread")]',
+      "    async fn wrapped() {",
+      "        let out = run_git_raw(",
+      "            Some(dir),",
+      '            &["log", "-1"],',
+      "            crate::git::runner::DEFAULT_TIMEOUT,",
+      "        )",
+      "        .await;",
+      "        crate::git::runner::run_git_input(",
+      "            None, &[], Some(input), DEFAULT_TIMEOUT * 2)",
+      "        .await;",
+      "    }",
+      "    #[tokio::test]",
+      "    async fn in_a_closure() {",
+      "        let git = |args: &[&str]| run_git_raw_env(None, args, &[], DEFAULT_TIMEOUT);",
+      '        let other = async { run_git(None, &[("a")], DEFAULT_TIMEOUT).await };',
+      "    }",
+    ].join("\n"),
+  );
+  const hits = hangGuardHits(src);
+  assert.deepEqual(runnerSites(hits), [
+    "plain:6:runner:run_git",
+    "wrapped:13:runner:run_git_raw",
+    "wrapped:17:runner:run_git_input",
+    "in_a_closure:22:runner:run_git_raw_env",
+    "in_a_closure:23:runner:run_git",
+  ]);
+  for (const h of hits) {
+    assert.equal(h.allowlisted, false);
+    assert.match(h.fix, /TEST_GIT_HANG_GUARD/);
+  }
+});
+
+const PLAIN_RUNNERS = [
+  "run_git",
+  "run_git_raw",
+  "run_git_input",
+  "run_git_raw_input",
+  "run_git_raw_input_bytes",
+  "run_git_raw_env",
+  "run_git_raw_input_env",
+  "run_git_spawn",
+];
+const WRAPPER_RUNNERS = [
+  "run_git_mutating",
+  "run_git_mutating_raw",
+  "run_git_mutating_input",
+  "run_git_raw_index_retry",
+  "run_git_config_write",
+  "run_git_config_write_held",
+  "run_git_mutating_config_write",
+  "run_git_worktree_admin",
+  "run_git_with_creds_once",
+  "run_git_with_creds_rechecked",
+  "run_git_mutating_with_creds",
+  "run_git_mutating_with_creds_for_branch",
+  "run_git_mutating_with_creds_checked",
+];
+const runnerCall = (runner) =>
+  hangGuardModule(
+    `    #[test] fn t() { ${runner}(&state, "r", &[], DEFAULT_TIMEOUT); }`,
+  );
+
+test("check L's runner arm guards every plain spawn runner", () => {
+  assert.deepEqual([...PLAIN_GIT_RUNNERS], PLAIN_RUNNERS);
+  for (const runner of PLAIN_RUNNERS)
+    assert.deepEqual(runnerSites(hangGuardHits(runnerCall(runner))), [
+      `t:4:runner:${runner}`,
+    ]);
+});
+
+test("check L's runner arm reads a lock-taking or retrying wrapper as product code", () => {
+  assert.deepEqual([...UNGUARDED_GIT_RUNNERS], WRAPPER_RUNNERS);
+  for (const runner of WRAPPER_RUNNERS)
+    assert.deepEqual(hangGuardHits(runnerCall(runner)), [], runner);
+});
+
+test("check L reads every run_git* declaration, whatever its visibility or qualifiers", () => {
+  const src = [
+    'pub extern "Rust" fn run_git_extern() {}',
+    "pub async fn r#run_git_raw_ident() {}",
+    "fn run_git_private() {}",
+    "pub(crate) const unsafe fn",
+    "    run_git_multi_line(",
+    "    timeout: Duration,",
+    ") {}",
+    "// fn run_git_commented() {}",
+    "fn not_run_git() {}",
+    "#[cfg(test)]",
+    "mod tests {",
+    "    fn run_git_test_helper() {}",
+    "}",
+  ].join("\r\n");
+  // CRLF on purpose: the reading takes `\r` as whitespace, the multi-line
+  // signature's included, so a CR-sensitive pattern goes red here.
+  assert.deepEqual(gitRunnerDeclarations(src), [
+    "run_git_extern",
+    "run_git_raw_ident",
+    "run_git_private",
+    "run_git_multi_line",
+  ]);
+});
+
+test("check L's runner lists pin every run_git* fn declared anywhere in src-tauri/src", () => {
+  // The runner arm matches a callee by its last path segment in every file,
+  // so a runner declared in any file must be classified, not only runner.rs's.
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const declared = new Map();
+  for (const entry of readdirSync(join(root, "src-tauri/src"), {
+    recursive: true,
+  })) {
+    const file = `src-tauri/src/${String(entry).split("\\").join("/")}`;
+    if (!file.endsWith(".rs")) continue;
+    for (const name of gitRunnerDeclarations(
+      readFileSync(join(root, file), "utf8"),
+    ))
+      declared.set(name, [...(declared.get(name) ?? []), file]);
+  }
+  assert.ok(declared.size > 0, "no fn run_git* found under src-tauri/src");
+  const both = [...PLAIN_GIT_RUNNERS].filter((n) =>
+    UNGUARDED_GIT_RUNNERS.has(n),
+  );
+  assert.deepEqual(both, [], "a runner sits in both lists");
+  const listed = new Set([...PLAIN_GIT_RUNNERS, ...UNGUARDED_GIT_RUNNERS]);
+  const unlisted = [...declared]
+    .filter(([name]) => !listed.has(name))
+    .map(([name, files]) => `${name} (${files.join(", ")})`);
+  assert.deepEqual(
+    unlisted,
+    [],
+    `classify each as plain (guarded) or a wrapper (product code): ${unlisted.join("; ")}`,
+  );
+  const undeclared = [...listed].filter((name) => !declared.has(name));
+  assert.deepEqual(
+    undeclared,
+    [],
+    `listed but declared nowhere under src-tauri/src: ${undeclared.join(", ")}`,
+  );
+});
+
+test("check L never allowlists a runner-arm hit", () => {
+  const src = hangGuardModule(
+    "    #[tokio::test] async fn t() { run_git(None, &[], DEFAULT_TIMEOUT).await; }",
+  );
+  const row = { file: "git/x.rs", fn: "t", rationale: "fixture" };
+  const hits = hangGuardHits(src, "git/x.rs", [row]);
+  assert.deepEqual(
+    hits.map((h) => [h.fn, h.arm, h.callee, h.allowlisted]),
+    [["t", "runner", "run_git", false]],
+  );
+  // The same row still covers a helper of that name.
+  const helper = hangGuardModule("    fn t() { let _ = DEFAULT_TIMEOUT; }");
+  assert.deepEqual(
+    hangGuardHits(helper, "git/x.rs", [row]).map((h) => h.allowlisted),
+    [true],
+  );
+});
+
+test("check L's runner arm reads the same rule in a cfg(test) test fn", () => {
+  const src = [
+    "#[cfg(test)]",
+    "#[test]",
+    "fn outside() { run_git(None, &[], DEFAULT_TIMEOUT); }",
+    "#[test]",
+    "fn ungated() { run_git(None, &[], DEFAULT_TIMEOUT); }",
+  ].join("\n");
+  // Check L reads only the gated fn as test code; the census test is what
+  // catches the bare #[test] fn outside a module.
+  assert.deepEqual(runnerSites(hangGuardHits(src)), [
+    "outside:3:runner:run_git",
+  ]);
+});
+
+test("check L's runner arm leaves every other DEFAULT_TIMEOUT in a test fn alone", () => {
+  const src = hangGuardModule(
+    [
+      "    #[tokio::test]",
+      "    async fn not_runner_arguments() {",
+      "        start_planned_rebase(repo, DEFAULT_TIMEOUT, DEFAULT_TIMEOUT).await;",
+      "        ignored_files_in_the_way(repo, &[], DEFAULT_TIMEOUT).await;",
+      "        crate::git::ops::rebase_with_timeouts(repo, DEFAULT_TIMEOUT);",
+      "        run_git_unlisted(None, &[], DEFAULT_TIMEOUT);",
+      "        my_run_git(None, &[], DEFAULT_TIMEOUT);",
+      "        assert_eq!(budget, DEFAULT_TIMEOUT);",
+      "        assert!(matches!(e, AppError::Timeout(s) if s == DEFAULT_TIMEOUT.as_secs()));",
+      "        let t = DEFAULT_TIMEOUT;",
+      "        run_git(None, &[], t);",
+      "        let pair = (DEFAULT_TIMEOUT, run_git);",
+      "        let list = [DEFAULT_TIMEOUT];",
+      '        let s = "run_git(None, &[], DEFAULT_TIMEOUT)";',
+      "        // run_git(None, &[], DEFAULT_TIMEOUT)",
+      "    }",
+      "    use crate::git::runner::{run_git, DEFAULT_TIMEOUT};",
+    ].join("\n"),
+  );
+  assert.deepEqual(hangGuardHits(src), []);
+});
+
+test("check L's runner arm leaves a token nested in another call among a runner's arguments", () => {
+  // Decided: the token is the inner call's argument, and that callee may be
+  // product code, so neither a hit nor unreadable (named in the NOTE).
+  const src = hangGuardModule(
+    [
+      "    #[test]",
+      "    fn nested() {",
+      "        run_git(None, &[], budget_of(DEFAULT_TIMEOUT));",
+      "        run_git(None, &[], DEFAULT_TIMEOUT.max(other(DEFAULT_TIMEOUT)));",
+      "    }",
+    ].join("\n"),
+  );
+  assert.deepEqual(runnerSites(hangGuardHits(src)), [
+    "nested:7:runner:run_git",
+  ]);
+});
+
+test("check L's runner arm fails closed on brackets it cannot balance", () => {
+  for (const call of [
+    "run_git(None, x], DEFAULT_TIMEOUT);",
+    "run_git(None, &[], DEFAULT_TIMEOUT];",
+    "run_git(None, &[(], DEFAULT_TIMEOUT);",
+    "run_git(None, &[], DEFAULT_TIMEOUT",
+    // No opener around the token at all: the closer before it is unmatched.
+    "x]; let b = DEFAULT_TIMEOUT;",
+  ]) {
+    const hits = hangGuardHits(
+      hangGuardModule(`    #[test]\n    fn t() {\n        ${call}\n    }`),
+      "git/fixture.rs",
+      [{ file: "git/fixture.rs", fn: "<unreadable>", rationale: "fixture" }],
+    );
+    assert.deepEqual(
+      hits.map((h) => [h.fn, h.line, h.allowlisted]),
+      [["<unreadable>", 6, false]],
+      call,
+    );
+    assert.match(hits[0].fix, /cannot balance the brackets/);
+  }
+});
+
+test("check L's corpus tallies the definition and the test spans", () => {
+  const runner = [
+    "pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);",
+    hangGuardModule("    #[test] fn t() {}"),
+  ].join("\n");
+  const corpus = { definition: false, spans: 0 };
+  hangGuardHits(runner, "git/runner.rs", [], corpus);
+  assert.deepEqual(corpus, { definition: true, spans: 1 });
+  // The definition counts only in git/runner.rs, and only under its own name.
+  const elsewhere = { definition: false, spans: 0 };
+  hangGuardHits(runner, "git/other.rs", [], elsewhere);
+  assert.deepEqual(elsewhere, { definition: false, spans: 1 });
+  const renamed = { definition: false, spans: 0 };
+  hangGuardHits(
+    "pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(30);",
+    "git/runner.rs",
+    [],
+    renamed,
+  );
+  assert.deepEqual(renamed, { definition: false, spans: 0 });
+  // A commented-out definition is not one.
+  const commented = { definition: false, spans: 0 };
+  hangGuardHits(
+    "// pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);",
+    "git/runner.rs",
+    [],
+    commented,
+  );
+  assert.equal(commented.definition, false);
+});
+
+test("check L's empty corpus is a hit, never a pass", () => {
+  const empty = [];
+  reportEmptyHangGuardScope(empty, { definition: false, spans: 0 });
+  assert.deepEqual(
+    empty.map((h) => [h.file, h.fn, h.allowlisted]),
+    [
+      ["git/runner.rs", "<empty scope>", false],
+      ["**/*.rs", "<empty scope>", false],
+    ],
+  );
+  const noDefinition = [];
+  reportEmptyHangGuardScope(noDefinition, { definition: false, spans: 4 });
+  assert.match(noDefinition.map((h) => h.fix).join(), /DEFAULT_TIMEOUT/);
+  assert.equal(noDefinition.length, 1);
+  const noSpans = [];
+  reportEmptyHangGuardScope(noSpans, { definition: true, spans: 0 });
+  assert.equal(noSpans.length, 1);
+  assert.match(noSpans[0].fix, /no #\[cfg\(test\)\] module/);
+  const absent = [];
+  reportEmptyHangGuardScope(absent, undefined);
+  assert.equal(absent.length, 2);
+  const full = [];
+  reportEmptyHangGuardScope(full, { definition: true, spans: 4 });
+  assert.deepEqual(full, []);
+});
+
+const censusTest = "    #[test]\n    fn t() {}";
+
+for (const [shape, src] of [
+  ["a spaced gate", `#[cfg (test)]\nmod tests {\n${censusTest}\n}\n`],
+  [
+    "a nested-bracket attribute before mod",
+    `#[cfg(test)]\n#[doc = concat!["a", "b"]]\nmod tests {\n${censusTest}\n}\n`,
+  ],
+  ["a raw module name", `#[cfg(test)]\nmod r#tests {\n${censusTest}\n}\n`],
+  [
+    "a cfg(all(unix, test)) gate",
+    `#[cfg(all(unix, test))]\nmod tests {\n${censusTest}\n}\n`,
+  ],
+  [
+    "a cfg(any(test, unix)) gate",
+    `#[cfg(any(test, unix))]\nmod tests {\n${censusTest}\n}\n`,
+  ],
+  [
+    "a bare #[test] fn outside any module",
+    "use super::*;\n\n#[test]\nfn t() {}\n",
+  ],
+])
+  test(`check L's census reports the test attribute under ${shape}`, () => {
+    const { scanned, outside } = testAttrsOutsideTestCode(src);
+    const line = src.split("\n").findIndex((l) => l.includes("#[test]")) + 1;
+    assert.deepEqual([scanned, outside], [1, [line]]);
+    // The tree is CRLF on Windows checkouts and the census reads it as is:
+    // the line asserted here, past several lines, goes red if the census
+    // counts `\r` as a line break.
+    assert.deepEqual(
+      testAttrsOutsideTestCode(src.replaceAll("\n", "\r\n")).outside,
+      [line],
+    );
+  });
+
+test("check L's census counts every test attribute spelling and stays quiet on test code", () => {
+  const spellings = [
+    "#[test]",
+    "#[tokio::test]",
+    '#[tokio::test(flavor = "multi_thread")]',
+    "# [ test ]",
+    "#[ tokio :: test ]",
+    "#[::core::prelude::v1::test]",
+  ];
+  const bare = spellings.map((a) => `${a}\nfn t() {}`).join("\n");
+  assert.deepEqual(testAttrsOutsideTestCode(bare), {
+    scanned: 6,
+    outside: [1, 3, 5, 7, 9, 11],
+  });
+  const quiet = [
+    `#[cfg(test)]\nmod tests {\n${spellings.map((a) => `    ${a}\n    fn t() {}`).join("\n")}\n}`,
+    `#[cfg(all(test, unix))]\nmod tests {\n${censusTest}\n}`,
+    "#[cfg(test)]\n#[test]\nfn outside() {}",
+    "#[test]\n#[cfg(test)]\nfn reversed() {}",
+    [
+      "fn product() {",
+      '    let s = "#[test] fn t() {}";',
+      "    // #[test]",
+      "}",
+      "/// #[tokio::test]",
+      "/** #[test] */",
+      'const D: &str = r#"#[test]"#;',
+    ].join("\n"),
+  ].join("\n");
+  assert.deepEqual(testAttrsOutsideTestCode(quiet), {
+    scanned: 9,
+    outside: [],
+  });
+  // Named in the NOTE: only a last path segment `test` is counted.
+  for (const uncounted of [
+    "#[cfg_attr(not(miri), test)]",
+    "#[rstest]",
+    "#[test_case(1)]",
+    "#[my_test]",
+  ])
+    assert.deepEqual(
+      testAttrsOutsideTestCode(`${uncounted}\nfn t() {}`),
+      { scanned: 0, outside: [] },
+      uncounted,
+    );
+});
+
+test("check L's census finds every test attribute in the real tree inside test code", () => {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const files = readdirSync(join(root, "src-tauri/src"), { recursive: true })
+    .map((entry) => `src-tauri/src/${String(entry).split("\\").join("/")}`)
+    .filter((file) => file.endsWith(".rs"));
+  let scanned = 0;
+  const outside = [];
+  for (const file of files) {
+    const census = testAttrsOutsideTestCode(
+      readFileSync(join(root, file), "utf8"),
+    );
+    scanned += census.scanned;
+    for (const line of census.outside) outside.push(`${file}:${line}`);
+  }
+  assert.deepEqual(
+    outside,
+    [],
+    `check L reads none of these test attributes as test code; put each test in a module gated \`#[cfg(test)]\`, or give its fn an exact \`#[cfg(test)]\`:\n${outside.join("\n")}`,
+  );
+  // Only proves the scan is not vacuous (a census that read nothing would pass
+  // the assertion above); the floor sits far under the tree's count so that
+  // removing tests never reds this.
+  assert.ok(scanned > 1000, `only ${scanned} test attributes scanned`);
+});
+
+test("check L's note names what it cannot see", () => {
+  for (const blind of [
+    /DEFAULT_TIMEOUT as X/,
+    /passed to a helper by name/,
+    /not a direct argument of a plain spawn runner/,
+    /lock-taking or retrying runner wrapper \(`run_git_mutating\*`, `run_git_config_write\*`, `run_git_raw_index_retry`, `run_git_worktree_admin`, and git\/remote\/creds\.rs's credential wrappers `run_git_with_creds_\*` and `run_git_mutating_with_creds\*`\), read as product code under test/,
+    /a token inside a block, if\/match, struct-literal, array or tuple argument of a runner/,
+    /a turbofish or parenthesized runner call \(`run_git::<T>\(…\)`, `\(run_git\)\(…\)`\)/,
+    /closure-form helpers inside test-fn bodies, except their direct runner calls/,
+    /bound to a local first \(`let t = DEFAULT_TIMEOUT;`\) and passed by name/,
+    /nested inside another call among a runner's arguments/,
+    /runner reached through a wrapper or an alias/,
+    /anywhere, a budget spelled other than the DEFAULT_TIMEOUT token .*`tokio::time::timeout` bound around a spawn; in a test fn,/,
+    /a fn is test code only under an exact `#\[cfg\(test\)\]`, a module only under `#\[cfg\(test\)\]` or `#\[cfg\(all\(test, …\)\)\]`/,
+    /delegating to product code/,
+    /nested fn inside a `#\[cfg\(test\)\]` fn/,
+    /`#\[cfg\(test\)\] impl`/,
+    /and `#\[cfg\(test\)\]` consts or statics outside one \(all read as production\)/,
+    /a fn outside any test module gated by an exact `#\[cfg\(test\)\]` whose signature holds a brace \(`-> Foo<\{ N \}>`\), whose body neither check L nor the census reads/,
+    /a helper outside any test module gated by a compound cfg that contains test \(`#\[cfg\(all\(test, unix\)\)\]`\)/,
+    /a test module check L cannot read \(gated `#\[cfg\(all\(<x>, test\)\)\]` or `#\[cfg\(any\(test, unix\)\)\]`, a gate spaced as `#\[cfg \(test\)\]` or `# \[cfg\(test\)\]`, a nested-bracket attribute between the gate and `mod`, `mod r#tests`, an inner `#!\[cfg\(test\)\]` inside `mod tests \{` \(credited to the module's first fn only when that fn directly follows it\), an out-of-line `mod tests;` file\)/,
+    /fails the census test \(testAttrsOutsideTestCode\) as soon as it holds a test attribute check L does not read as test code, as does a bare `#\[test\]` fn outside any module/,
+    /what stays unseen there is a helper-only module under an unread gate \(or one whose test fns each carry their own `#\[cfg\(test\)\]`, or an inner-gated module whose single test fn comes first\)/,
+    /the census counts only an attribute whose last path segment is `test`, so a test spelled through `cfg_attr` \(`#\[cfg_attr\(not\(miri\), test\)\]`\) or by a test macro of another name \(`#\[rstest\]`, `#\[test_case\(\.\.\)\]`\) is not counted/,
+    /out of reach by design: a fn named by a raw identifier or a non-ASCII name, which check L reads under the name's leading ASCII run \(`r` for `fn r#helper`, `h` for `fn hélper`\), so no allowlist row can target it and a row for that run covers every helper read under it in the file/,
+    /such a name with no leading ASCII word character, which is `<unreadable>` directly in a test module and silent when nested in a test fn \(except a direct runner argument, read as the test fn's\) or gated `#\[cfg\(test\)\]` outside any module/,
+    /a `macro_rules!` body defined outside test code and used by tests/,
+    /one allowlist row covers every same-named helper in its file/,
+  ])
+    assert.match(TEST_HANG_GUARD_NOTE, blind);
 });
 
 // ----------------------------------------------------------- check-dead-surface
@@ -8553,6 +11817,194 @@ test("raw-copy-icon-button exempts the component file and vendored ui only", () 
   assert.deepEqual(runCheck(check, [file], views).violations, []);
 });
 
+const rawClipboardWrite = scanner("raw-clipboard-write");
+
+test("raw-clipboard-write flags each covered raw clipboard spelling", () => {
+  for (const source of [
+    "navigator.clipboard.writeText(x);",
+    "await navigator?.clipboard?.writeText(x);",
+    "window.navigator.clipboard.readText();",
+    "navigator!.clipboard.writeText(x);",
+    'document.execCommand("copy");',
+    "document.execCommand('copy');",
+    "document.execCommand(`copy`);",
+    // The browser reads the command name case-insensitively, and cut writes too.
+    'document.execCommand("Copy");',
+    "document.execCommand('cut');",
+    'import { writeText } from "@tauri-apps/plugin-clipboard-manager";',
+    "const { writeText } = await import('@tauri-apps/plugin-clipboard-manager');",
+    // Any execCommand call but the two literal commands the app uses.
+    'document.execCommand?.("copy");',
+    "document.execCommand(cmd);",
+    'document.execCommand(isCut ? "cut" : "copy");',
+    'document.execCommand(("copy"));',
+    'document.execCommand("insertTextX");',
+    'document.execCommand!("copy");',
+    'document.execCommand("insertText" + x);',
+    'document.execCommand("delete" ? a : b);',
+    // The plugin by any import, a copy handler's setData, and the raw IPC command.
+    "const m = await import(`@tauri-apps/plugin-clipboard-manager`);",
+    'import { writeText } from "@tauri-apps/plugin-clipboard-manager/dist-js/index.js";',
+    'e.clipboardData.setData("text/plain", t);',
+    'e.clipboardData?.setData("text/plain", t);',
+    'e.clipboardData!.setData("text/plain", t);',
+    'invoke("plugin:clipboard-manager|write_text", { text });',
+  ]) {
+    assert.deepEqual(rawClipboardWrite(source), [1], source);
+  }
+  // The formatter-wrapped chain, reported on its first line.
+  const wrapped = [
+    "const x = text;",
+    "navigator",
+    "  .clipboard",
+    "  .writeText(x);",
+  ].join("\n");
+  assert.deepEqual(rawClipboardWrite(wrapped), [2]);
+});
+
+test("raw-clipboard-write leaves the helpers and near-miss tokens alone", () => {
+  for (const source of [
+    'copyText(x, "Copied");',
+    "await writeClipboard(x);",
+    // A paste read, not the clipboard API.
+    "const files = e.clipboardData.files;",
+    'document.execCommand("insertText", false, s);',
+    // The API named in a comment is not a use of it.
+    "// navigator.clipboard",
+    // A sibling plugin's specifier.
+    'import { openUrl } from "@tauri-apps/plugin-opener";',
+    'document.execCommand( "insertText" , false, s);',
+    'document.execCommand("delete", false);',
+    ["document.execCommand(", '  "insertText",', "  false,", "  s,", ");"].join(
+      "\n",
+    ),
+    'typeof document.execCommand === "function"',
+    'e.clipboardData.getData("text");',
+    'e.dataTransfer.setData("text/plain", t);',
+    "navigator.clipboardX;",
+    'import x from "@tauri-apps/plugin-clipboard-manager-foo";',
+    'e.clipboardData!.getData("text");',
+    "navigator!.platform;",
+    "if (!document.execCommand) return;",
+  ]) {
+    assert.deepEqual(rawClipboardWrite(source), [], source);
+  }
+});
+
+test("raw-clipboard-write exempts the helper file and tests only", () => {
+  const check = CHECKS.find((c) => c.name === "raw-clipboard-write");
+  assert.equal(check.appliesTo("src/lib/clipboard.ts"), false);
+  assert.equal(check.appliesTo("src/test/x.test.tsx"), false);
+  assert.equal(check.appliesTo("src/components/ui/button.tsx"), true);
+  assert.equal(check.appliesTo("src/lib/toast.ts"), true);
+  // A scope mistake that empties the corpus must fail, not print OK.
+  assert.ok(check.expectScanned.atLeast >= 500);
+  assert.match(scopePinFailure(check, 0), /SCOPE PIN FAILED/);
+  assert.equal(scopePinFailure(check, 500), null);
+  // The helper's own body IS the raw write, so appliesTo is what keeps it
+  // clean — pinned against the real file so a rename can't turn it stale.
+  const file = "src/lib/clipboard.ts";
+  const source = readFileSync(
+    resolve(dirname(fileURLToPath(import.meta.url)), "..", file),
+    "utf8",
+  );
+  assert.notDeepEqual(rawClipboardWrite(source), []);
+  const views = new Map([[file, view(source)]]);
+  assert.deepEqual(runCheck(check, [file], views).violations, []);
+});
+
+const infoStrip = scanner("hand-rolled-info-strip");
+
+test("hand-rolled-info-strip flags an InfoIcon beside a strip class literal", () => {
+  // Sorted tokens, one line.
+  assert.deepEqual(
+    infoStrip(
+      '<div className="flex items-center gap-2 border-b bg-muted/40 px-3"><InfoIcon className="size-3.5" /><span>hint</span></div>',
+    ),
+    [1],
+  );
+  // Reversed tokens (no class sort is enforced), the icon on the next line.
+  const reversed = [
+    '<div className="bg-muted/40 flex border-b px-3">',
+    '  <InfoIcon className="size-3.5" />',
+    "  <span>hint</span>",
+    "</div>",
+  ].join("\n");
+  assert.deepEqual(infoStrip(reversed), [1]);
+  // A cn() call whose first literal holds both tokens.
+  const viaCn = [
+    '<div className={cn("flex border-b bg-muted/40", className)}>',
+    "  <InfoIcon aria-hidden />",
+    "</div>",
+  ].join("\n");
+  assert.deepEqual(infoStrip(viaCn), [1]);
+  // The icon BEFORE the strip literal.
+  const iconFirst = [
+    "const icon = <InfoIcon aria-hidden />;",
+    'return <div className="border-b bg-muted/40 px-3">{icon}</div>;',
+  ].join("\n");
+  assert.deepEqual(infoStrip(iconFirst), [1]);
+  // Single-quoted and backtick literals.
+  assert.deepEqual(
+    infoStrip("<div className={'border-b bg-muted/40'}><InfoIcon /></div>"),
+    [1],
+  );
+  assert.deepEqual(
+    infoStrip(
+      "<div className={`border-b bg-muted/40 ${x}`}><InfoIcon /></div>",
+    ),
+    [1],
+  );
+});
+
+test("hand-rolled-info-strip leaves InfoNote, icon-less rows and its named gaps alone", () => {
+  const pad = `const pad = "${"x".repeat(200)}";`;
+  for (const source of [
+    "<InfoNote action={dismiss}>hint</InfoNote>",
+    // An icon-less strip: action rows and section headers are a different class.
+    '<div className="flex border-b bg-muted/40 px-3"><span>Section</span></div>',
+    // An InfoIcon callout without the strip classes.
+    '<div className="flex gap-2 rounded-md border px-3"><InfoIcon className="size-4" /><p>Note</p></div>',
+    // Variant-prefixed and longer spellings are other tokens.
+    '<button className="border-b focus-visible:bg-muted/40"><InfoIcon /></button>',
+    '<div className="border-b-0 bg-muted/40"><InfoIcon /></div>',
+    // A strip led by another glyph.
+    '<div className="flex border-b bg-muted/40"><TreeStructureIcon /><span>x</span></div>',
+    // Known gap: the two tokens in separate literals.
+    '<div className={cn("border-b", "bg-muted/40")}><InfoIcon /></div>',
+    // Known gap: an aliased import, the alias used beyond the window.
+    [
+      'import { InfoIcon as Hint } from "@phosphor-icons/react";',
+      pad,
+      '<div className="flex border-b bg-muted/40"><Hint className="size-3.5" /></div>',
+    ].join("\n"),
+    // The idiom named in a comment is not a use of it.
+    '// <div className="border-b bg-muted/40"><InfoIcon /></div>',
+  ]) {
+    assert.deepEqual(infoStrip(source), [], source);
+  }
+});
+
+test("hand-rolled-info-strip exempts the component file and vendored ui only", () => {
+  const check = CHECKS.find((c) => c.name === "hand-rolled-info-strip");
+  assert.equal(check.appliesTo("src/components/info-note.tsx"), false);
+  assert.equal(check.appliesTo("src/components/ui/sonner.tsx"), false);
+  assert.equal(
+    check.appliesTo("src/features/projects/ProjectsBoardPanel.tsx"),
+    true,
+  );
+  // The component's own body IS the idiom, so appliesTo is what keeps it clean —
+  // pinned against the real file so a rename can't turn the exemption stale.
+  const file = "src/components/info-note.tsx";
+  const source = readFileSync(
+    resolve(dirname(fileURLToPath(import.meta.url)), "..", file),
+    "utf8",
+  );
+  assert.notDeepEqual(infoStrip(source), []);
+  const views = new Map([[file, view(source)]]);
+  assert.deepEqual(runCheck(check, [file], views).violations, []);
+});
+
 // The PR-description prompt ships twice: `buildPrPrompt` for the app and
 // `assemble_pr_recipe` for the MCP recipe tool, synced by hand. These are the
 // label-policy sentences a one-sided edit would silently fork. Each source is
@@ -9487,8 +12939,11 @@ test("reused-view-pending fails closed on inputs it cannot read", () => {
 });
 
 test("reused-view-pending keeps its member list, reasons and limitations", () => {
-  assert.equal(REUSED_VIEW_MEMBERS.length, 19);
-  assert.equal(new Set(REUSED_VIEW_MEMBERS).size, 19);
+  assert.equal(REUSED_VIEW_MEMBERS.length, 20);
+  assert.equal(new Set(REUSED_VIEW_MEMBERS).size, 20);
+  assert.ok(
+    REUSED_VIEW_MEMBERS.includes("src/features/pulls/PrWorktreeCheckout.tsx"),
+  );
   for (const e of REUSED_VIEW_ALLOWLIST) {
     assert.ok(REUSED_VIEW_MEMBERS.includes(e.file), e.file);
     assert.ok(e.reason.trim().length > 5, `${e.file} ${e.receiver} says why`);
@@ -11573,7 +15028,7 @@ test("focusable-held-button-render is clean on the real tree, red without one si
   // NEGATIVE CONTROL: one site's render removed in memory turns the tree red.
   const site = "src/features/actions/ActionsPanel.tsx";
   const source = readFileSync(join(root, site), "utf8");
-  const line = "render={heldButtonRender(runs.isFetchingNextPage)}";
+  const line = "render={heldButtonRender(moreHeld)}";
   assert.ok(source.includes(line));
   const mutated = new Map(views).set(
     site,

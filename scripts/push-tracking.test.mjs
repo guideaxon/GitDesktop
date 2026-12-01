@@ -14,7 +14,15 @@ import { test } from "node:test";
 import {
   headTrackingMatchesRow,
   rowTrackingMatches,
+  upstreamBranchName,
 } from "../src/lib/git/push-tracking.ts";
+
+test("upstreamBranchName: the merge ref minus refs/heads/, else null", () => {
+  assert.equal(upstreamBranchName(null), null);
+  assert.equal(upstreamBranchName("refs/heads/a/b"), "a/b");
+  assert.equal(upstreamBranchName("refs/pull/1/head"), null);
+  assert.equal(upstreamBranchName("main"), null);
+});
 
 const source = (rel) =>
   readFileSync(new URL(`../${rel}`, import.meta.url), "utf8").replace(
@@ -112,7 +120,7 @@ test("head vs row: tracking moved to another remote is a mismatch", () => {
 
 test("head vs row: a local upstream matches the list's `.` and null forms", () => {
   // Status nulls the remote of a local upstream; the branch list passes git's
-  // `.` through (src-tauri/src/git/branches.rs keeps any non-empty remotename).
+  // `.` through (src-tauri/src/git/branches/listing.rs keeps any non-empty remotename).
   const local = head({
     upstream: "main",
     upstreamRemote: null,
@@ -195,7 +203,8 @@ test("both push-to-origin routes confirm tracking before pushing", () => {
     src,
     "async function pushCurrentBranchToOrigin(",
   );
-  assert.match(current, /!headTrackingMatchesRow\(fresh, listed\)/);
+  assert.match(current, /freshRows = await gitBranches\(pushIn\)/);
+  assert.match(current, /!rowTrackingMatches\(freshRow, listed\)/);
   const listed = functionBody(src, "async function pushListedBranchToOrigin(");
   assert.match(listed, /!rowTrackingMatches\(freshRow, row\)/);
   // The open-list arm goes through the confirming route, never straight to the

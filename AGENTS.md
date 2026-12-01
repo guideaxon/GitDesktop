@@ -21,9 +21,14 @@ either in the tree.
 - **Never edit `src/components/ui/`** — vendored shadcn/Base UI primitives; fix
   at the feature or call site (that folder's `README.md` inventories the
   sanctioned local deltas).
-- **Never run repo-wide `cargo fmt`** in `src-tauri`; `rustfmt --edition 2021
-  <file>` on individual new files only, never on a `mod.rs` (rustfmt follows
-  its `mod` declarations into every child file).
+- **Rust stays `cargo fmt`-clean.** Run
+  `cargo fmt --manifest-path src-tauri/Cargo.toml` in your own task
+  worktree, never in the shared main checkout, where other sessions'
+  uncommitted work sits; there, run it with `--check` and format only the
+  files you edited with
+  `rustfmt --edition 2021 --config skip_children=true <file>`. CI checks
+  the whole crate; `cargo fmt` leaves the vendored
+  `src-tauri/vendor/portable-pty` package alone.
 - **`gd/session/*` branches are filtered from every branch surface** and never
   deleted — the user dogfoods agent sessions on them; deleting one breaks
   Resume.
@@ -33,8 +38,9 @@ either in the tree.
   trustworthy gate is the per-file LF-copy `biome ci` form (gd-conventions),
   whose `__cigate__<name>` sibling lives beside the original for the length of
   the check and is deleted after, or whatever the spec's Verification field
-  names. A run that must not create files reports tree-wide formatting as
-  unverified instead.
+  names. A run that must not create files (a reviewer's) runs the check form
+  scoped to the package's own files instead, reports tree-wide formatting as
+  unverified, and never runs any `--write` form.
 - **A skill edited in one tree is edited in both.** The skills you load from
   `.agents/skills/<name>` have a committed twin at `.claude/skills/<name>`, and
   nothing propagates an edit between them — editing only the copy you read
@@ -50,8 +56,21 @@ either in the tree.
 - `pnpm build` — typecheck plus frontend bundle. Plain `tsc --noEmit` is a no-op
   in this repo; only `tsc -b` (or `pnpm build`) typechecks.
 - `pnpm run checks` — the repo guard scripts CI runs.
-- `pnpm test` — Vitest component tests (jsdom).
-- `cargo test --manifest-path src-tauri/Cargo.toml`
+- While iterating, SCOPED tests only: Rust
+  `cargo test --manifest-path src-tauri/Cargo.toml <module path>::` for each
+  edited module plus the modules that call each changed item (from
+  `git grep -n "<item>" -- src-tauri/src`; a source-scan test that only names
+  the item counts); frontend
+  `pnpm exec vitest related --run <changed src files> <edited test files>`.
+- Before reporting done, the FULL suites ONCE through the lock wrapper:
+  `pnpm test:rust:full` (Rust changed), `pnpm test:vitest:full` (frontend
+  changed, Vitest component tests on jsdom), `pnpm test:all:full` (both).
+  Start it in the background: it may wait for another session's run.
+- A raw full `cargo test --manifest-path src-tauri/Cargo.toml` (no filter),
+  `pnpm test` or `vitest run` outside the wrapper is the violation: two full
+  suites overlapping across sessions time out git calls and red tests that
+  pass solo. Details: `.claude/skills/gd-conventions/SKILL.md`, "Scoped while
+  iterating, full once at the end".
 - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`
 - `cd site && pnpm build` — the marketing site.
 

@@ -1,11 +1,15 @@
 import { Popover } from "@base-ui/react/popover";
 import { KanbanIcon, SparkleIcon, TagIcon, XIcon } from "@phosphor-icons/react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useSelector } from "@tanstack/react-store";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   type KeyboardEvent,
   type ReactNode,
+  useEffect,
   useEffectEvent,
+  useId,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -13,6 +17,7 @@ import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { LabeledGroup } from "@/components/form/labeled-group";
+import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -37,10 +42,34 @@ import {
   CREATE_PENDING_GENERATE_REASON,
   useFinishAndSurface,
 } from "@/features/conversations/useAiStream";
+import {
+  createdWarning,
+  FOLLOWUP_HEADING,
+  type SkippedFollowup,
+} from "@/lib/attachments/comment-post";
+import { toastCreatedWarning } from "@/lib/attachments/created-warning";
+import {
+  ATTACHING_REASON,
+  createdNumberOf,
+  failedAttachmentsOf,
+  followupErrorOf,
+  uploadingReason,
+} from "@/lib/attachments/references";
+import {
+  beginAttachmentPost,
+  draftKeyFor,
+  endDraftAttachments,
+  settleAttachmentPost,
+} from "@/lib/attachments/store";
+import { useAttachmentSupport } from "@/lib/attachments/use-attachment-support";
+import {
+  useAttachmentOwner,
+  useDraftAttachments,
+} from "@/lib/attachments/use-draft-attachments";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
 import { required, useAppForm } from "@/lib/form";
-import { useActiveGhHost } from "@/lib/git/host";
+import { useActiveGhHost, useForgeGhHost } from "@/lib/git/host";
 import {
   useAddIssueToProjects,
   useAddSubIssue,
@@ -49,8 +78,10 @@ import {
   useForgeStatus,
   useGhScopes,
   useRepoLabels,
+  useRepoWriteAccess,
 } from "@/lib/git/queries";
 import type {
+  CreatedRef,
   ForgeUserRef,
   IssueType,
   ProjectV2Ref,
@@ -64,7 +95,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
-import { useRemoteSlug } from "@/lib/repo-lens/queries";
+import { cachedLensVerdict, useRemoteSlug } from "@/lib/repo-lens/queries";
 import { useAiEnabled } from "@/lib/settings/queries";
 import { originNoteFor } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
@@ -77,6 +108,7 @@ import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
 } from "@/lib/use-disabled-reason";
+import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import {
@@ -98,6 +130,9 @@ const LINK_FAILED: Record<"project" | "projects" | "sub-issue", string> = {
   "sub-issue": "linking as a sub-issue failed",
 };
 
+/** Which panel hosts a dialog instance; both can be mounted at once. */
+export type CreateIssueHost = "issues-panel" | "sub-issue";
+
 export function CreateIssueDialog({
   repoPath,
   lens,
@@ -105,6 +140,7 @@ export function CreateIssueDialog({
   onOpenChange,
   initialDraft,
   subIssueParentId,
+  host,
 }: {
   repoPath: string;
   /** The issues surface's origin|upstream lens. Under "upstream" the issue is
@@ -118,8 +154,14 @@ export function CreateIssueDialog({
   /** When set, the created issue is linked as a sub-issue of this node id
    *  (parent), and the view stays on the parent instead of navigating away. */
   subIssueParentId?: string;
+  /** A new mount ends the staged images an earlier instance of this same host
+   *  left behind (its draft text went with it), never the other host's. */
+  host: CreateIssueHost;
 }) {
+  const queryClient = useQueryClient();
   const createIssue = useCreateIssue(repoPath, lens);
+  // Per instance: two hosts mount this dialog, each holding its own form.
+  const attachDraftKey = draftKeyFor("issue-create", useId());
   const addSubIssue = useAddSubIssue();
   const repoLabels = useRepoLabels(repoPath, open, lens);
   // Under the upstream lens the issue is created ON THE PARENT; name that repo
@@ -173,10 +215,14 @@ export function CreateIssueDialog({
   // repo's). A dialog left open across a repo switch never re-seeds, so this
   // still reads the submit's repo and the settle's close is the right one.
   const draftRepoRef = useRef(repoPath);
-  // Which draft the form holds, bumped only where the seed actually reseeds. The
-  // repo stamp can't tell drafts apart within one repo: an A→B→A round trip
-  // restores the same path behind different content.
-  const seedGenRef = useRef(0);
+  // The live `open` for the create's settle, whose closure holds the submit-time one.
+  const openRef = useRef(open);
+  useLayoutEffect(() => {
+    openRef.current = open;
+  }, [open]);
+  // Set when this dialog's own draft failed to create while it was closed, so the
+  // next open shows it again; that open consumes it.
+  const failedWhileClosedRef = useRef(false);
 
   // The Projects row is GitHub-only and ORIGIN-only. `!isGitLab` would be the wrong
   // gate on both counts: Bitbucket mounts issue surfaces in some states and has no
@@ -256,132 +302,210 @@ export function CreateIssueDialog({
     defaultValues: { title: "", body: "" },
     onSubmit: async ({ value }) => {
       if (refuseWhileOffline()) return;
-      const submitGen = seedGenRef.current;
-      let created: { number: number; url: string };
+      const submitLens = lens;
+      const run = createHold.begin();
       try {
-        created = await createIssue.mutateAsync({
-          title: value.title.trim(),
-          body: value.body,
-          labels: [...labels],
-          assignees: assignees.map((a) => a.id),
-          milestone,
-          type: issueType?.name ?? null,
-        });
-      } catch (e) {
-        // The create itself failed — nothing exists yet, so retrying is correct
-        // and the dialog stays open holding the draft. This is the ONLY arm that
-        // re-arms the submit; past it the issue is real and a second submit would
-        // open a duplicate. The note names the repo when the failure lands after
-        // a switch, matching the success arm.
+        // Begun after every early return, so a refusal leaves the chips as they were.
+        const ticket = beginAttachmentPost(attachDraftKey, value.body, false);
+        let created: CreatedRef;
+        try {
+          created = await createIssue.mutateAsync({
+            title: value.title.trim(),
+            body: value.body,
+            labels: [...labels],
+            assignees: assignees.map((a) => a.id),
+            milestone,
+            type: issueType?.name ?? null,
+            attachments: ticket?.refs,
+          });
+        } catch (e) {
+          // Rust keeps every staged file on any Err, so the chips still hold.
+          if (ticket)
+            settleAttachmentPost(ticket, { posted: false, failed: [] });
+          if (
+            !openRef.current &&
+            draftRepoRef.current === repoPath &&
+            createHold.holds(run.gen)
+          )
+            failedWhileClosedRef.current = true;
+          // The create call itself rejected, so the dialog stays open holding the
+          // draft either way; when the write may have landed, the error's own
+          // sentence says to check before retrying. This is the ONLY arm that
+          // re-arms the submit; past it the issue is real and a second submit would
+          // open a duplicate. The note names the repo when the failure lands after
+          // a switch, matching the success arm.
+          const originNote = originNoteFor(repoPath);
+          if (originNote) toastErrorWithNote(e, originNote);
+          else toastError(e);
+          return;
+        }
+        const { url } = created;
+        // Null when the issue exists but its number couldn't be read: nothing below
+        // may print, link or open issue 0.
+        const number = createdNumberOf(created);
+        const numberSuffix = number === null ? "" : ` #${number}`;
+        const failedImages = failedAttachmentsOf(created);
+        const followupError = followupErrorOf(created);
+        // Failed images can't follow the issue: the toast names the one image, or
+        // counts several, and the whole session goes with the draft. Without a
+        // ticket a reseed may already own the key, so only this submit's draft ends.
+        if (ticket)
+          settleAttachmentPost(ticket, {
+            posted: true,
+            failed: failedImages,
+            discardFailed: true,
+          });
+        else if (draftRepoRef.current === repoPath && createHold.holds(run.gen))
+          endDraftAttachments(attachDraftKey);
+        const view = url
+          ? {
+              label: forgeViewLabel ?? "View",
+              url,
+              onClick: () => openUrl(url),
+            }
+          : undefined;
+        const action = view && { label: view.label, onClick: view.onClick };
+        /** Open the new issue — but only if the app is still where it was created.
+         *  Every path below sits after at least one await, which can outlive this
+         *  dialog (closed mid-create), so a chord can switch repos inside that window.
+         *  `selectIssue` carries NO repo identity, so it would select this NUMBER in
+         *  whatever repo is active now — somewhere else that is an unrelated issue,
+         *  or a missing-issue view. The guard is the continuation rule's own shape,
+         *  and the same one `CreateDiscussionDialog` puts on its post-create
+         *  navigate. The lens is pinned the same way: `selectIssue` resolves the
+         *  number under the LIVE gated lens, which a Fork/Upstream switch (or a
+         *  gate flip) since submit would point at another repository, so the select
+         *  needs the settle-time lens VERDICT to equal the submit-time lens. There
+         *  is none until the stored lens reads "origin" or every lens cache has
+         *  answered (a stored-lens read that failed without data does neither);
+         *  without one the select is skipped, and the toast still names the issue.
+         *
+         *  The TOAST stays unconditional wherever the user ended up: it names the
+         *  issue and carries its URL, which are true from any repo. */
+        function openCreatedIssue() {
+          if (number === null) return;
+          if (useUiStore.getState().repoPath !== repoPath) return;
+          const settled = cachedLensVerdict(queryClient, repoPath);
+          if (settled === null || settled !== submitLens) return;
+          selectIssue({ kind: "remote", id: String(number) });
+        }
+        // The post-create links are INDEPENDENT of each other: a board refusing the
+        // issue says nothing about whether its parent will take it, so each runs on
+        // its own and reports into `failures` rather than throwing past the other.
+        // A shared try/catch let the first failure cancel the second link silently.
+        // A known number guards both — a forge that answered without one names no
+        // issue to link.
+        const failures: { heading: string; error: unknown }[] = [];
+        // The links a missing number skips, named in the warning below.
+        const skipped: SkippedFollowup[] = [];
+        const addProjectIds = pickedProjects.map((p) => p.id);
+        if (showProjects && addProjectIds.length > 0 && number === null)
+          skipped.push(addProjectIds.length === 1 ? "project" : "projects");
+        if (subIssueParentId && number === null) skipped.push("sub-issue");
+        if (showProjects && addProjectIds.length > 0 && number !== null) {
+          try {
+            await addToProjects.mutateAsync({
+              repo: repoPath,
+              number,
+              addProjectIds,
+              lens,
+            });
+          } catch (e) {
+            const key = addProjectIds.length === 1 ? "project" : "projects";
+            failures.push({ heading: LINK_FAILED[key], error: e });
+          }
+        }
+        let subIssueLinked = false;
+        if (subIssueParentId && number !== null) {
+          try {
+            await addSubIssue.mutateAsync({
+              repo: repoPath,
+              parentId: subIssueParentId,
+              subNumber: number,
+              lens,
+            });
+            subIssueLinked = true;
+          } catch (e) {
+            failures.push({ heading: LINK_FAILED["sub-issue"], error: e });
+          }
+        }
+        // The toasts below name the origin repo when this settles elsewhere;
+        // `openCreatedIssue` makes the live-repo check for the navigation itself.
         const originNote = originNoteFor(repoPath);
-        if (originNote) toastErrorWithNote(e, originNote);
-        else toastError(e);
-        return;
-      }
-      const { number, url } = created;
-      const action = {
-        label: forgeViewLabel ?? "View",
-        onClick: () => openUrl(url),
-      };
-      /** Open the new issue — but only if the app is still where it was created.
-       *  Every path below sits after at least one await, and this dialog doesn't
-       *  register the modal gate, so a chord can switch repos inside that window.
-       *  `selectIssue` carries NO repo identity, so it would select this NUMBER in
-       *  whatever repo is active now — somewhere else that is an unrelated issue,
-       *  or a missing-issue view. The guard is the continuation rule's own shape,
-       *  and the same one `CreateDiscussionDialog` puts on its post-create
-       *  navigate.
-       *
-       *  The TOAST stays unconditional wherever the user ended up: it names the
-       *  issue and carries its URL, which are true from any repo. */
-      function openCreatedIssue() {
-        if (number <= 0) return;
-        if (useUiStore.getState().repoPath !== repoPath) return;
-        selectIssue({ kind: "remote", id: String(number) });
-      }
-      // The post-create links are INDEPENDENT of each other: a board refusing the
-      // issue says nothing about whether its parent will take it, so each runs on
-      // its own and reports into `failures` rather than throwing past the other.
-      // A shared try/catch let the first failure cancel the second link silently.
-      // `number > 0` guards both — a forge that answered without one names no
-      // issue to link.
-      const failures: { heading: string; error: unknown }[] = [];
-      const addProjectIds = pickedProjects.map((p) => p.id);
-      if (showProjects && addProjectIds.length > 0 && number > 0) {
-        try {
-          await addToProjects.mutateAsync({
-            repo: repoPath,
-            number,
-            addProjectIds,
-            lens,
-          });
-        } catch (e) {
-          const key = addProjectIds.length === 1 ? "project" : "projects";
-          failures.push({ heading: LINK_FAILED[key], error: e });
-        }
-      }
-      let subIssueLinked = false;
-      if (subIssueParentId && number > 0) {
-        try {
-          await addSubIssue.mutateAsync({
-            repo: repoPath,
-            parentId: subIssueParentId,
-            subNumber: number,
-            lens,
-          });
-          subIssueLinked = true;
-        } catch (e) {
-          failures.push({ heading: LINK_FAILED["sub-issue"], error: e });
-        }
-      }
-      // The toasts below name the origin repo when this settles elsewhere;
-      // `openCreatedIssue` makes the live-repo check for the navigation itself.
-      const originNote = originNoteFor(repoPath);
-      // Closed whenever the form still holds THIS submit's draft: the issue
-      // exists, and leaving that draft open is a duplicate factory. A later seed
-      // has replaced it with one that isn't ours to close.
-      const ourDraft =
-        draftRepoRef.current === repoPath && seedGenRef.current === submitGen;
-      if (ourDraft) onOpenChange(false);
-      if (failures.length > 0) {
-        // Every failure in one message, so a run that lost both links doesn't
-        // report one and hide the other. The title keeps each step mid-sentence
-        // lowercase; Details capitalizes it, since there it heads a section.
-        const reasons = failures.map(
-          (f) => `${f.heading}: ${presentError(f.error).summary}`,
-        );
-        toastComposedError({
-          title: `Created issue #${number}, but ${reasons.join("; ")}`,
-          errors: failures.map((f) => f.error),
-          headings: failures.map(
+        // Closed whenever the form still holds THIS submit's draft: the issue
+        // exists, and leaving that draft open is a duplicate factory. A later seed
+        // has replaced it with one that isn't ours to close.
+        const ourDraft =
+          draftRepoRef.current === repoPath && createHold.holds(run.gen);
+        if (ourDraft) onOpenChange(false);
+        // One toast per create: a follow-up or image warning rides whichever
+        // toast this outcome shows rather than adding its own.
+        const warning = createdWarning("issue", failedImages, followupError, {
+          skipped,
+        });
+        const description =
+          [originNote, url].filter(Boolean).join(" · ") || undefined;
+        if (failures.length > 0) {
+          // Every failure in one message, so a run that lost both links doesn't
+          // report one and hide the other. The title keeps each step mid-sentence
+          // lowercase; Details capitalizes it, since there it heads a section.
+          const reasons = failures.map(
+            (f) => `${f.heading}: ${presentError(f.error).summary}`,
+          );
+          const errors: unknown[] = failures.map((f) => f.error);
+          const headings = failures.map(
             (f) => f.heading.charAt(0).toUpperCase() + f.heading.slice(1),
-          ),
-          description: originNote,
-          view: { url, label: forgeViewLabel },
-          duration: 10000,
-        });
-        // The issue EXISTS whatever the links did, so it still opens — the same
-        // navigate the clean path makes, under the same gate. A sub-issue keeps
-        // its parent on screen either way (GitHub's own behavior).
-        if (!subIssueParentId) openCreatedIssue();
-        return;
+          );
+          if (followupError !== null) {
+            errors.push(followupError);
+            headings.push(FOLLOWUP_HEADING.issue);
+          }
+          toastComposedError({
+            title: `Created issue${numberSuffix}, but ${reasons.join("; ")}`,
+            errors,
+            headings,
+            description:
+              [originNote, warning].filter(Boolean).join(" · ") || undefined,
+            view: url ? { url, label: forgeViewLabel } : undefined,
+            duration: 10000,
+          });
+          // The issue EXISTS whatever the links did, so it still opens — the same
+          // navigate the clean path makes, under the same gate. A sub-issue keeps
+          // its parent on screen either way (GitHub's own behavior).
+          if (!subIssueParentId) openCreatedIssue();
+          return;
+        }
+        if (warning !== null) {
+          toastCreatedWarning({
+            kind: "issue",
+            title: warning,
+            followupError,
+            description,
+            view,
+          });
+          if (!subIssueLinked) openCreatedIssue();
+          return;
+        }
+        if (subIssueLinked) {
+          // Stay on the parent so the new issue appears in its sub-issue list
+          // (GitHub's own behavior) — no navigate.
+          toast.success(`Created sub-issue${numberSuffix}`, {
+            description,
+            action,
+          });
+          return;
+        }
+        toast.success(`Opened issue${numberSuffix}`, { description, action });
+        openCreatedIssue();
+      } finally {
+        run.end();
       }
-      if (subIssueLinked) {
-        // Stay on the parent so the new issue appears in its sub-issue list
-        // (GitHub's own behavior) — no navigate.
-        toast.success(`Created sub-issue #${number}`, {
-          description: originNote ? `${originNote} · ${url}` : url,
-          action,
-        });
-        return;
-      }
-      toast.success(`Opened issue #${number}`, {
-        description: originNote ? `${originNote} · ${url}` : url,
-        action,
-      });
-      openCreatedIssue();
     },
   });
+  // Which draft the form holds and whether its own create runs. The repo stamp
+  // can't tell drafts apart within one repo: an A→B→A round trip restores the
+  // same path behind different content.
+  const createHold = useDraftCreateHold(form);
 
   // Live title/body drive the AI drafter's input and its enabled state.
   const titleVal = useSelector(form.store, (s) => s.values.title);
@@ -391,6 +515,13 @@ export function CreateIssueDialog({
   // keepDefaultValues: otherwise the per-render options sync clobbers the
   // reset values back to empty on an untouched form.
   const seedOnOpen = useEffectEvent(() => {
+    // A create still running in this repo keeps its draft, so a failed create
+    // leaves it to retry; another repo's draft resets, or a retry would land there.
+    const sameRepoInFlight =
+      createHold.isRunning() && draftRepoRef.current === repoPath;
+    const keptFailure =
+      failedWhileClosedRef.current && draftRepoRef.current === repoPath;
+    failedWhileClosedRef.current = false;
     draftRepoRef.current = repoPath;
     // The only host that seeds this dialog clears its request at close, so a
     // draft present here is always a fresh explicit ask (duplicate, reference)
@@ -399,7 +530,11 @@ export function CreateIssueDialog({
     if (isNewRequest) {
       if (generating) cancel();
       void surface.consumeSkipSeed();
-    } else if (surface.shouldSkipSeed(generating)) {
+    } else if (
+      surface.shouldSkipSeed(generating) ||
+      sameRepoInFlight ||
+      keptFailure
+    ) {
       // A generation still streaming — or one that settled while the dialog was
       // closed — leaves the whole draft in form state, which this reset would
       // blank on reopen.
@@ -417,7 +552,9 @@ export function CreateIssueDialog({
       }
       return;
     }
-    seedGenRef.current += 1;
+    createHold.nextDraft();
+    // The images belong to the text this reset replaces.
+    endDraftAttachments(attachDraftKey);
     form.reset(
       { title: initialDraft?.title ?? "", body: initialDraft?.body ?? "" },
       { keepDefaultValues: true },
@@ -430,6 +567,20 @@ export function CreateIssueDialog({
     stateLensRef.current = lens;
   });
   useSeedOnOpen(open, seedOnOpen);
+
+  // A close ends the staged images unless the draft is kept: a generation running
+  // (it latches when it settles) or a create in flight (a landed settle ends them, a
+  // failed one leaves them with the draft). Edge only: an `<Activity>` replay ends nothing.
+  const wasOpenRef = useRef(open);
+  const endDiscardedAttachments = useEffectEvent(() => {
+    if (generating || createHold.isRunning()) return;
+    endDraftAttachments(attachDraftKey);
+  });
+  useEffect(() => {
+    const closed = wasOpenRef.current && !open;
+    wasOpenRef.current = open;
+    if (closed) endDiscardedAttachments();
+  }, [open]);
 
   function toggleLabel(name: string, on: boolean) {
     setLabels((prev) => {
@@ -532,22 +683,56 @@ export function CreateIssueDialog({
   // on DialogContent, not the <form>: the X close button is a form SIBLING
   // inside the Popup, so a form-level handler would miss a chord pressed with
   // focus on X. It is swallowed here whenever it may fire (the hook mirrors the
-  // global listener's own guards), so the global generate-commit-message action
-  // can't run behind the dialog; while generating it swallows but DOESN'T
+  // global listener's own guards); while generating it swallows but DOESN'T
   // cancel. A running create holds it like the button: the draft it would
   // revise has already been sent.
-  const isSubmitting = useSelector(form.store, (s) => s.isSubmitting);
+  const isSubmitting = createHold.running;
   const generateChord = useGenerateChord({
     enabled: aiEnabled && !generating && notes.trim() !== "" && !isSubmitting,
     run: runGenerate,
   });
+  const attachOwner = useAttachmentOwner("issue-create", true, host);
+  const createAccess = useRepoWriteAccess(repoPath, lens, open);
+  const descHostedImages = hostedImagesFor(repoPath, useForgeGhHost(repoPath));
+  const attachGate = useAttachmentSupport({
+    forge: forge.data,
+    access: createAccess.data,
+    enabled: open,
+  });
+  const draftAttachments = useDraftAttachments({
+    draftKey: attachDraftKey,
+    owner: attachOwner,
+    gateReason: attachGate,
+    holdReason: null,
+    writeDraft: (_key, update) =>
+      form.setFieldValue("body", (prev) => update(prev)),
+  });
+  // Generate rewrites the body and a running create already sent it, so both
+  // hold Attach and chip Remove. The posting arm also covers a reopen over a
+  // create still uploading, where a stage would be dropped silently.
+  const descAttachments = draftAttachments.withHold(
+    (() => {
+      switch (true) {
+        case generating:
+          return AI_DRAFT_PENDING_REASON;
+        case draftAttachments.posting > 0:
+          return uploadingReason(draftAttachments.posting, "creating");
+        case isSubmitting:
+          return ACT_PENDING_REASON;
+        default:
+          return null;
+      }
+    })(),
+  );
   // The one submit gate, shared by the button and the form's native submit:
   // Enter must submit exactly when the button would. A create holds offline
   // rather than park: a parked one would land after the dialog was left behind.
   const offlineHold = useOfflineHold();
-  const submitBlocked = generating || !!offlineHold;
-  // The running draft, the running create, and offline carry a reason, ranked
-  // running-first, so a flip between them never drops focus to a native disable.
+  const submitBlocked =
+    generating || !!offlineHold || draftAttachments.attaching;
+  // The running draft, the running create, offline and an image still
+  // attaching carry a reason, ranked in that order, so a flip between them
+  // never drops focus to a native disable.
   const offlineSubmit = useDisabledReason({
     disabled: submitBlocked || isSubmitting,
     reason: (() => {
@@ -556,8 +741,12 @@ export function CreateIssueDialog({
           return AI_DRAFT_PENDING_REASON;
         case isSubmitting:
           return ACT_PENDING_REASON;
-        default:
+        case !!offlineHold:
           return offlineHold;
+        case draftAttachments.attaching:
+          return ATTACHING_REASON;
+        default:
+          return null;
       }
     })(),
   });
@@ -572,8 +761,10 @@ export function CreateIssueDialog({
           className="flex min-h-0 min-w-0 flex-col gap-4"
           onSubmit={(e) => {
             e.preventDefault();
-            if (submitBlocked) return;
-            form.handleSubmit();
+            // Form-core doesn't refuse a submit while one runs.
+            if (createHold.isRunning()) return;
+            if (!submitBlocked) form.handleSubmit();
+            else draftAttachments.noteSubmitHeld();
           }}
         >
           <DialogHeader>
@@ -703,6 +894,8 @@ export function CreateIssueDialog({
                 <field.MarkdownField
                   label="Description"
                   placeholder="Jot down rough notes, then draft with AI"
+                  attachments={descAttachments}
+                  hostedImages={descHostedImages}
                   rows={8}
                   textareaClassName="max-h-72 min-h-24 resize-y font-mono"
                   actions={
@@ -800,7 +993,8 @@ export function CreateIssueDialog({
               >
                 <form.SubmitButton
                   focusableWhenDisabled={!!offlineSubmit.blockedReason}
-                  disabled={submitBlocked}
+                  disabled={submitBlocked || isSubmitting}
+                  pending={isSubmitting}
                   aria-describedby={offlineSubmit.describedBy}
                   className={ARIA_DISABLED_CLASS}
                 >
@@ -1069,7 +1263,7 @@ function ProjectsField({
                 )}
                 {notice ?? (
                   <div
-                    className="max-h-64 overflow-y-auto"
+                    className="relative max-h-64 overflow-y-auto"
                     onKeyDown={onRowsKeyDown}
                   >
                     {rows.map((project) => (

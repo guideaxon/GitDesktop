@@ -3,7 +3,6 @@ import {
   CaretDownIcon,
   DotsThreeIcon,
   FadersHorizontalIcon,
-  InfoIcon,
   PlusIcon,
 } from "@phosphor-icons/react";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -18,12 +17,14 @@ import {
   useEffect,
   useEffectEvent,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { InfoNote } from "@/components/info-note";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { usePanelPortalContainer } from "@/components/panel-portal";
 import { SelectClipText } from "@/components/select-clip-text";
@@ -72,6 +73,7 @@ import {
   refreshFailed,
 } from "@/features/conversations/remote-section-state";
 import { ForgeNotReady } from "@/features/repository/ForgeNotReady";
+import { announceApp } from "@/lib/app-announce";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { suppressContextMenu } from "@/lib/context-menu";
 import { presentError } from "@/lib/error-summary";
@@ -145,8 +147,14 @@ import {
   type ProjectViewSort,
   providerLabel,
 } from "@/lib/git/types";
-import { eventToBinding, formatBinding, isMac } from "@/lib/hotkeys/binding";
-import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import {
+  eventToBinding,
+  formatBinding,
+  hasChordModifier,
+  isImeKeydown,
+  isMac,
+} from "@/lib/hotkeys/binding";
+import { useEffectiveBindings, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import {
   OFFLINE_ITEM_REASON,
   pendingItemReason,
@@ -154,14 +162,17 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
-import { useRemoteSlug, useRepoLens } from "@/lib/repo-lens/queries";
+import { useLensState, useRemoteSlug } from "@/lib/repo-lens/queries";
+import type { RecentRepo } from "@/lib/settings/api";
 import { useSaveSettings, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
-import { repoNameFromPath } from "@/lib/stores/notifications";
-import { type RepoTab, useUiStore } from "@/lib/stores/ui";
+import {
+  type BoardAnchor,
+  registerNavAnchorProvider,
+} from "@/lib/stores/nav-history";
+import { useUiStore } from "@/lib/stores/ui";
 import { toastComposedError, toastError } from "@/lib/toast";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
-import { cn } from "@/lib/utils";
 import { AddExistingItemsDialog, NewDraftDialog } from "./BoardAddDialogs";
 import { BoardBulkFieldsDialog } from "./BoardBulkFieldsDialog";
 import {
@@ -191,6 +202,7 @@ import {
   itemRowKey,
   itemRowSlot,
   lensSorted,
+  movedAnnouncement,
   reorderLanding,
   resolveBoardCursor,
   resolveTableCursor,
@@ -211,6 +223,7 @@ import {
   type ReorderDirection,
   type ReorderPlan,
 } from "./board-positioning";
+import { readState } from "./board-return";
 import {
   type BulkVerb,
   columnRange,
@@ -220,6 +233,9 @@ import {
   rowRange,
   selectionMods,
 } from "./board-selection";
+import { type CardOpenContext, openRowLabels } from "./card-destination";
+import { BoardDragRoot } from "./drag/BoardDragRoot";
+import type { BoardDragHost } from "./drag/seam-context";
 import { itemTitle } from "./item-title";
 import {
   type FieldDraft,
@@ -256,18 +272,11 @@ import {
   type Zoom,
 } from "./roadmap-model";
 import { cellEditHeld } from "./TableCell";
+import { boardAnchorAnswer, useBoardReturn } from "./use-board-return";
+import { useCardOpen } from "./use-card-open";
 
-/** Where an issue or pull request on this board lands, per kind: the tab that
- *  owns it in-app, and the web path a CROSS-REPO card falls back to (GitHub's own
- *  spelling, which differs from the tab's). Drafts open their own popover on the
- *  card and a redacted item has nothing to open, so neither appears here. */
-const FORGE_KIND: Record<
-  "issue" | "pullRequest",
-  { tab: RepoTab; webPath: "issues" | "pull" }
-> = {
-  issue: { tab: "issues", webPath: "issues" },
-  pullRequest: { tab: "pulls", webPath: "pull" },
-};
+/** Settings not loaded: no recents, so no clone candidate and the browser. */
+const NO_RECENTS: readonly RecentRepo[] = [];
 
 const NO_GROUP_FIELDS_REASON =
   "This project has no single-select or iteration fields to group its board by";
@@ -599,11 +608,11 @@ const REORDER_CHORDS: Partial<Record<string, ReorderDirection>> = {
 /** Every key the board, the table and the roadmap answer with Alt held. The
  *  chords that use them are matched first: {@link REORDER_CHORDS} everywhere, and
  *  {@link SHIFT_CHORDS} on any roadmap item row (shifting on its lane, saying why
- *  not on its title). Any other Alt press on these keys (Alt+Shift+↑ anywhere,
- *  Alt+← on a board card or a table cell) is swallowed rather than falling
+ *  not on its title). Next, on a board card or a table row, the user's Go back or
+ *  Go forward chord passes through to the window listener. Any other Alt press on
+ *  these keys, and every one on a roadmap row, is swallowed rather than falling
  *  through to the cursor-and-selection arm, which would answer one keystroke with
- *  two unrelated actions. Alt means "act on the item", so it never degrades to
- *  plain navigation. */
+ *  two unrelated actions. */
 const ALT_SWALLOWED_KEYS: ReadonlySet<string> = new Set([
   "ArrowUp",
   "ArrowDown",
@@ -623,11 +632,23 @@ const NO_REORDER: Record<ReorderDirection, ReorderPlan> = {
 };
 /** Why the Position section is held when the menu's card has left the board (a
  *  refetch dropped it while the menu was open). One held row, not four "already
- *  first"/"already last" rows that would contradict each other. */
+ *  first"/"already last" rows that would contradict each other. Also what a Back
+ *  or Forward return announces when its card is gone and the board has no more to
+ *  load. */
 const CARD_GONE_REASON: Record<Surface, string> = {
   board: "This card is no longer on the board",
   table: "This row is no longer in the table",
   roadmap: "This row is no longer on the roadmap",
+};
+/** What a Back or Forward return announces when its card is not loaded while the
+ *  items read has a further page: the return never fetches more, so the card may
+ *  sit past Load more and "no longer on the board" would be a guess. */
+const CARD_UNLOADED_REASON: Record<Surface, string> = {
+  board:
+    "This card isn't among the loaded cards. Load more cards to look for it.",
+  table: "This row isn't among the loaded rows. Load more rows to look for it.",
+  roadmap:
+    "This row isn't among the loaded rows. Load more rows to look for it.",
 };
 /** One shared id for every reorder-refusal toast: key auto-repeat drives the burst
  *  (no e.repeat gate), so a held direction would otherwise mint a fresh toast per
@@ -638,9 +659,9 @@ const REORDER_REFUSAL_TOAST_ID = "board-reorder-refused";
  *  keyboard, where no greyed control is on screen to say why. */
 const CELL_EDIT_REFUSAL_TOAST_ID = "board-cell-edit-refused";
 /** What the keyboard route says when Enter closes a cell editor over an entry the
- *  field can't take (a half-typed number or date). */
+ *  field can't take (a half-typed number or date, or an out-of-range number). */
 const CELL_INVALID_ENTRY_NOTE =
-  "Nothing saved: that entry isn't a complete value yet";
+  "Nothing saved: that entry isn't a value this field can take";
 
 /**
  * One card per membership, LAST occurrence winning, applied where the pages flatten
@@ -837,39 +858,6 @@ function focusBodyLanding(root: HTMLElement | null) {
   )?.focus();
 }
 
-/** Whether a card's issue or pull request opens IN-APP rather than in the browser.
- *  `selectIssue`/`openPr` hand over a bare number the destination resolves under
- *  the repo's ACTIVE lens, so only a card from the repo that lens points at can be
- *  opened here. An unresolved slug (`null`) takes the browser branch deliberately:
- *  that is the SAFE direction, since an in-app open on an unconfirmed match would
- *  paint the wrong repository's detail view under this number. */
-function opensInApp(
-  content: Extract<BoardItemContent, { kind: "issue" | "pullRequest" }>,
-  repoSlug: string | null,
-): boolean {
-  return (
-    repoSlug !== null &&
-    content.repoNameWithOwner.toLowerCase() === repoSlug.toLowerCase()
-  );
-}
-
-/** The Open row's words, or null where the menu carries no Open row at all: a
- *  DRAFT opens its notes from the card's own popover trigger, and a redacted item
- *  has no destination. The two labels are the two branches {@link opensInApp}
- *  picks between, so the row can't promise a tab the open won't use. */
-function openLabelFor(
-  item: BoardItem | undefined,
-  repoSlug: string | null,
-): string | null {
-  const content = item?.content;
-  if (
-    content === undefined ||
-    (content.kind !== "issue" && content.kind !== "pullRequest")
-  )
-    return null;
-  return opensInApp(content, repoSlug) ? "Open" : "Open on GitHub";
-}
-
 /** The move target a column id names under `field`: that field's own option or
  *  iteration. Null for the catch-all — and for any id the field no longer defines,
  *  which is the same statement, since the catch-all is where such a card is drawn. */
@@ -961,9 +949,8 @@ function BoardToolbarSkeleton() {
 }
 
 /** How to build a card selection. Without `onDismiss` it is the loading
- *  frame's reservation: the same strip and wrapping text, contents invisible
- *  and out of the a11y tree, so the columns below start where the real hint
- *  leaves them. */
+ *  frame's reservation, so the columns below start where the real hint leaves
+ *  them. */
 function SelectionHintStrip({
   noun,
   onDismiss,
@@ -975,23 +962,22 @@ function SelectionHintStrip({
   const linkClass =
     "shrink-0 font-medium whitespace-nowrap underline underline-offset-2 hover:no-underline";
   return (
-    <div
-      aria-hidden={reserve || undefined}
-      className="mb-2 flex shrink-0 items-center gap-2 border-b bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground"
+    <InfoNote
+      reserve={reserve}
+      className="mb-2 shrink-0 px-2.5"
+      action={
+        reserve ? (
+          <span className={linkClass}>Don't show again</span>
+        ) : (
+          <button type="button" onClick={onDismiss} className={linkClass}>
+            Don't show again
+          </button>
+        )
+      }
     >
-      <InfoIcon className={cn("size-3.5 shrink-0", reserve && "invisible")} />
-      <span className={cn("flex-1 leading-snug", reserve && "invisible")}>
-        {formatBinding("mod")}-click to select {noun}s individually, Shift-click
-        for a range.
-      </span>
-      {reserve ? (
-        <span className={cn(linkClass, "invisible")}>Don't show again</span>
-      ) : (
-        <button type="button" onClick={onDismiss} className={linkClass}>
-          Don't show again
-        </button>
-      )}
-    </div>
+      {formatBinding("mod")}-click to select {noun}s individually, Shift-click
+      for a range.
+    </InfoNote>
   );
 }
 
@@ -1164,17 +1150,29 @@ export function ProjectsBoardPanel({
   // The fork/upstream lens picks which repo's project catalog this is, and which
   // slug counts as "this repo" when a card opens — the same lens the Issues and
   // Pulls surfaces resolve, wired once at the view level.
-  const lens = useRepoLens(repoPath);
+  const { gate: lensGate, lens } = useLensState(repoPath);
   const repoSlug = useRemoteSlug(repoPath, lens, canRead);
+  // The other fork side, which a card opens across; none without an upstream.
+  const otherLens = lens === "origin" ? "upstream" : "origin";
+  const otherSlug = useRemoteSlug(repoPath, otherLens, canRead && lensGate);
   const openReconnect = useUiStore((s) => s.openReconnect);
-  const selectIssue = useUiStore((s) => s.selectIssue);
-  const openPr = useUiStore((s) => s.openPr);
-  const repoName = useUiStore((s) => s.repoName);
-  const setRepoTab = useUiStore((s) => s.setRepoTab);
   // The selection hint's own dismissal, which is the only stored preference this
-  // panel has: everything else here is for the visit.
+  // panel writes; the recents it reads decide where a card from another repo opens.
   const settings = useSettings();
   const saveSettings = useSaveSettings();
+  const recents = settings.data?.recentRepos ?? NO_RECENTS;
+  // One object for the menu's labels and the open itself, so the row can't promise
+  // a destination the click won't use. Identity-stable: it reaches memoized cards
+  // through `openItem`.
+  const cardOpenCtx = useMemo<CardOpenContext>(
+    () => ({
+      repoSlug,
+      otherSide: lensGate ? { lens: otherLens, slug: otherSlug } : null,
+      forgeHost: host,
+      recents,
+    }),
+    [repoSlug, lensGate, otherLens, otherSlug, host, recents],
+  );
 
   const projects = useAvailableProjects(repoPath, canRead, lens);
   // Open boards first, then the closed ones as their own group: a closed board
@@ -1236,6 +1234,10 @@ export function ProjectsBoardPanel({
   // picks for itself if nothing was picked since, so a late answer never
   // overrides a choice the user made while it was out.
   const pickGenerationRef = useRef(0);
+  // Bumped by each view-creating request (New view, Duplicate view) past its
+  // offline refusal, before its write: only the latest request's continuation
+  // picks its view, even when that latest request fails.
+  const viewCreateRequestRef = useRef(0);
   // A layout picked in View options for the view on screen, transient until
   // "Save layout to view" writes it. Keyed on the view it was picked for, and
   // cleared by every view pick, so it never follows the user to another view.
@@ -1381,12 +1383,12 @@ export function ProjectsBoardPanel({
   // an index alone can resolve to the neighbour while an optimistic reorder is
   // still a frame from the DOM.
   const [focusItemId, setFocusItemId] = useState<string | null>(null);
-  // What the KEYBOARD route just did, or why it refused. Only that route needs a
-  // voice: the menu's rows carry their reasons on themselves, and a card moving
-  // under the pointer is its own feedback. The seq bumps on every announce so an
-  // identical message (the same held reason twice, or the same "N of M") still
-  // changes the live region's textContent and re-announces — a plain equal set
-  // would be a no-op the screen reader never hears.
+  // What the KEYBOARD route or a pointer drop (through `dragHost`) just did, or
+  // why it refused. Only those routes need a voice: the menu's rows carry their
+  // reasons on themselves. The seq bumps on every announce so an identical
+  // message (the same held reason twice, or the same "N of M") still changes the
+  // live region's textContent and re-announces — a plain equal set would be a
+  // no-op the screen reader never hears.
   const [announcement, setAnnouncement] = useState({ text: "", seq: 0 });
   const announce = useCallback(
     (text: string) => setAnnouncement((prev) => ({ text, seq: prev.seq + 1 })),
@@ -1817,6 +1819,14 @@ export function ProjectsBoardPanel({
     clearSelection();
   }
 
+  /** Clear view as the user asks for it (its hotkey and both buttons). A user's
+   *  pick is a later request than a pending card open or Back, so it bumps the
+   *  epoch before the local set; the board return clears through `clearView`. */
+  function clearViewByUser() {
+    useUiStore.getState().noteUserInteraction();
+    clearView();
+  }
+
   /** Leaving ROWS (a table or a roadmap) for a board keeps the cursor's card, the
    *  way arriving at rows does: the board's cursor carries a slot, and the columns
    *  that slot lives in aren't drawn yet, so the card id is held until they are
@@ -1953,7 +1963,11 @@ export function ProjectsBoardPanel({
 
   // Palette-only, and live only where it can do something: a board on screen
   // with a view on it.
-  useHotkeyAction("clear-project-view", clearView, active && view !== null);
+  useHotkeyAction(
+    "clear-project-view",
+    clearViewByUser,
+    active && view !== null,
+  );
   // Palette-only for the same reason — its checkbox sits in the same popover — and
   // live wherever there is a board to toggle it on.
   useHotkeyAction(
@@ -1962,40 +1976,29 @@ export function ProjectsBoardPanel({
     canRead && projectId !== null,
   );
 
-  const openItem = useCallback(
-    (item: BoardItem) => {
-      const content = item.content;
-      if (content.kind !== "issue" && content.kind !== "pullRequest") return;
-      const target = FORGE_KIND[content.kind];
-      // Everything the predicate refuses — another repo, or the same repo under
-      // the other lens — leaves the app, which is the same rule the Markdown
-      // reference links follow.
-      if (opensInApp(content, repoSlug)) {
-        const id = String(content.number);
-        if (content.kind === "issue") {
-          selectIssue({ kind: "remote", id });
-          setRepoTab(target.tab);
-          return;
-        }
-        // The PR arm takes the store's navigator, which lands the tab itself and
-        // arms the align the Pulls list needs — a board carries merged and closed
-        // cards, and those can't show on the Open tab. `opensInApp` already pinned
-        // the card to the repo the ACTIVE lens points at, so no lens write.
-        openPr({
-          kind: "remote",
-          repoPath,
-          repoName: repoName ?? repoNameFromPath(repoPath),
-          ref: id,
-          section: null,
-        });
-        return;
-      }
-      void openUrl(
-        `https://${host}/${content.repoNameWithOwner}/${target.webPath}/${content.number}`,
-      ).catch(toastError);
-    },
-    [host, openPr, repoName, repoPath, repoSlug, selectIssue, setRepoTab],
-  );
+  // The user's Go back and Go forward chords, which a board card and a table row
+  // let through after their own chords (a null binding matches nothing).
+  const navBindings = useEffectiveBindings();
+  const isNavChord = (chord: string) =>
+    chord === navBindings.get("go-back") ||
+    chord === navBindings.get("go-forward");
+
+  // The card an in-app open left the tab from, so Back returns to it rather than
+  // to the cursor. Set only by an open whose tab change follows at once, spent by
+  // the anchor provider's read, and cleared on re-activation.
+  const openerRef = useRef<string | null>(null);
+  // Written inside the navigator's landing where there is one, so an open that
+  // lands late, or never, leaves the ref alone until then.
+  const noteOpener = useCallback((itemId: string) => {
+    openerRef.current = itemId;
+  }, []);
+  const { openItem, openOnWeb, openingItemId } = useCardOpen({
+    repoPath,
+    ctx: cardOpenCtx,
+    noteOpener,
+    announce,
+    announceArrival: announceApp,
+  });
 
   /** The card `el` sits in, resolved from the DOM rather than from state: a bare
    *  Tab into the board moves focus without touching the cursor, and the arrows
@@ -2097,6 +2100,11 @@ export function ProjectsBoardPanel({
           };
     const entry = from === null ? undefined : tableEntries[from.rowIndex];
     if (from === null || entry === undefined) return;
+    // An IME key is the input method's: stop it, so nothing here or above acts.
+    if (isImeKeydown(e)) {
+      e.stopPropagation();
+      return;
+    }
     // The board's reposition chords, ahead of the plain keys they share, and on
     // an item row only — a header is no card.
     const chord = eventToBinding(e);
@@ -2124,6 +2132,9 @@ export function ProjectsBoardPanel({
       return;
     }
     if (e.altKey && ALT_SWALLOWED_KEYS.has(e.key)) {
+      // A table row, group header included, owns no other Alt chord, so a nav
+      // chord passes; a roadmap row keeps the whole family for its dates.
+      if (roadmapView === null && chord !== null && isNavChord(chord)) return;
       e.preventDefault();
       return;
     }
@@ -2133,11 +2144,14 @@ export function ProjectsBoardPanel({
     if (chord === "enter" || chord === "space") {
       e.preventDefault();
       const def = tableCols[from.colIndex]?.def;
-      if (entry.kind === "group") toggleGroup(entry.bucketId);
-      else if (def !== undefined && isWritable(def))
+      // A held key toggles a header once: each repeat would flip it again.
+      if (entry.kind === "group") {
+        if (!e.repeat) toggleGroup(entry.bucketId);
+      } else if (def !== undefined && isWritable(def))
         requestCellEdit(entry.item, def.id);
       else if (chord === "space") peekRow(entry.item);
-      else activateRow(entry.item);
+      // A held Enter opens once: a repeat would retire the open it started.
+      else if (!e.repeat) activateRow(entry.item);
       return;
     }
     // Shift rides the same keys to extend rather than move alone, so the move is
@@ -2234,6 +2248,11 @@ export function ProjectsBoardPanel({
     if (from === null) return;
     const column = columns[from.col];
     if (column === undefined || column.items.length === 0) return;
+    // An IME key is the input method's: stop it, so nothing here or above acts.
+    if (isImeKeydown(e)) {
+      e.stopPropagation();
+      return;
+    }
     // The reposition chords BEFORE the bare-key switch below, which tests `e.key`
     // alone: the same four keys move the CURSOR unmodified and the CARD with Alt
     // held, so a chord must never fall through to the plain key's arm. Matched on
@@ -2248,10 +2267,13 @@ export function ProjectsBoardPanel({
       reorderCard(from, direction);
       return;
     }
-    // Alt belongs to the REPOSITION chords, so any other Alt-modified key the board
-    // owns is swallowed rather than let through: Alt+Shift+Arrow would otherwise
-    // fall to the bare-key switch below and do BOTH things at once — move the
-    // cursor and extend the range — off a chord that means neither.
+    // The user's Go back or Go forward chord passes to the window listener, ahead
+    // of the swallow and of the switch below, which tests `e.key` alone and would
+    // take Ctrl or Cmd with an arrow as a plain move.
+    if (chord !== null && hasChordModifier(e) && isNavChord(chord)) return;
+    // Any other Alt-modified key the board owns is swallowed: Alt+Shift+Arrow
+    // would otherwise fall to the switch below and both move the cursor and extend
+    // the range, off a chord that means neither.
     if (e.altKey && ALT_SWALLOWED_KEYS.has(e.key)) {
       e.preventDefault();
       return;
@@ -2967,7 +2989,7 @@ export function ProjectsBoardPanel({
     cellEditSessionRef.current += 1;
     setEditingCell(null);
     if (run.itemId !== itemId || run.fieldId !== fieldId) return;
-    // Enter on an entry the field can't take yet closes the editor having written
+    // Enter on an entry the field can't take closes the editor having written
     // nothing, which a keyboard user can't see from the unchanged cell.
     if (entry === INVALID_DRAFT) {
       announce(CELL_INVALID_ENTRY_NOTE);
@@ -3406,6 +3428,10 @@ export function ProjectsBoardPanel({
     // A create holds offline rather than park. No await stands between this and
     // the write, so it refuses ahead of the pin below, which a refusal mustn't leave.
     if (refuseWhileOffline()) return;
+    // The submit is the user's request, and its continuation picks the new board:
+    // the epoch moves here, before the write, so a pending card open or Back
+    // retires. The continuation never bumps; it would retire a newer action.
+    useUiStore.getState().noteUserInteraction();
     const session = lifecycleSessionRef.current;
     const generation = pickGenerationRef.current;
     const repo = repoPath;
@@ -3567,6 +3593,9 @@ export function ProjectsBoardPanel({
         holdOffline: true,
       });
       if (!ok || refuseWhileOffline()) return;
+      // The confirm is the request, and its continuation picks the fallback
+      // board: the epoch moves before the write, as a create's submit does.
+      useUiStore.getState().noteUserInteraction();
       const generation = pickGenerationRef.current;
       try {
         await deleteProject.mutateAsync({ repo, lens, projectId: target.id });
@@ -3665,6 +3694,10 @@ export function ProjectsBoardPanel({
     const repo = repoPath;
     if (run?.kind === "new-view") {
       if (refuseWhileOffline()) return;
+      // Its continuation picks the new view: the epoch moves before the write,
+      // as a create's submit does. A rename picks nothing and leaves it.
+      useUiStore.getState().noteUserInteraction();
+      const request = ++viewCreateRequestRef.current;
       let created: ProjectViewDef;
       try {
         created = await createView.mutateAsync({
@@ -3679,7 +3712,8 @@ export function ProjectsBoardPanel({
       if (session === lifecycleSessionRef.current) closeLifecycle();
       if (
         stillShowing(repo, run.projectId) &&
-        generation === pickGenerationRef.current
+        generation === pickGenerationRef.current &&
+        request === viewCreateRequestRef.current
       )
         setPendingViewPick(created);
       return;
@@ -3730,6 +3764,10 @@ export function ProjectsBoardPanel({
       const generation = pickGenerationRef.current;
       // A duplicate is a create: it holds offline rather than park.
       if (refuseWhileOffline()) return;
+      // Its continuation picks the copy: the epoch moves before the write, as a
+      // create's submit does.
+      useUiStore.getState().noteUserInteraction();
+      const request = ++viewCreateRequestRef.current;
       let created: ProjectViewDef;
       try {
         created = await duplicateView.mutateAsync({
@@ -3745,7 +3783,11 @@ export function ProjectsBoardPanel({
       } catch {
         return;
       }
-      if (stillShowing(repo, board) && generation === pickGenerationRef.current)
+      if (
+        stillShowing(repo, board) &&
+        generation === pickGenerationRef.current &&
+        request === viewCreateRequestRef.current
+      )
         setPendingViewPick(created);
     });
   }
@@ -3765,6 +3807,10 @@ export function ProjectsBoardPanel({
         holdOffline: true,
       });
       if (!ok || refuseWhileOffline()) return;
+      // The confirm is the request and deletes the view on screen; the fallback to
+      // no view comes from an effect that moves neither the epoch nor the pick
+      // generation, so the epoch moves here, before the write.
+      useUiStore.getState().noteUserInteraction();
       // A board drawn under it falls back to no view once the switcher stops
       // listing it, the way any vanished view does.
       try {
@@ -3862,6 +3908,8 @@ export function ProjectsBoardPanel({
    *  pointerdown is the one gesture both routes share — recording anywhere else
    *  leaves a long press showing the previously right-clicked card's menu. */
   function handleCardPointerDown(e: PointerEvent) {
+    // A side button is Back or Forward: it changes no board state.
+    if (e.button === 3 || e.button === 4) return;
     // The card the cursor sat on BEFORE this press, recorded ahead of
     // `recordMenuTarget` because that moves the cursor onto whatever was pressed.
     // A Shift+click with no anchor yet seeds from it: mousedown runs in a later
@@ -4113,10 +4161,75 @@ export function ProjectsBoardPanel({
       colIndex: prev?.colIndex ?? 0,
     }));
     setFocusNonce((n) => n + 1);
-    announce(
-      `Moved to ${landing.idx + 1} of ${landing.count} in ${column.label}`,
-    );
+    announce(movedAnnouncement(landing.idx + 1, landing.count, column.label));
   }
+
+  // The pointer drag's view of this board. Its gates, writes and voice are the
+  // keyboard route's own: the same held functions, the same `move` and `reorder`
+  // instances (so drags count and coalesce with key presses), the same refusal
+  // toast id. Each write carries this render's repo, project and lens.
+  const dragHost: BoardDragHost = {
+    repo: repoPath,
+    signature: JSON.stringify([
+      repoPath,
+      projectId,
+      view?.id ?? null,
+      lensQuery,
+      showArchived,
+      bucketField?.id ?? null,
+    ]),
+    columns,
+    loaded,
+    restoring: restoringIds(),
+    truncated: pagesTruncated(),
+    repositionHeld: reorderHeldFor,
+    moveHeld: moveHeldFor,
+    writeStatus(item, columnId, slot) {
+      const column = columns.find((c) => c.id === columnId);
+      if (bucketField === null || projectId === null || column === undefined)
+        return null;
+      setChase(item.itemId);
+      return move.mutateAsync({
+        repo: repoPath,
+        projectId,
+        itemId: item.itemId,
+        issueId: item.content.kind === "issue" ? item.content.id : null,
+        field: bucketField,
+        bucket: moveBucketFor(bucketField, column.id),
+        query: lensQuery,
+        archived: showArchived,
+        rich: tableView !== null,
+        slot,
+      });
+    },
+    writePosition(item, afterId) {
+      if (projectId === null) return null;
+      return reorder.mutateAsync({
+        repo: repoPath,
+        projectId,
+        itemId: item.itemId,
+        afterId,
+        query: lensQuery,
+        archived: showArchived,
+        rich: tableView !== null,
+      });
+    },
+    landCursor(itemId, col, idx) {
+      setCursor({ itemId, col, idx });
+      setFocusItemId(itemId);
+      setTableCursor((prev) => ({
+        rowKey: itemRowKey(itemId),
+        colIndex: prev?.colIndex ?? 0,
+      }));
+      setFocusNonce((n) => n + 1);
+    },
+    refuse(reason) {
+      announce(reason);
+      toast(reason, { id: REORDER_REFUSAL_TOAST_ID });
+    },
+    announce,
+    card: { repoSlug, ghHost, chipFields },
+  };
 
   /**
    * Why a date shift can't write for `item` in `mode`, or undefined when it can.
@@ -5033,6 +5146,113 @@ export function ProjectsBoardPanel({
   // land.
   const loading =
     (canRead && projects.isPending) || fieldsPending || itemsPending;
+
+  // Back or Forward onto this tab: re-apply the anchor's project, view and Show
+  // archived, then claim its card (use-board-return.ts).
+  let returnGate: "open" | "pending" | "closed" = "closed";
+  if (canRead) returnGate = "open";
+  else if (gh.isPending && !gh.isPaused) returnGate = "pending";
+  // The first DRAWN item row: a collapsed section's items draw no row.
+  const firstRow = tableEntries.find((entry) => entry.kind === "item");
+  const firstRowItemId =
+    firstRow?.kind === "item" ? firstRow.item.itemId : null;
+  const { heldAnchor, retiredAnchor } = useBoardReturn({
+    active,
+    repoPath,
+    boardCursorId: cursor?.itemId ?? null,
+    tableCursorKey: tableCursor?.rowKey ?? null,
+    tableCursorCol: tableCursor?.colIndex ?? null,
+    goneMessage: CARD_GONE_REASON[surface],
+    morePages: items.hasNextPage,
+    unloadedMessage: CARD_UNLOADED_REASON[surface],
+    root: () => rootRef.current,
+    grid: () =>
+      rowView === null
+        ? null
+        : (rootRef.current?.querySelector<HTMLElement>('[role="grid"]') ??
+          null),
+    gate: returnGate,
+    catalog: readState(projects),
+    projectIds: listedProjects.map((p) => p.id),
+    projectId,
+    views: readState(views),
+    viewIds: viewList.map((v) => v.id),
+    activeViewId,
+    fields: readState(fields),
+    items: readState(items),
+    itemsFetching: items.isFetching,
+    archivedShown: showArchived,
+    seedPending:
+      (boardCursorSeed !== null && onBoard) || (tableFocusClaim && !onBoard),
+    layoutDrawn: canRead && !loading && !lensLoading,
+    rows: rowView !== null,
+    rowsDrawn: tableEntries.length > 0,
+    rowCursor: tablePos !== null,
+    firstRowKey: tableEntries[0]?.key ?? null,
+    hasCard: (itemId) => findCard(columns, itemId) !== null,
+    firstItemId: rowView === null ? firstItemId : firstRowItemId,
+    pickGeneration: () => pickGenerationRef.current,
+    switchProject,
+    pickView: (viewId) => (viewId === null ? clearView() : pickView(viewId)),
+    setArchived: setArchivedShown,
+    claimCard: (itemId, { focus }) => {
+      // Ends a pending move-chase, whose frame would re-claim the moved card.
+      setChase(null);
+      const pos = findCard(columns, itemId);
+      if (pos !== null) setCursor({ itemId, col: pos.col, idx: pos.idx });
+      setTableCursor((prev) => ({
+        rowKey: itemRowKey(itemId),
+        colIndex: prev?.colIndex ?? 0,
+      }));
+      if (!focus) return;
+      setFocusItemId(itemId);
+      setFocusNonce((n) => n + 1);
+    },
+    seedRowCursor: (rowKey) => setTableCursor({ rowKey, colIndex: 0 }),
+    refocus: () => {
+      setChase(null);
+      setFocusNonce((n) => n + 1);
+    },
+    focusLanding: () => focusBodyLanding(rootRef.current),
+    announce,
+  });
+  useEffect(() => {
+    if (active) openerRef.current = null;
+  }, [active]);
+  // Where the user was on this tab, for the history entry Back returns to. First
+  // match: an in-app open's card; a return armed but not yet consumed, or one in
+  // flight (the fallback board may be on screen); one the departing press dropped
+  // by moving the epoch, while no pick or user move followed it; `undefined` while the
+  // catalog loads, so the entry keeps its anchor; otherwise the live board. The
+  // order lives in `boardAnchorAnswer`; the epoch and pick generation are read here,
+  // live, since both can move with no commit between.
+  const readBoardAnchor = useEffectEvent((): BoardAnchor | null | undefined => {
+    const opener = openerRef.current;
+    openerRef.current = null;
+    const store = useUiStore.getState();
+    const cursorItemId =
+      liveCursor === null
+        ? null
+        : (columns[liveCursor.col]?.items[liveCursor.idx]?.itemId ?? null);
+    return boardAnchorAnswer({
+      opener,
+      armed: store.boardReturn?.anchor ?? null,
+      held: heldAnchor,
+      retired: retiredAnchor,
+      epoch: store.interactionEpoch,
+      pickGeneration: pickGenerationRef.current,
+      catalogUnread: projectId === null && projects.data === undefined,
+      projectId,
+      viewId: activeViewId,
+      cursorItemId,
+      showArchived,
+    });
+  });
+  // Registered the way useHotkeyAction registers, so a hidden panel has none.
+  useLayoutEffect(() => {
+    if (!active) return;
+    return registerNavAnchorProvider("projects", readBoardAnchor);
+  }, [active]);
   // An empty catalog is only an ABSENCE claim when the read was complete: a
   // capped catalog (or one whose owner arm was denied) can come back empty while
   // boards exist, and "there are none" would be a lie about a set we didn't
@@ -5249,7 +5469,7 @@ export function ProjectsBoardPanel({
                 ? []
                 : columns
             }
-            openLabel={openLabelFor(menuTarget?.item, repoSlug)}
+            openRows={openRowLabels(menuTarget?.item, cardOpenCtx)}
             heldReason={
               menuTarget === null ? undefined : moveHeldFor(menuTarget.item)
             }
@@ -5262,6 +5482,9 @@ export function ProjectsBoardPanel({
             actions={{
               open: () => {
                 if (menuTarget !== null) openItem(menuTarget.item);
+              },
+              openOnWeb: () => {
+                if (menuTarget !== null) openOnWeb(menuTarget.item);
               },
               showDetails: () => {
                 if (menuTarget !== null) setPeekItemId(menuTarget.item.itemId);
@@ -5515,7 +5738,7 @@ export function ProjectsBoardPanel({
             <p>No items match this view's filter.</p>
             <p className="font-mono break-all">{lensQuery}</p>
             <p>
-              <ClearViewButton onClear={clearView} landing />
+              <ClearViewButton onClear={clearViewByUser} landing />
             </p>
           </BoardNotice>,
         );
@@ -5544,6 +5767,7 @@ export function ProjectsBoardPanel({
               selectedIds={selectedIds}
               selectionSize={selectionSize}
               busyItemId={busyItemId}
+              openingItemId={openingItemId}
               peekItemId={peekItemId}
               onCellFocus={onTableCellFocus}
               onToggleGroup={toggleGroup}
@@ -5598,6 +5822,7 @@ export function ProjectsBoardPanel({
                 selectedIds={selectedIds}
                 selectionSize={selectionSize}
                 busyItemId={busyItemId}
+                openingItemId={openingItemId}
                 peekItemId={peekItemId}
                 items={roadmapItems}
                 sources={dateSources}
@@ -5614,49 +5839,54 @@ export function ProjectsBoardPanel({
             </>,
           ),
         );
+      // Only the board layout takes a pointer drag; the table and roadmap arms
+      // above keep their capture handlers and get none.
       default:
         return settledArm(
-          boardMenu(
-            "board",
-            // One horizontal scroll region for the whole board; each column
-            // owns its own vertical one.
-            <div
-              data-board-layout="board"
-              className="flex min-h-0 flex-1 gap-2 overflow-x-auto"
-              onKeyDown={onBoardKeyDown}
-              onPointerDownCapture={handleCardPointerDown}
-              onMouseDownCapture={handleCardMouseDown}
-              onClickCapture={handleCardClickCapture}
-              onContextMenuCapture={handleCardContextMenu}
-            />,
-            columns.map((column, i) => (
-              <BoardColumn
-                key={column.id}
-                column={column}
-                columnIndex={i}
-                // The claim's target is the STORED slot, never the re-found one:
-                // mid-reorder the card still sits at its old index, and a claim
-                // index that changed under a pending frame would cancel it.
-                activeIndex={cursor?.col === i ? cursor.idx : null}
-                activeItemId={cursor?.col === i ? focusItemId : null}
-                cursorItemId={
-                  liveCursor?.col === i ? (cursor?.itemId ?? null) : null
-                }
-                selectedIds={selectedIds}
-                selectionSize={selectionSize}
-                busyItemId={busyItemId}
-                peekItemId={peekItemId}
-                tabStopIndex={tabStop?.col === i ? tabStop.idx : null}
-                focusNonce={focusNonce}
-                repoSlug={repoSlug}
-                ghHost={ghHost}
-                chipFields={chipFields}
-                onCardFocus={onCardFocus}
-                onPeekChange={setPeekItemId}
-                onOpen={openItem}
-              />
-            )),
-          ),
+          <BoardDragRoot host={dragHost}>
+            {boardMenu(
+              "board",
+              // One horizontal scroll region for the whole board; each column
+              // owns its own vertical one.
+              <div
+                data-board-layout="board"
+                className="flex min-h-0 flex-1 gap-2 overflow-x-auto"
+                onKeyDown={onBoardKeyDown}
+                onPointerDownCapture={handleCardPointerDown}
+                onMouseDownCapture={handleCardMouseDown}
+                onClickCapture={handleCardClickCapture}
+                onContextMenuCapture={handleCardContextMenu}
+              />,
+              columns.map((column, i) => (
+                <BoardColumn
+                  key={column.id}
+                  column={column}
+                  columnIndex={i}
+                  // The claim's target is the STORED slot, never the re-found one:
+                  // mid-reorder the card still sits at its old index, and a claim
+                  // index that changed under a pending frame would cancel it.
+                  activeIndex={cursor?.col === i ? cursor.idx : null}
+                  activeItemId={cursor?.col === i ? focusItemId : null}
+                  cursorItemId={
+                    liveCursor?.col === i ? (cursor?.itemId ?? null) : null
+                  }
+                  selectedIds={selectedIds}
+                  selectionSize={selectionSize}
+                  busyItemId={busyItemId}
+                  openingItemId={openingItemId}
+                  peekItemId={peekItemId}
+                  tabStopIndex={tabStop?.col === i ? tabStop.idx : null}
+                  focusNonce={focusNonce}
+                  repoSlug={repoSlug}
+                  ghHost={ghHost}
+                  chipFields={chipFields}
+                  onCardFocus={onCardFocus}
+                  onPeekChange={setPeekItemId}
+                  onOpen={openItem}
+                />
+              )),
+            )}
+          </BoardDragRoot>,
         );
     }
   })();
@@ -5777,8 +6007,8 @@ export function ProjectsBoardPanel({
   );
   // Gated on the project's write permission alone, where the menu row it mirrors
   // also waits out a page fetch: a post touches no board read. Dead while the
-  // editor is open — the palette reaches over its modal, and swapping an open edit
-  // for a post would carry the edit's draft into it.
+  // editor is open, beside the modal rule that keeps the palette off it: swapping
+  // an open edit for a post would carry the edit's draft into it.
   useHotkeyAction(
     "post-project-status-update",
     openStatusPost,
@@ -5789,8 +6019,8 @@ export function ProjectsBoardPanel({
   );
   // The project verbs, palette-only like the menu rows they mirror, and under the
   // same holds. New project is live without a board too (the empty state offers
-  // it); every one is dead while a project or view dialog is open, since the
-  // palette reaches over its modal and swapping the run would carry its draft.
+  // it); every one is dead while a project or view dialog is open, beside the
+  // modal rule that keeps the palette off it: swapping the run would carry its draft.
   const lifecycleIdle = active && !lifecycleOpen;
   useHotkeyAction(
     "new-project",
@@ -5906,7 +6136,11 @@ export function ProjectsBoardPanel({
             items={projectTitles}
             value={projectId}
             onValueChange={(v) => {
-              if (typeof v === "string") switchProject(v);
+              if (typeof v !== "string") return;
+              // The user's pick, a later request than a pending card open or
+              // Back: the epoch moves before the local set.
+              useUiStore.getState().noteUserInteraction();
+              switchProject(v);
             }}
           >
             {/* Fixed width, so the row wraps the same at any title length and
@@ -6129,7 +6363,7 @@ export function ProjectsBoardPanel({
                           <RadioGroup
                             // Scrolls at its own edge: the server offers up to 50
                             // views, and a popup that tall would run off screen.
-                            className="max-h-56 gap-0 overflow-y-auto"
+                            className="max-h-56 gap-0 overflow-y-auto pb-2"
                             aria-labelledby={viewLabelId}
                             value={view?.id ?? NO_VIEW_ROW_ID}
                             onValueChange={(next) => {
@@ -6137,6 +6371,9 @@ export function ProjectsBoardPanel({
                               // guard narrows it back to the row ids these rows
                               // carry.
                               if (typeof next !== "string") return;
+                              // The user's pick: the epoch moves first, as
+                              // the project picker's does.
+                              useUiStore.getState().noteUserInteraction();
                               pickView(next === NO_VIEW_ROW_ID ? null : next);
                             }}
                           >
@@ -6578,7 +6815,7 @@ export function ProjectsBoardPanel({
               </span>
             </span>
           )}
-          <ClearViewButton onClear={clearView} />
+          <ClearViewButton onClear={clearViewByUser} />
         </div>
       )}
       {/* How to build a selection at all, until the user says they know. Gated on
@@ -6718,12 +6955,13 @@ export function ProjectsBoardPanel({
           </Button>
         </div>
       )}
-      {/* What the keyboard route just did, or why it refused. Mounted
-          unconditionally so each result announces as a live update, and sr-only
-          because the board itself is the visual answer: the card is already in its
-          new slot with focus on it. A zero-width space toggled by the announce seq
-          keeps the textContent changing when the message repeats, so a screen
-          reader re-announces an identical held reason or "N of M". */}
+      {/* What the keyboard route or a pointer drop just did, or why it refused.
+          Mounted unconditionally so each result announces as a live update, and
+          sr-only because the board itself is the visual answer: the card is
+          already in its new slot with focus on it. A zero-width space toggled by
+          the announce seq keeps the textContent changing when the message
+          repeats, so a screen reader re-announces an identical held reason or
+          "N of M". */}
       <span role="status" aria-live="polite" className="sr-only">
         {announcement.text}
         {ZWSP.repeat(announcement.seq % 2)}

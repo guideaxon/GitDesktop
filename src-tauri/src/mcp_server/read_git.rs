@@ -12,7 +12,7 @@ use rmcp::{schemars, tool, tool_router, ErrorData as McpError};
 
 use super::{
     app_err, cap_head, diff_text, ensure_not_flag, json_result, resolve_commit, to_value,
-    GitDesktopMcp, ShaArg, READ_FILE_MAX_BYTES, SESSION_BRANCH_PREFIX,
+    GitDesktopMcp, ShaArg, READ_FILE_MAX_BYTES,
 };
 
 // ---- Local-git tool parameters --------------------------------------------
@@ -104,8 +104,10 @@ impl GitDesktopMcp {
     }
 
     #[tool(
-        description = "List recent commits (sha, author, authorEmail, date, subject). Supports paging via \
-                       limit/skip and an optional message/author search filter."
+        description = "List recent commits (hash, subject, author, authorEmail, date (the author \
+                       date), committerDate (when the commit object was made), tags, isMerge). \
+                       Supports paging via limit/skip and an optional case-insensitive commit \
+                       message search."
     )]
     async fn log(&self, Parameters(args): Parameters<LogArgs>) -> Result<CallToolResult, McpError> {
         let commits = crate::git::history::git_log(
@@ -123,7 +125,8 @@ impl GitDesktopMcp {
         description = "List the commits that touched a single file (newest first), following \
                        renames within the repository directory this server is bound to. Each \
                        entry carries `path`: the file's path as of that commit, relative to \
-                       that directory."
+                       that directory. Each entry's `date` is the author date, and its \
+                       `committerDate` when the commit object was made."
     )]
     async fn file_history(
         &self,
@@ -158,7 +161,7 @@ impl GitDesktopMcp {
         // and the write-side tools refuse to touch them (see
         // `write_git::ensure_not_session_branch`). Filtering here keeps them off this
         // read surface too, matching every GUI branch list.
-        branches.retain(|b| !b.name.starts_with(SESSION_BRANCH_PREFIX));
+        branches.retain(|b| !crate::git::branches::is_session_branch_name(&b.name));
         json_result(&branches)
     }
 
@@ -178,7 +181,8 @@ impl GitDesktopMcp {
 
     #[tool(
         description = "Show a commit (accepts any rev: SHA, branch, tag, HEAD): its message/author \
-                       metadata plus the list of changed files with add/delete counts. Returns JSON."
+                       metadata plus the list of changed files with add/delete counts. Its \
+                       details carry the author `date` and the `committerDate`. Returns JSON."
     )]
     async fn show_commit(
         &self,
@@ -530,15 +534,15 @@ mod tests {
     use super::*;
 
     async fn git(repo: &str, args: &[&str]) -> String {
-        crate::git::runner::run_git(Some(repo), args, crate::git::runner::DEFAULT_TIMEOUT)
+        crate::git::runner::run_git(Some(repo), args, crate::git::runner::TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy()
     }
 
     /// `a.txt` renamed to `b.txt` (plus a true add, `n.txt`) in the returned commit,
-    /// then `b.txt` renamed to `c.txt` in the index. `diff.renames` is pinned: the test
-    /// runner sets only GIT_CONFIG_NOSYSTEM.
+    /// then `b.txt` renamed to `c.txt` in the index. `diff.renames` is pinned in the
+    /// repo, so no config file outside it decides what pairs.
     async fn renamed_repo() -> (tempfile::TempDir, String, String) {
         let tmp = tempfile::Builder::new()
             .prefix("gd-mcp-rename-")
@@ -678,6 +682,30 @@ mod tests {
         );
     }
 
+    /// `list_branches` hides agent-session branches in any letter case. One session
+    /// spelling per repository: a case-insensitive filesystem reuses the first spelling's
+    /// folder, so the lowercase control gets a repository of its own.
+    #[tokio::test]
+    async fn list_branches_hides_session_branches_in_any_case() {
+        for session in ["GD/Session/x", "gd/session/x"] {
+            let (_tmp, repo, _) = renamed_repo().await;
+            git(&repo, &["branch", session]).await;
+            git(&repo, &["branch", "feature/a"]).await;
+            let server = GitDesktopMcp::with_options(repo, false, false, false, false);
+            let result = server.list_branches().await.unwrap();
+            let text = &result.content[0].as_text().unwrap().text;
+            let rows: Vec<serde_json::Value> = serde_json::from_str(text).unwrap();
+            let names: Vec<&str> = rows.iter().filter_map(|r| r["name"].as_str()).collect();
+            assert!(names.contains(&"feature/a"), "{session}: {text}");
+            assert!(
+                names
+                    .iter()
+                    .all(|n| !n.to_ascii_lowercase().contains("session")),
+                "{session}: {text}"
+            );
+        }
+    }
+
     /// A path leaving the bound directory is refused rather than answered with an
     /// empty history; one that only passes through `..` inside it still resolves.
     #[tokio::test]
@@ -775,10 +803,14 @@ mod tests {
         let paths: Vec<_> = entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["c.txt", "b.txt", "a.txt"]);
 
-        let d =
-            crate::git::history::git_commit_file_diff(repo.clone(), sha.clone(), "c.txt".into())
-                .await
-                .unwrap();
+        let d = crate::git::history::git_commit_file_diff(
+            repo.clone(),
+            sha.clone(),
+            "c.txt".into(),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(d.text.starts_with("diff --git "), "{}", d.text);
         assert_eq!(d.old_path.as_deref(), Some("b.txt"));
 

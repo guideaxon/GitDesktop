@@ -1,7 +1,9 @@
-// Import-free on purpose: `scripts/repo-mutation-invalidation.test.mjs` loads this
-// module directly under Node's type stripping, which resolves no path aliases and
-// no extensionless specifiers. Type-only imports are erased, so they may stay.
+// `scripts/repo-mutation-invalidation.test.mjs` loads this module directly under
+// Node's type stripping, which resolves no path aliases and no extensionless
+// specifiers. Its one runtime import is the import-free sibling below, spelled
+// with its `.ts` suffix so Node resolves it; type-only imports are erased.
 import type { Query, QueryClient } from "@tanstack/react-query";
+import { shiftChasedLenses } from "./board-writes.ts";
 
 /** A prefix-matched key, or a prefix narrowed by a predicate over each match. */
 export type InvalidationEntry =
@@ -20,14 +22,48 @@ export interface RepoMutationKeys {
   invalidateAfter: QueryKeys;
 }
 
+/** The segments after `["repo", repo]` that key a repo's star history, ahead
+ *  of the series it reads; `repoKeys.starHistory` (core.ts) builds its key. */
+export const STAR_HISTORY_SEGMENTS = ["insights", "starHistory"] as const;
+
+/** Whether a whole-repo write settle refreshes this read: all but star
+ *  history, whose refetch re-walks every loaded page, and a board lens a
+ *  date-shift chase holds, since a read landing mid-chase would have it write
+ *  the server's older dates back (the chase's own settle re-reads the lens).
+ *  Star history's key follows the forge status's series, and the writes that
+ *  move its stars (Star/Unstar, delete, visibility) settle it themselves. A
+ *  candidate without a `queryHash` is never held. Repo-agnostic, since the
+ *  settle's key already names the repo: one stable function, so `union`
+ *  dedupes it by identity. */
+export function settlesOnRepoWrite(query: {
+  queryKey: readonly unknown[];
+  queryHash?: string;
+}): boolean {
+  if (query.queryHash !== undefined && shiftChasedLenses.has(query.queryHash))
+    return false;
+  return !(
+    query.queryKey[2] === STAR_HISTORY_SEGMENTS[0] &&
+    query.queryKey[3] === STAR_HISTORY_SEGMENTS[1]
+  );
+}
+
+/** A bare `["repo", repo]` entry: the whole-repo default and its spellings. */
+function isWholeRepoKey(key: readonly unknown[]): boolean {
+  return key.length === 2 && key[0] === "repo";
+}
+
 function filtersOf(entry: InvalidationEntry): {
   queryKey: readonly unknown[];
   predicate?: (query: Query) => boolean;
 } {
   // `Array.isArray` doesn't narrow a readonly array out of a union.
-  return Array.isArray(entry)
-    ? { queryKey: entry }
-    : (entry as Exclude<InvalidationEntry, readonly unknown[]>);
+  if (!Array.isArray(entry))
+    return entry as Exclude<InvalidationEntry, readonly unknown[]>;
+  // A whole-repo key skips the reads no write moves. Predicate entries pass as
+  // they are: localOnly's `isLocalRepoQuery` already skips star history.
+  return isWholeRepoKey(entry)
+    ? { queryKey: entry, predicate: settlesOnRepoWrite }
+    : { queryKey: entry };
 }
 
 /** Both lists in order, each entry once: keys compare by their JSON form, a filter

@@ -55,12 +55,8 @@ fn pages_get_outcome(result: AppResult<GhOutput>) -> AppResult<Option<PagesInfo>
             GhFailure::NotFound | GhFailure::Answered => Ok(None),
         };
     }
-    let v: Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
-        gh_unreadable(
-            "the Pages settings",
-            format!("could not parse pages: {e}"),
-        )
-    })?;
+    let v: Value = serde_json::from_str(&out.stdout_lossy())
+        .map_err(|e| gh_unreadable("the Pages settings", format!("could not parse pages: {e}")))?;
     let str_at = |ptr: &str| {
         v.pointer(ptr)
             .and_then(Value::as_str)
@@ -120,6 +116,9 @@ pub async fn gh_pages_enable(
     )
     .await;
     invalidate_repo_meta_after(&slug, &result);
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+    });
     result?;
     Ok(())
 }
@@ -168,7 +167,8 @@ pub async fn gh_pages_update(
         &Value::Object(body).to_string(),
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -182,6 +182,9 @@ pub async fn gh_pages_disable(repo_path: String) -> AppResult<()> {
     )
     .await;
     invalidate_repo_meta_after(&slug, &result);
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+    });
     result?;
     Ok(())
 }
@@ -247,7 +250,10 @@ mod tests {
             "HTTP 404: Not Found (https://api.github.com/repos/acme/http-proxy/pages)",
         ] {
             assert!(
-                matches!(pages_get_outcome(Ok(pages_fixture(1, "", stderr))), Ok(None)),
+                matches!(
+                    pages_get_outcome(Ok(pages_fixture(1, "", stderr))),
+                    Ok(None)
+                ),
                 "{stderr}"
             );
         }

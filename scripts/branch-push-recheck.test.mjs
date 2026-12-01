@@ -1,9 +1,12 @@
 // Pins the fire-time push re-checks on the routes that move or remove a branch
-// ref (rename, local delete, archive, reset to upstream, pull-drop, the
-// stash-reapply reruns) or delete branches in bulk (Clean up), every HEAD push
-// recording the branch it starts on, and the Ctrl+B modal gate. A dialog
-// opened before a push started still submits after it, so each submit reads
-// the pending pushes live; render state alone predates them.
+// ref (rename, local delete, archive, reset to upstream, update, the current
+// branch's rebases, pull-drop, the stash-reapply reruns, a local PR's update,
+// merge and resolve finish, undo, reset to commit, amend, squash, Edit history,
+// Edit dates, Cherry-pick to branch) or delete branches in bulk (Clean up),
+// the one shared helper they call (sync.ts), and every HEAD push recording the
+// branch it starts on. A dialog opened before a push started still submits
+// after it, so each submit reads the pending pushes live; render state alone
+// predates them.
 //
 // The source checker is a pure function over file text, so the suite feeds it
 // the real files (must pass) and in-memory mutants with a check removed (must
@@ -12,12 +15,14 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { posix } from "node:path";
 import { test } from "node:test";
-import { pushesBranch } from "../src/features/repository/branch-sync-state.ts";
-import { elementInOpenModal } from "../src/lib/hotkeys/open-modal.ts";
+import { pushesBranch } from "../src/lib/git/queries/push-writes.ts";
 
 const R = "src/features/repository/";
+const SYNC = "src/lib/git/queries/sync.ts";
 const DERIVED =
   "`A push is already running — ${fallback} is checked out and ${deleteTarget} was kept.`";
+const DERIVED_ELSEWHERE =
+  "`Another worktree is pushing this branch — ${fallback} is checked out and ${deleteTarget} was kept.`";
 
 /** Each pin: a handler anchor in `file`, and needles that must appear in its
  *  body IN ORDER. `mutate` lists the needles whose removal must fail the pin. */
@@ -26,26 +31,70 @@ const PINS = [
     name: "rename submit",
     file: `${R}RenameBranchDialog.tsx`,
     anchor: "onSubmit: async ({ value }) =>",
+    // The remote step's offline and push refusals are conditional; the publish
+    // refusal holds a local rename of the checked-out branch, and every remote
+    // step, each right before its own write. The remote step re-runs its
+    // refusals after the press-time lookup read: offline first, then the rest
+    // in the press's order.
     seq: [
       "if (!target) return;",
       "refuseWhileBranchPushes(queryClient, repoPath, target, currentName)",
       "promotionBlocksCheckout(repoPath)",
+      "remoteStep && refuseWhileOffline()",
+      "remoteStep && refuseWhilePushRuns(queryClient, repoPath)",
+      "const held = publishHoldsBranchNow(",
+      "held && refuseWhilePublishing(queryClient, repoPath)",
       "await renameBranch.mutateAsync",
+      "if (refuseWhilePublishing(queryClient, repoPath)) return;",
+      "refuseWhileOffline() ||",
+      "refuseWhileBranchPushes(queryClient, repoPath, target, currentName)\n",
+      "if (promotionBlocksCheckout(repoPath)) {\n        toast.info(PROMOTION_BLOCKS_CHECKOUT);\n        return release();",
+      "refuseWhilePushRuns(queryClient, repoPath) ||",
+      "refuseWhilePublishing(queryClient, repoPath)\n",
+      "await renameOnRemote.mutateAsync",
     ],
     mutate: [
       "refuseWhileBranchPushes(queryClient, repoPath, target, currentName)",
+      "remoteStep && refuseWhileOffline()",
+      "remoteStep && refuseWhilePushRuns(queryClient, repoPath)",
+      "held && refuseWhilePublishing(queryClient, repoPath)",
+      "if (refuseWhilePublishing(queryClient, repoPath)) return;",
+      "refuseWhileOffline() ||",
+      "refuseWhilePushRuns(queryClient, repoPath) ||",
+      "refuseWhilePublishing(queryClient, repoPath)\n",
     ],
   },
   {
-    name: "rename helper",
-    file: `${R}RenameBranchDialog.tsx`,
-    anchor: "function refuseWhileBranchPushes(",
+    name: "shared helper",
+    file: SYNC,
+    anchor:
+      "    elsewhereMessage?: string;\n    alsoHeld?: boolean;\n    exceptOwnRename?: boolean;\n  } = {},\n): boolean {",
     seq: [
-      "branchPushKey(repoPath)",
-      "pushesBranch(pushes, branch, currentName)",
-      "toast.info(BRANCH_PUSH_ACTIVE_MESSAGE)",
+      'findAll({ mutationKey: BRANCH_PUSH_KEY, status: "pending" })',
+      "peekRepoIdentity(repo)",
+      "pushesBranch([p], branch, currentName)",
+      "opts.alsoHeld !== true && holding.length === 0",
+      "holding.every((p) => p.foreign)",
+      "opts.elsewhereMessage ??",
+      "BRANCH_PUSH_ELSEWHERE_MESSAGE",
+      "BRANCH_PUSH_ACTIVE_MESSAGE",
     ],
-    mutate: ["pushesBranch(pushes, branch, currentName)"],
+    mutate: [
+      "peekRepoIdentity(repo)",
+      "pushesBranch([p], branch, currentName)",
+      "holding.every((p) => p.foreign)",
+      "opts.elsewhereMessage ??",
+    ],
+  },
+  {
+    name: "usePush files its identity",
+    file: SYNC,
+    anchor: "export function usePush(repo: string) {",
+    seq: [
+      "const identity = useRepoIdentity(repo).data;",
+      "identity: branchPushKey(repo, identity),",
+    ],
+    mutate: ["identity: branchPushKey(repo, identity),"],
   },
   {
     name: "local delete",
@@ -53,28 +102,37 @@ const PINS = [
     anchor: "async function doDelete() {",
     seq: [
       "isDeletionBlocked(rulesConfig, deleteTarget)",
-      "if (refuseWhileBranchPushes(deleteTarget)) return;",
+      "if (refuseWhileRowPushes(deleteTarget)) return;",
       "try {",
+      "promotionBlocksCheckout(repoPath)",
       "await listUserWorktrees(repoPath)",
       '"before the delete started"',
-      "if (refuseWhileBranchPushes(deleteTarget)) return;",
+      "if (refuseWhileRowPushes(deleteTarget)) return;",
+      "promotionBlocksCheckout(repoPath)",
       "await checkout.mutateAsync(fallback)",
       "`before ${deleteTarget} was deleted`",
-      "refuseWhileBranchPushes(",
+      "refuseWhileRowPushes(",
       DERIVED,
-      "await deleteBranch.mutateAsync(deleteTarget)",
+      DERIVED_ELSEWHERE,
+      "promotionBlocksCheckout(repoPath)",
+      "await deleteBranch.mutateAsync({",
     ],
-    mutate: ["if (refuseWhileBranchPushes(deleteTarget)) return;", DERIVED],
+    mutate: [
+      "if (refuseWhileRowPushes(deleteTarget)) return;",
+      "promotionBlocksCheckout(repoPath)",
+      DERIVED,
+      DERIVED_ELSEWHERE,
+    ],
   },
   {
     name: "archive",
     file: `${R}BranchSwitcher.tsx`,
     anchor: "async function setArchived(name: string, archived: boolean) {",
     seq: [
-      "if (archived && refuseWhileBranchPushes(name)) return;",
+      "if (archived && refuseWhileRowPushes(name)) return;",
       "await setBranchArchived.mutateAsync",
     ],
-    mutate: ["if (archived && refuseWhileBranchPushes(name)) return;"],
+    mutate: ["if (archived && refuseWhileRowPushes(name)) return;"],
   },
   {
     name: "switcher reset to upstream",
@@ -83,38 +141,75 @@ const PINS = [
     seq: [
       "useConfirm.getState().ask",
       'if (refuseIfSwitched(resetIn, "nothing was reset")) return;',
-      "if (refuseWhileBranchPushes(branch.name)) return;",
+      "if (refuseWhileRowPushes(branch.name)) return;",
       "branchRewriteStatusOptions(repoPath, branch.name)",
       'if (refuseIfSwitched(resetIn, "nothing was reset")) return;',
-      "if (refuseWhileBranchPushes(branch.name)) return;",
+      "if (refuseWhileRowPushes(branch.name)) return;",
       "await hardReset.mutateAsync",
     ],
-    mutate: ["if (refuseWhileBranchPushes(branch.name)) return;"],
+    mutate: ["if (refuseWhileRowPushes(branch.name)) return;"],
   },
   {
     name: "switcher helper",
     file: `${R}BranchSwitcher.tsx`,
-    anchor: "function refuseWhileBranchPushes(",
+    anchor:
+      "function refuseWhileRowPushes(\n    branch: string,\n    message?: string,\n    elsewhereMessage?: string,\n  ): boolean {",
     seq: [
       "publishDetectRef.current",
-      "branchPushKey(repoPath)",
+      "refuseWhileBranchPushes(",
+      "currentNameRef.current,",
+      "message,",
+      "elsewhereMessage,",
       "detect.branch === branch",
-      "!branchPushing(branch)",
-      "!pushesBranch(live, branch, currentNameRef.current)",
-      "toast.info(message)",
+      "headerDetectionFor(repoPath)?.branch === branch",
+      "branchPushing(branch)",
     ],
     mutate: [
+      "elsewhereMessage,",
       "detect.branch === branch",
-      "!branchPushing(branch)",
-      "!pushesBranch(live, branch, currentNameRef.current)",
+      "headerDetectionFor(repoPath)?.branch === branch",
+      "branchPushing(branch)",
     ],
   },
   {
-    name: "show-branches modal gate",
+    name: "switcher update",
     file: `${R}BranchSwitcher.tsx`,
-    anchor: '"show-branches",',
-    seq: ["if (focusInOpenModal()) return;", "setOpen(true)"],
-    mutate: ["if (focusInOpenModal()) return;"],
+    anchor: "function refuseUpdateWhilePushing(",
+    seq: [
+      "if (refuseWhileRowPushes(target)) return true;",
+      "status.data === undefined || target === currentName",
+      "return mayBeInPlace && pushAlreadyActive();",
+    ],
+    mutate: ["if (refuseWhileRowPushes(target)) return true;"],
+  },
+  {
+    name: "switcher current-branch hold",
+    file: `${R}BranchSwitcher.tsx`,
+    anchor: "function refuseWhileCurrentPushes(",
+    seq: [
+      "const current = currentNameRef.current;",
+      "refuseWhileRowPushes(current)",
+    ],
+    mutate: ["refuseWhileRowPushes(current)"],
+  },
+  {
+    name: "picker rebase",
+    file: `${R}BranchSwitcher.tsx`,
+    anchor: "async function runPicker(",
+    seq: [
+      'mode === "rebase" ? refuseWhileCurrentPushes() : pushAlreadyActive();',
+      "await rebaseBranch.mutateAsync(",
+    ],
+    mutate: [
+      'mode === "rebase" ? refuseWhileCurrentPushes() : pushAlreadyActive();',
+    ],
+  },
+  {
+    name: "rebase onto a new base",
+    file: `${R}BranchSwitcher.tsx`,
+    anchor: "async function runRebaseOnto(",
+    seq: ["refuseWhileCurrentPushes()", "await rebaseOnto.mutateAsync("],
+    mutate: ["refuseWhileCurrentPushes()"],
   },
   {
     name: "sync reset to upstream",
@@ -124,13 +219,15 @@ const PINS = [
       "useConfirm.getState().ask",
       'if (refuseIfSwitched(resetIn, "nothing was reset")) return;',
       "if (headNameRef.current !== branch) {",
-      "if (refuseWhileBranchPushes(branch)) return;",
+      "refuseWhileBranchPushes(",
+      "headNameRef.current ?? null,",
       "branchRewriteStatusOptions(repoPath, branch)",
       'if (refuseIfSwitched(resetIn, "nothing was reset")) return;',
-      "if (refuseWhileBranchPushes(branch)) return;",
+      "refuseWhileBranchPushes(",
+      "headNameRef.current ?? null,",
       "await hardReset.mutateAsync",
     ],
-    mutate: ["if (refuseWhileBranchPushes(branch)) return;"],
+    mutate: ["refuseWhileBranchPushes("],
   },
   {
     // The header's push is the one push that can name no branch.
@@ -148,39 +245,38 @@ const PINS = [
     ],
   },
   {
-    name: "sync helper",
-    file: `${R}SyncControls.tsx`,
-    anchor: "function refuseWhileBranchPushes(branch: string): boolean {",
-    seq: [
-      "branchPushKey(repoPath)",
-      "pushesBranch(pushes, branch, headNameRef.current ?? null)",
-      "toast.info(BRANCH_PUSH_ACTIVE_MESSAGE)",
-    ],
-    mutate: ["pushesBranch(pushes, branch, headNameRef.current ?? null)"],
-  },
-  {
     name: "clean up batch",
     file: `${R}CleanupBranchesDialog.tsx`,
     anchor: "async function runBatch() {",
     seq: [
-      "if (refuseWhilePushRuns(queryClient, repoPath)) return;",
+      "promotionBlocksCheckout(repoPath)",
+      "refuseWhilePushRuns(queryClient, repoPath) ||",
+      "names.some((n) =>",
+      "refuseWhileBranchPushes(queryClient, repoPath, n, currentBranch)",
       "setFailed(new Map());",
       "for (let i = 0; i < names.length; i++) {",
-      "if (refuseWhilePushRuns(queryClient, repoPath)) {",
+      "refuseWhilePushRuns(queryClient, repoPath) ||",
+      "refuseWhileBranchPushes(queryClient, repoPath, names[i], currentBranch)",
+      "processed = i;",
+      "break;",
+      "promotionBlocksCheckout(repoPath)",
       "processed = i;",
       "break;",
       "await api.gitSetBranchArchived",
-      "const ok = processed - fails.size;",
+      "const ok = processed - fails.size - skipped.size;",
       "if (processed < names.length) {",
-      "} else if (ok > 0) toast.success(`${verb} ${pluralBranches(ok)}`);",
+      "} else if (ok > 0)",
+      'resultToast("success", `${verb} ${pluralBranches(ok)}`);',
       "return;",
       "if (fails.size === 0) {",
       "onClose();",
     ],
     mutate: [
-      "if (refuseWhilePushRuns(queryClient, repoPath)) return;",
-      "if (refuseWhilePushRuns(queryClient, repoPath)) {",
-      "const ok = processed - fails.size;",
+      "refuseWhilePushRuns(queryClient, repoPath) ||",
+      "refuseWhileBranchPushes(queryClient, repoPath, n, currentBranch)",
+      "refuseWhileBranchPushes(queryClient, repoPath, names[i], currentBranch)",
+      "promotionBlocksCheckout(repoPath)",
+      "const ok = processed - fails.size - skipped.size;",
       "if (processed < names.length) {",
     ],
   },
@@ -190,25 +286,14 @@ const PINS = [
     anchor: "async function decide(decision: PullDecision) {",
     seq: [
       "toast.info(PROMOTION_BLOCKS_CHECKOUT);",
-      "if (refuseWhileBranchPushes(queryClient, repoPath, refusal.branch)) return;",
-      "setRunning(decision);",
-    ],
-    mutate: [
-      "if (refuseWhileBranchPushes(queryClient, repoPath, refusal.branch)) return;",
-    ],
-  },
-  {
-    name: "pull-drop helper",
-    file: `${R}usePullDropGuard.tsx`,
-    anchor: "function refuseWhileBranchPushes(",
-    seq: [
       "repoKeys.branches(repoPath)",
       "b.isCurrent",
-      "branchPushKey(repoPath)",
-      "pushesBranch(pushes, branch, currentName)",
-      "toast.info(BRANCH_PUSH_ACTIVE_MESSAGE)",
+      "refuseWhileBranchPushes(",
+      "refusal.branch,",
+      "currentName,",
+      "setRunning(decision);",
     ],
-    mutate: ["pushesBranch(pushes, branch, currentName)"],
+    mutate: ["refuseWhileBranchPushes("],
   },
   {
     name: "stash-reapply rerun",
@@ -233,16 +318,159 @@ const PINS = [
       "return refuseWhilePushRuns(queryClient, repoPath);",
       "repoKeys.branches(repoPath)",
       'run.op === "pullRebaseDecided" ? run.branch : currentName',
-      "branch === null",
-      "isBranchPushActive(queryClient, repoPath)",
-      "pushesBranch(",
-      "toast.info(BRANCH_PUSH_ACTIVE_MESSAGE)",
+      "if (branch === null) return refuseWhilePushRuns(queryClient, repoPath);",
+      "refuseWhileBranchPushes(queryClient, repoPath, branch, currentName)",
     ],
     mutate: [
       "return refuseWhilePushRuns(queryClient, repoPath);",
-      "isBranchPushActive(queryClient, repoPath)",
       'run.op === "pullRebaseDecided" ? run.branch : currentName',
+      "refuseWhileBranchPushes(queryClient, repoPath, branch, currentName)",
     ],
+  },
+  // The history routes have no await before the mutate except undo, so the
+  // needle before each re-check is its last synchronous guard.
+  {
+    name: "local PR update branch",
+    file: "src/features/pulls/LocalPrView.tsx",
+    anchor: "async function doUpdateBranch(",
+    seq: [
+      "toast.info(PROMOTION_BLOCKS_CHECKOUT);",
+      "refuseWhileBranchPushes(",
+      "refuseWhilePushRuns(",
+      "await updateBranchFrom.mutateAsync(",
+    ],
+    mutate: ["refuseWhileBranchPushes(", "refuseWhilePushRuns("],
+  },
+  {
+    name: "undo last commit",
+    file: "src/features/history/HistoryPanel.tsx",
+    anchor: "async function undoLast(",
+    // Refused before the first prompt, and again after the last await.
+    seq: [
+      "refuseWhilePinnedBranchPushes(",
+      "await useConfirm.getState().ask(UNDO_ROOT_COMMIT_CONFIRM)",
+      'replacesMessageConfirm("undo", lastCommit.hash)',
+      "refuseWhilePinnedBranchPushes(",
+      "await undoCommit.mutateAsync(",
+    ],
+    mutate: ["refuseWhilePinnedBranchPushes("],
+  },
+  {
+    // `async function run() {` opens four dialogs' handlers in this file, and the
+    // component's own anchor is followed by its destructured parameter brace.
+    name: "reset to commit",
+    file: "src/features/history/HistoryDialogs.tsx",
+    anchor: "const resetMutation = useResetToCommit(repoPath);",
+    seq: [
+      'refuseIfSwitched(openedIn, "nothing was reset")',
+      "toast.info(PROMOTION_BLOCKS_CHECKOUT);",
+      "refuseWhilePinnedBranchPushes(",
+      "await resetMutation.mutateAsync(",
+    ],
+    mutate: ["refuseWhilePinnedBranchPushes("],
+  },
+  {
+    name: "amend",
+    file: "src/features/commit/useCommitSubmit.ts",
+    anchor: "async function doCommit(",
+    // Amend only: a plain commit adds a commit and is never held.
+    seq: [
+      "if (rulesSettling || locked || amendHeld) return;",
+      "wasAmending &&",
+      "refuseWhilePinnedBranchPushes(",
+      "amendingBranch ?? (",
+      "clearCommitDraft();",
+      "await commit.mutateAsync(",
+    ],
+    mutate: ["wasAmending &&", "refuseWhilePinnedBranchPushes("],
+  },
+  {
+    // `async function run() {` opens four handlers in this file; this anchor
+    // ends at the FIRST, Cherry-pick to branch's, and the merge-parent dialog's
+    // twin of it lacks the first needle.
+    name: "cherry-pick to branch",
+    file: "src/features/history/HistoryDialogs.tsx",
+    anchor:
+      "    choice.reset();\n    onClose();\n  }\n\n  async function run() {",
+    seq: [
+      'refuseIfSwitched(openedIn, "nothing was cherry-picked")',
+      "toast.info(PROMOTION_BLOCKS_CHECKOUT);",
+      "refuseWhileBranchPushes(queryClient, repoPath, branch, currentName)",
+      "await cherryPickOnto.mutateAsync(",
+    ],
+    mutate: [
+      "refuseWhileBranchPushes(queryClient, repoPath, branch, currentName)",
+    ],
+  },
+  {
+    name: "local PR merge",
+    file: "src/features/pulls/LocalPrView.tsx",
+    anchor: "async function doMerge(",
+    seq: [
+      "toast.info(PROMOTION_BLOCKS_CHECKOUT);",
+      "refuseWhileBranchPushes(queryClient, repoPath, pr.base, current)",
+      "await merge.mutateAsync(",
+    ],
+    mutate: [
+      "refuseWhileBranchPushes(queryClient, repoPath, pr.base, current)",
+    ],
+  },
+  {
+    name: "local PR resolve finish",
+    file: "src/features/pulls/ResolveConflictsView.tsx",
+    anchor: "async function onFinish() {",
+    seq: [
+      "toast.info(PROMOTION_BLOCKS_CHECKOUT);",
+      'mode === "update" ? pr.head : pr.base',
+      "refuseWhileBranchPushes(queryClient, repoPath, moving, currentName)",
+      "retireWalk(pending.worktreePath);",
+      "await finishUpdate.mutateAsync(",
+      "await finish.mutateAsync(",
+    ],
+    mutate: [
+      'mode === "update" ? pr.head : pr.base',
+      "refuseWhileBranchPushes(queryClient, repoPath, moving, currentName)",
+    ],
+  },
+  {
+    name: "edit dates",
+    file: "src/features/history/EditDatesDialog.tsx",
+    anchor: "async function run() {",
+    // Refused before the prompt, and again after the last synchronous guard.
+    seq: [
+      "refuseWhilePinnedBranchPushes(",
+      "await useConfirm",
+      "toast.info(PROMOTION_BLOCKS_CHECKOUT);",
+      "refuseWhilePinnedBranchPushes(",
+      "await amendDates.mutateAsync(",
+    ],
+    mutate: ["refuseWhilePinnedBranchPushes("],
+  },
+  {
+    name: "edit history",
+    file: "src/features/history/EditHistoryDialog.tsx",
+    anchor: "async function apply() {",
+    seq: [
+      "toast.info(PROMOTION_BLOCKS_CHECKOUT);",
+      "refuseWhilePinnedBranchPushes(",
+      "await useConfirm",
+      "toast.info(PROMOTION_BLOCKS_CHECKOUT);",
+      "refuseWhilePinnedBranchPushes(",
+      "await rebaseEdit.mutateAsync(",
+      "await rewrite.mutateAsync(",
+    ],
+    mutate: ["refuseWhilePinnedBranchPushes("],
+  },
+  {
+    name: "squash",
+    file: "src/features/history/RewriteDialogs.tsx",
+    anchor: "onSubmit: async ({ value }) =>",
+    seq: [
+      "toast.info(PROMOTION_BLOCKS_CHECKOUT);",
+      "refuseWhilePinnedBranchPushes(",
+      "await rewrite.mutateAsync(",
+    ],
+    mutate: ["refuseWhilePinnedBranchPushes("],
   },
 ];
 
@@ -345,6 +573,37 @@ const START_ROWS = [
   // A named push ignores any start it carries, and the current branch.
   ["named, its start", [{ branch: "c", startedOn: "a" }], "a", "a", false],
   ["named, its branch", [{ branch: "c", startedOn: "a" }], "c", "a", true],
+  // Another worktree's push: a named one holds its branch, a HEAD one only its
+  // recorded start, never this checkout's current branch.
+  ["foreign named", [{ branch: "c", foreign: true }], "c", "a", true],
+  [
+    "foreign start",
+    [{ branch: null, startedOn: "a", foreign: true }],
+    "a",
+    "b",
+    true,
+  ],
+  [
+    "foreign start, current",
+    [{ branch: null, startedOn: "a", foreign: true }],
+    "b",
+    "b",
+    false,
+  ],
+  [
+    "foreign start, unknown",
+    [{ branch: null, startedOn: "a", foreign: true }],
+    "c",
+    null,
+    false,
+  ],
+  [
+    "foreign no start, unknown",
+    [{ branch: null, startedOn: null, foreign: true }],
+    "a",
+    null,
+    false,
+  ],
 ];
 
 test("pushesBranch: a HEAD push holds its recorded start and the current branch", () => {
@@ -399,6 +658,23 @@ const PUSHES_BRANCH_MUTANTS = {
         p.branch === null &&
         (p.startedOn === branch || current === null || current === branch),
     ),
+  "a foreign HEAD push reads this checkout's current branch": (
+    pushes,
+    branch,
+    current,
+  ) =>
+    pushes.some((p) => {
+      if (p.branch !== null) return p.branch === branch;
+      if ((p.startedOn ?? null) === branch) return true;
+      return current === null || current === branch;
+    }),
+  "a foreign push holds nothing": (pushes, branch, current) =>
+    pushes.some((p) => {
+      if (p.foreign === true) return false;
+      if (p.branch !== null) return p.branch === branch;
+      if ((p.startedOn ?? null) === branch) return true;
+      return current === null || current === branch;
+    }),
 };
 
 test("pushesBranch mutants each fail a truth row, and every row fails one", () => {
@@ -526,10 +802,7 @@ const escapeId = (name) => name.replace(/\$/g, () => "\\$");
 // module it loads from src/ would fail; this pin bans every import so none can
 // slip in, re-exports and dynamic imports included. Matched over `lex`'s bare
 // view, so neither a comment nor text inside a string hides or fakes one.
-const IMPORT_FREE = [
-  `${R}branch-sync-state.ts`,
-  "src/lib/hotkeys/open-modal.ts",
-];
+const IMPORT_FREE = [`${R}branch-sync-state.ts`];
 const IMPORT_SHAPES = [
   new RegExp(
     String.raw`(^|[^\w$.])import\s*(type\s+)?(?:${ID_PART}|[\\{*])`,
@@ -605,6 +878,25 @@ const BARE_BRANCH = {
   [`${R}SyncControls.tsx`]: ["beginBarePush", "pushFromMenu"],
   [`${R}ForkPrPublishGuard.tsx`]: ["pushToFork"],
 };
+// A production push that names its branch says whether it creates it (`creates`,
+// the create-only lease), except these sites, matched by function and the
+// literal's `setUpstream` text. src/test pushes reach no backend and are exempt
+// from this and the two pin rules (`startedOn` needs `expectedBranch`, `force`
+// needs `expectedHead`).
+const NO_CREATES = [
+  {
+    file: `${R}SyncControls.tsx`,
+    fn: "pushFromMenu",
+    setUpstream: "false",
+    reason: "Push to tracked: onto the live upstream, which exists",
+  },
+  {
+    file: `${R}ForkPrPublishGuard.tsx`,
+    fn: "pushToFork",
+    setUpstream: "false",
+    reason: "onto the pull request's head branch, which exists",
+  },
+];
 const READ_MEMBERS = ["isPending", "isPaused"];
 const USE_PUSH_MODULES = new Set([
   "src/lib/git/queries/sync",
@@ -710,10 +1002,15 @@ function keyStrength(keys, name) {
 
 /** Failures for the usePush call scan over `sources` (src-relative path ->
  *  text); empty means every call names its branch or records its start. */
-function checkPushCalls(sources, bareBranch = BARE_BRANCH) {
+function checkPushCalls(
+  sources,
+  bareBranch = BARE_BRANCH,
+  noCreates = NO_CREATES,
+) {
   const fails = [];
   let calls = 0;
   const used = new Set();
+  const usedNoCreates = new Set();
   for (const [file, raw] of Object.entries(sources)) {
     const text = raw.replace(/\r\n/g, "\n");
     const { code, bare } = lex(text);
@@ -831,6 +1128,32 @@ function checkPushCalls(sources, bareBranch = BARE_BRANCH) {
           fails.push(`${where}: an entry it can't read`);
           continue;
         }
+        if (!file.startsWith("src/test/")) {
+          const has = (name) => keys.some((k) => k.key === name);
+          // A pin spelled as an absent value pins nothing (`creates:
+          // undefined` drops the create lease); shorthand keeps its binding.
+          const pinned = (name) =>
+            keys.some(
+              (k) =>
+                k.key === name &&
+                (k.value === null ||
+                  !/^(?:undefined|null|void\s+0)$/.test(k.value)),
+            );
+          if (has("startedOn") && !pinned("expectedBranch"))
+            fails.push(
+              `${where}: records startedOn without an expectedBranch pin`,
+            );
+          if (has("force") && !pinned("expectedHead"))
+            fails.push(`${where}: a force key without an expectedHead pin`);
+          if (has("branch") && !pinned("creates")) {
+            const up = keys.find((k) => k.key === "setUpstream")?.value ?? null;
+            const row = noCreates.find(
+              (r) => r.file === file && r.fn === fn && r.setUpstream === up,
+            );
+            if (row) usedNoCreates.add(row);
+            else fails.push(`${where}: names its branch without a creates key`);
+          }
+        }
         const branch = keyStrength(keys, "branch");
         const started = keyStrength(keys, "startedOn");
         if (branch === "strong" || started === "strong") continue;
@@ -847,6 +1170,9 @@ function checkPushCalls(sources, bareBranch = BARE_BRANCH) {
     for (const fn of fns)
       if (!used.has(`${file}#${fn}`))
         fails.push(`stale bare-branch entry: ${file}#${fn}`);
+  for (const row of noCreates)
+    if (!usedNoCreates.has(row))
+      fails.push(`stale no-creates entry: ${row.file}#${row.fn}`);
   if (calls === 0) fails.push("no usePush calls found");
   return fails;
 }
@@ -869,8 +1195,14 @@ test("every usePush call names its branch or records its start", () => {
 
 test("the usePush call scan fails closed on every shape it can't prove", () => {
   const sources = walkSrc();
-  const scanFailsWith = (srcs, fragment, bareBranch, label = fragment) => {
-    const fails = checkPushCalls(srcs, bareBranch);
+  const scanFailsWith = (
+    srcs,
+    fragment,
+    bareBranch,
+    label = fragment,
+    noCreates = undefined,
+  ) => {
+    const fails = checkPushCalls(srcs, bareBranch, noCreates);
     assert.ok(
       fails.some((f) => f.includes(fragment)),
       `${label}: expected a failure naming ${fragment}, got ${JSON.stringify(fails)}`,
@@ -980,6 +1312,97 @@ test("the usePush call scan fails closed on every shape it can't prove", () => {
     ...BARE_BRANCH,
     [sc]: [...BARE_BRANCH[sc], "noSuchFunction"],
   });
+
+  // The pin and lease rules (production files only).
+  const pinLine = "expectedBranch: branch === undefined ? headPin : undefined,";
+  const tipLine = "expectedHead: force ? opts?.expectedHead : undefined,";
+  assert.ok(sources[sc].includes(pinLine) && sources[sc].includes(tipLine));
+  scanFailsWith(
+    { ...sources, [sc]: sources[sc].replace(pinLine, () => "") },
+    "in doPush: records startedOn without an expectedBranch pin",
+  );
+  scanFailsWith(
+    { ...sources, [sc]: sources[sc].replace(tipLine, () => "") },
+    "in doPush: a force key without an expectedHead pin",
+  );
+  for (const [body, fragment] of [
+    [
+      "await push.mutateAsync({ setUpstream: false, branch: x.name, startedOn: x.name, creates: false });",
+      "in probe: records startedOn without an expectedBranch pin",
+    ],
+    [
+      "await push.mutateAsync({ setUpstream: false, branch: x.name, force: true, expectedBranch: x.name, creates: false });",
+      "in probe: a force key without an expectedHead pin",
+    ],
+    [
+      "await push.mutateAsync({ setUpstream: true, branch: x.name });",
+      "in probe: names its branch without a creates key",
+    ],
+    // A pin spelled as an absent value is no pin.
+    [
+      "await push.mutateAsync({ setUpstream: false, branch: x.name, startedOn: x.name, expectedBranch: undefined, creates: false });",
+      "in probe: records startedOn without an expectedBranch pin",
+    ],
+    [
+      "await push.mutateAsync({ setUpstream: false, branch: x.name, force: true, expectedBranch: x.name, expectedHead: null, creates: false });",
+      "in probe: a force key without an expectedHead pin",
+    ],
+    [
+      "await push.mutateAsync({ setUpstream: true, branch: x.name, creates: void 0 });",
+      "in probe: names its branch without a creates key",
+    ],
+  ])
+    scanFailsWith(probe(body), fragment, undefined, body);
+  // Shorthand pins keep their bindings.
+  {
+    const fails = checkPushCalls(
+      probe(
+        "await push.mutateAsync({ setUpstream: false, branch: x.name, startedOn: x.name, expectedBranch, force: true, expectedHead, creates });",
+      ),
+    );
+    for (const rule of [
+      "expectedBranch pin",
+      "expectedHead pin",
+      "creates key",
+    ])
+      assert.ok(!fails.some((f) => f.includes(rule)), `${rule}: ${fails}`);
+  }
+  // An allowlist row covers only its own function and setUpstream text.
+  const probeRow = { file: fg, fn: "probe", setUpstream: "false", reason: "" };
+  const withRow = [...NO_CREATES, probeRow];
+  scanFailsWith(
+    probe("await push.mutateAsync({ setUpstream: true, branch: x.name });"),
+    "in probe: names its branch without a creates key",
+    undefined,
+    "allowlist, other setUpstream",
+    withRow,
+  );
+  assert.ok(
+    !checkPushCalls(
+      probe("await push.mutateAsync({ setUpstream: false, branch: x.name });"),
+      undefined,
+      withRow,
+    ).some((f) => f.includes("creates key")),
+  );
+  scanFailsWith(
+    sources,
+    "stale no-creates entry",
+    undefined,
+    "stale no-creates entry",
+    withRow,
+  );
+  // A src/test harness push takes none of the three rules.
+  const harness = {
+    ...sources,
+    "src/test/probe.test.tsx": [
+      'import { usePush } from "@/lib/git/queries";',
+      "function Probe() {",
+      '  const p = usePush("r");',
+      '  p.mutate({ setUpstream: false, branch: "a", startedOn: "a", force: true });',
+      "}",
+    ].join("\n"),
+  };
+  assert.deepEqual(checkPushCalls(harness), []);
 });
 
 // Non-BMP text and identifier spellings, one test per shape. Fixture text is
@@ -995,7 +1418,7 @@ const failsNaming = (fails, fragment) =>
   );
 const NO_BRANCH = "p.mutate in Probe: names no branch and records no start";
 const UNSAFE = "{ setUpstream: false }";
-const SAFE = "{ setUpstream: false, branch: b.name }";
+const SAFE = "{ setUpstream: false, branch: b.name, creates: false }";
 const pushProbe = (alias, vars, lead = []) => [
   ...lead,
   alias === "usePush"
@@ -1081,13 +1504,47 @@ test("every route re-checks the running push where it fires", () => {
   assert.deepEqual(checkPins(PINS, realSources()), []);
 });
 
-test("each file's helper is the one pushesBranch caller in it", () => {
-  const sources = realSources();
-  for (const file of FILES) {
-    if (file.endsWith("CleanupBranchesDialog.tsx")) continue;
-    const calls = sources[file].split("pushesBranch(").length - 1;
-    assert.equal(calls, 1, `${file}: ${calls} pushesBranch( calls`);
-  }
+// The push cache is read for a ref-moving hold only through the shared helper:
+// outside the queries package (and the tests), no file calls the pure readers
+// or names the key prefix a direct cache read would filter on.
+const QUERIES_DIR = "src/lib/git/queries/";
+const READERS = [
+  "pushesBranch(",
+  "branchPushKey(",
+  "pendingBranchPushesFor(",
+  "BRANCH_PUSH_KEY",
+];
+function readerFails(sources) {
+  const files = Object.keys(sources).filter(
+    (f) => !f.startsWith(QUERIES_DIR) && !f.startsWith("src/test/"),
+  );
+  if (files.length === 0) return ["no src files read"];
+  const fails = [];
+  for (const f of files)
+    for (const r of READERS)
+      if (sources[f].includes(r)) fails.push(`${f}: ${r}`);
+  const defs = Object.entries(sources).filter(([, t]) =>
+    t.includes("function refuseWhileBranchPushes("),
+  );
+  if (defs.length !== 1 || defs[0][0] !== SYNC)
+    fails.push(`refuseWhileBranchPushes defined in: ${defs.map(([f]) => f)}`);
+  return fails;
+}
+
+test("one shared ref-moving hold, and no feature file reads the push cache", () => {
+  assert.deepEqual(readerFails(walkSrc()), []);
+});
+
+test("the reader scan fails a feature reader, a second helper, and no files", () => {
+  const src = walkSrc();
+  const probe = `${R}probe.tsx`;
+  for (const r of READERS)
+    assert.notDeepEqual(readerFails({ ...src, [probe]: `x(${r}a)` }), [], r);
+  assert.notDeepEqual(
+    readerFails({ ...src, [probe]: "function refuseWhileBranchPushes() {}" }),
+    [],
+  );
+  assert.notDeepEqual(readerFails({ [SYNC]: src[SYNC] }), []);
 });
 
 // One mutant per OCCURRENCE of each needle in the pin's body, so a doubled
@@ -1119,8 +1576,30 @@ test("mutants with a check removed fail", () => {
       }
     }
   }
-  // doDelete's and both doResetToUpstream's second boundaries.
-  assert.equal(doubled, 3, "doubled needles");
+  // doDelete's and both doResetToUpstream's second boundaries, doDelete's and
+  // Clean up's repeated promotion checks, Clean up's per-row check, the
+  // stash-reapply helper's branchless arm, the late boundaries of undo,
+  // Edit dates and Edit history, and the rename submit's post-read boundary.
+  assert.equal(doubled, 11, "doubled needles");
+});
+
+test("an amend pin that drops its amend gate or its pin expression fails", () => {
+  const file = "src/features/commit/useCommitSubmit.ts";
+  const pin = PINS.find((p) => p.file === file);
+  const text = realSources()[file].replace(/\r\n/g, "\n");
+  const expr =
+    "amendingBranch ?? (shownHead != null ? headBranchPin(shownHead) : null)";
+  for (const [from, to] of [
+    ["wasAmending &&", ""],
+    [expr, "null"],
+  ]) {
+    assert.ok(text.includes(from), from);
+    assert.notDeepEqual(
+      checkPins([pin], { [file]: text.replace(from, to) }),
+      [],
+      `${from} -> ${to} still passes`,
+    );
+  }
 });
 
 test("fails closed on a missing file or anchor", () => {
@@ -1131,114 +1610,4 @@ test("fails closed on a missing file or anchor", () => {
     checkPins([{ ...pin, anchor: "no such anchor" }], sources),
     [],
   );
-});
-
-// A minimal element tree: attribute-compound selector lists, `closest` from
-// the node itself up, `querySelector` over descendants.
-function matches(node, sel) {
-  return sel.split(",").some((compound) => {
-    const parts = [...compound.trim().matchAll(/\[([\w-]+)(?:="([^"]*)")?\]/g)];
-    if (parts.length === 0) throw new Error(`unparsed selector: ${compound}`);
-    return parts.every(([, k, v]) =>
-      v === undefined ? k in node.attrs : node.attrs[k] === v,
-    );
-  });
-}
-function el(attrs, ...children) {
-  const node = {
-    attrs,
-    parent: null,
-    children,
-    closest(sel) {
-      for (let n = node; n; n = n.parent) if (matches(n, sel)) return n;
-      return null;
-    },
-    querySelector(sel) {
-      const stack = [...node.children];
-      while (stack.length) {
-        const n = stack.shift();
-        if (matches(n, sel)) return n;
-        stack.push(...n.children);
-      }
-      return null;
-    },
-  };
-  for (const c of children) c.parent = node;
-  return node;
-}
-
-test("elementInOpenModal: open slots, nested portaled popups, closed and other slots", () => {
-  const input = el({});
-  el(
-    { "data-slot": "dialog-portal" },
-    el({ "data-slot": "dialog-content", "data-open": "" }, input),
-  );
-  assert.equal(elementInOpenModal(input), true);
-
-  // A picker's search input inside a modal: portaled beside the content.
-  const search = el({});
-  el(
-    { "data-slot": "dialog-portal" },
-    el({ "data-slot": "dialog-content", "data-open": "" }),
-    el({}, el({ "data-slot": "popover-content", "data-open": "" }, search)),
-  );
-  assert.equal(elementInOpenModal(search), true);
-
-  // The command palette is itself a dialog-content.
-  const paletteInput = el({});
-  el(
-    { "data-slot": "dialog-portal" },
-    el({ "data-slot": "dialog-content", "data-open": "" }, paletteInput),
-  );
-  assert.equal(elementInOpenModal(paletteInput), true);
-
-  const closedInput = el({});
-  el(
-    { "data-slot": "dialog-portal" },
-    el({ "data-slot": "dialog-content", "data-closed": "" }, closedInput),
-  );
-  assert.equal(elementInOpenModal(closedInput), false);
-
-  // The switcher's own popover sets role="dialog" but is no matched slot.
-  const popoverInput = el({});
-  el(
-    { "data-slot": "popover-content", role: "dialog", "data-open": "" },
-    popoverInput,
-  );
-  assert.equal(elementInOpenModal(popoverInput), false);
-
-  assert.equal(elementInOpenModal(null), false);
-
-  const sheetInput = el({});
-  el({ "data-slot": "sheet-content", "data-open": "" }, sheetInput);
-  assert.equal(elementInOpenModal(sheetInput), true);
-
-  const drawerInput = el({});
-  el({ "data-slot": "drawer-content", "data-state": "open" }, drawerInput);
-  assert.equal(elementInOpenModal(drawerInput), true);
-
-  // Vaul spells open as data-state; a bare data-open is not its open state.
-  const drawerClosed = el({});
-  el(
-    { "data-slot": "drawer-content", "data-state": "closed", "data-open": "" },
-    drawerClosed,
-  );
-  assert.equal(elementInOpenModal(drawerClosed), false);
-});
-
-test("open-modal selector strings name every slot and portal", () => {
-  const src = readFileSync(
-    new URL("../src/lib/hotkeys/open-modal.ts", import.meta.url),
-    "utf8",
-  );
-  for (const s of [
-    '[data-slot="dialog-content"][data-open]',
-    '[data-slot="sheet-content"][data-open]',
-    '[data-slot="drawer-content"][data-state="open"]',
-    '[data-slot="dialog-portal"]',
-    '[data-slot="sheet-portal"]',
-    '[data-slot="drawer-portal"]',
-  ])
-    assert.ok(src.includes(s), s);
-  assert.doesNotMatch(src, /\[role=/);
 });

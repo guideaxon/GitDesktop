@@ -1,8 +1,12 @@
 import { invoke } from "@/lib/tauri/invoke";
 import type {
   ApprovalState,
-  ForgeUserRef,
+  AttachmentRefs,
+  CommentOutcome,
+  ForgeUserList,
   GitLabMrMergeState,
+  MergeMessage,
+  MergeMessageDefaults,
   PrTask,
   RemoteLens,
 } from "../types";
@@ -28,13 +32,15 @@ export const forgePrComment = (
   body: string,
   asBot: boolean | undefined,
   lens: RemoteLens,
+  attachments?: AttachmentRefs,
 ) =>
-  invoke<void>("forge_pr_comment", {
+  invoke<CommentOutcome>("forge_pr_comment", {
     repoPath,
     number,
     body,
     asBot: asBot ?? null,
     lens,
+    attachments: attachments ?? null,
   });
 
 // MR approve/unapprove and request-changes are GitLab + Bitbucket controls (GitHub
@@ -95,7 +101,7 @@ export const forgePrReviewerCandidates = (
   number: number | null,
   lens: RemoteLens,
 ) =>
-  invoke<ForgeUserRef[]>("forge_pr_reviewer_candidates", {
+  invoke<ForgeUserList>("forge_pr_reviewer_candidates", {
     repoPath,
     number,
     lens,
@@ -173,19 +179,26 @@ export const ghPrDiscardPendingReview = (repoPath: string, reviewId: string) =>
   invoke<void>("gh_pr_discard_pending_review", { repoPath, reviewId });
 
 /** Outcome of an ACCEPTED forge merge (a failure rejects the invoke instead).
- *  `queued` means the forge took the merge but hasn't completed it — the PR is
- *  NOT merged yet. `cleanupWarning` carries the human-readable detail either
- *  way: on the merged path that the post-merge remote head-branch deletion
- *  failed (GitHub-only — GitLab and Bitbucket fold deletion into their atomic
- *  merge); on the queued path, what was queued. `null` = nothing to add. */
+ *  `queued` means the forge took the merge but it is not confirmed merged
+ *  (queued, waiting on its requirements, or GitHub hadn't reported it merged in
+ *  time), so it must not be treated as landed. `cleanupWarning` carries the
+ *  human-readable detail either way: on the merged path that the post-merge
+ *  remote head-branch deletion failed (GitHub-only — GitLab and Bitbucket fold
+ *  deletion into their atomic merge); on the queued path, why the merge isn't
+ *  confirmed and the branch was left. `null` = nothing to add. */
 export interface PrMergeOutcome {
   queued: boolean;
   cleanupWarning: string | null;
+  /** True only when the merge went through GitHub's stack path, which merges or
+   *  queues the open layers below it too; false on every other path and forge. */
+  stacked: boolean;
 }
 
-// MR merge is provider-neutral (GitHub via `gh pr merge`, GitLab via `glab`). `sha`
-// is GitLab's optional stale-view guard (it 409s if the head moved since the user
-// loaded the MR); GitHub has no analogue and ignores it.
+// A merge is provider-neutral (GitHub via `gh pr merge`, GitLab via `glab`, Bitbucket over its
+// API). `sha` binds it to the head the user loaded: GitLab checks it whenever one is sent, GitHub
+// only beside a custom message, and a custom message on either needs one (GitHub: a full commit
+// id); Bitbucket drops it. An absent message sends nothing, so the forge writes its own default;
+// one the merge can't use is refused.
 export const forgePrMerge = (
   repoPath: string,
   number: number,
@@ -193,6 +206,8 @@ export const forgePrMerge = (
   deleteBranch: boolean,
   sha: string | undefined,
   lens: RemoteLens,
+  squashMessage?: MergeMessage,
+  mergeMessage?: MergeMessage,
 ) =>
   invoke<PrMergeOutcome>("forge_pr_merge", {
     repoPath,
@@ -200,6 +215,24 @@ export const forgePrMerge = (
     strategy,
     deleteBranch,
     sha: sha ?? null,
+    lens,
+    squashMessage: squashMessage ?? null,
+    mergeMessage: mergeMessage ?? null,
+  });
+
+// The read behind the merge dialog's message rows: one entry per commit the merge
+// writes, with the forge's default text. An empty `commits` means the merge writes
+// no commit that takes a message, and `reason` says why.
+export const forgePrMergeMessageDefaults = (
+  repoPath: string,
+  number: number,
+  strategy: MergeStrategy,
+  lens: RemoteLens,
+) =>
+  invoke<MergeMessageDefaults>("forge_pr_merge_message_defaults", {
+    repoPath,
+    number,
+    strategy,
     lens,
   });
 
@@ -211,14 +244,17 @@ export const forgeGlMrMergeState = (repoPath: string, number: number) =>
 
 // Arm auto-merge with a strategy ("merge" | "squash"; "rebase" is rejected
 // backend-side). `sha` is the same stale-view guard as a plain merge — GitLab
-// 409s if the head moved. 405s only when no auto-merge strategy is available and
-// the head pipeline isn't passing; a passing one merges immediately instead.
+// 409s if the head moved. A custom message needs it here too. 405s only when no
+// auto-merge strategy is available and the head pipeline isn't passing; a passing
+// one merges immediately instead.
 export const forgeGlMrAutoMerge = (
   repoPath: string,
   number: number,
   strategy: MergeStrategy,
   deleteBranch: boolean,
   sha?: string,
+  squashMessage?: MergeMessage,
+  mergeMessage?: MergeMessage,
 ) =>
   invoke<void>("forge_gl_mr_auto_merge", {
     repoPath,
@@ -226,6 +262,8 @@ export const forgeGlMrAutoMerge = (
     strategy,
     deleteBranch,
     sha: sha ?? null,
+    squashMessage: squashMessage ?? null,
+    mergeMessage: mergeMessage ?? null,
   });
 
 export const forgeGlMrCancelAutoMerge = (repoPath: string, number: number) =>
@@ -272,6 +310,109 @@ export const ghPrCheckout = (
   number: number,
   lens: RemoteLens,
 ) => invoke<void>("gh_pr_checkout", { repoPath, number, lens });
+
+/** Check out a PR's head into its own worktree at `path`; a re-run on the PR's
+ *  existing worktree fast-forwards it. `force` resets that worktree to the PR and
+ *  carries `expectedHead`, the HEAD the divergence refusal measured, so a
+ *  worktree that moved since refuses again instead of losing the newer work. */
+export const ghPrCheckoutWorktree = (
+  repoPath: string,
+  number: number,
+  lens: RemoteLens,
+  path: string,
+  force: boolean,
+  expectedHead?: string,
+) =>
+  invoke<void>("gh_pr_checkout_worktree", {
+    repoPath,
+    number,
+    lens,
+    path,
+    force,
+    expectedHead: expectedHead ?? null,
+  });
+
+/** The app's own engine for `ghPrCheckout`, for hosts gh can't serve. */
+export const nativePrCheckout = (
+  repoPath: string,
+  number: number,
+  lens: RemoteLens,
+) => invoke<void>("native_pr_checkout", { repoPath, number, lens });
+
+/** The app's own engine for `ghPrCheckoutWorktree`: the same arguments, the
+ *  same fast-forward re-run and the same divergence refusal. */
+export const nativePrCheckoutWorktree = (
+  repoPath: string,
+  number: number,
+  lens: RemoteLens,
+  path: string,
+  force: boolean,
+  expectedHead?: string,
+) =>
+  invoke<void>("native_pr_checkout_worktree", {
+    repoPath,
+    number,
+    lens,
+    path,
+    force,
+    expectedHead: expectedHead ?? null,
+  });
+
+/** One commit a worktree reset would discard. */
+export interface WorktreeDivergedCommit {
+  sha: string;
+  subject: string;
+}
+
+/** The worktree checkout's refusal (either route) when the PR's worktree holds
+ *  commits the PR lacks. `head` is the worktree HEAD measured at the refusal; `commits` is
+ *  newest first and capped, `more` marks the cut (there is no total); `dirty`
+ *  means uncommitted changes to tracked files; `untracked` counts the untracked
+ *  files at paths the PR tracks, which the reset overwrites. */
+export interface WorktreeDiverged {
+  kind: "worktreeDiverged";
+  path: string;
+  head: string;
+  commits: WorktreeDivergedCommit[];
+  more: boolean;
+  dirty: boolean;
+  untracked?: number;
+}
+
+/** How many commits a divergence lists before `more`; owned by the Rust
+ *  `DIVERGED_COMMIT_CAP` in src-tauri/src/git/worktree.rs. */
+export const DIVERGED_COMMIT_CAP = 20;
+
+/** A full object id as the backend spells it: lowercase only, since a forced
+ *  retry carrying any other spelling is refused. */
+const LOWERCASE_OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+function isDivergedCommit(c: unknown): c is WorktreeDivergedCommit {
+  if (typeof c !== "object" || c === null) return false;
+  const r = c as Record<string, unknown>;
+  return typeof r.sha === "string" && typeof r.subject === "string";
+}
+
+/** Whether a thrown value is the worktree-divergence refusal, narrowed to the
+ *  payload the reset confirm reads. `head` goes back to the command as the forced
+ *  retry's `expectedHead`, so it must be a full object id rather than trusted; a
+ *  payload that can't answer reads as `false` and keeps the ordinary error. */
+export function isWorktreeDiverged(e: unknown): e is WorktreeDiverged {
+  if (typeof e !== "object" || e === null) return false;
+  const r = e as Record<string, unknown>;
+  if (r.kind !== "worktreeDiverged") return false;
+  if (typeof r.path !== "string" || !r.path) return false;
+  if (typeof r.head !== "string" || !LOWERCASE_OID_RE.test(r.head))
+    return false;
+  if (typeof r.more !== "boolean" || typeof r.dirty !== "boolean") return false;
+  if (r.untracked !== undefined && typeof r.untracked !== "number")
+    return false;
+  return (
+    Array.isArray(r.commits) &&
+    r.commits.length >= 1 &&
+    r.commits.every(isDivergedCommit)
+  );
+}
 
 // ── Bitbucket PR tasks ───────────────────────────────────────────────────────
 

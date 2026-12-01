@@ -1,7 +1,13 @@
 import { SparkleIcon, WarningIcon, XIcon } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useSelector } from "@tanstack/react-store";
-import { useEffectEvent, useRef } from "react";
+import {
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -28,8 +34,10 @@ import {
   useForgeStatus,
   useRepoStatus,
 } from "@/lib/git/queries";
-import { SUBMIT_HINT } from "@/lib/hotkeys/binding";
+import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
+import { fromOtherModal } from "@/lib/hotkeys/open-modal";
 import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
+import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import { updateLocalPr } from "@/lib/pulls/local";
 import { useCreateLocalPr } from "@/lib/pulls/queries";
 import { deleteReviewNote } from "@/lib/review-notes/store";
@@ -45,11 +53,21 @@ import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
 } from "@/lib/use-disabled-reason";
+import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
 import { useRetained } from "@/lib/use-retained";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { LinkedIssuesField } from "./LinkedIssuesField";
+import {
+  BRANCH_PLACEHOLDER,
+  COUNT_FAILED_COPY,
+  COUNTING_COPY,
+  defaultPrPair,
+  UNCHOSEN_COPY,
+  unchosenSide,
+} from "./pr-branch-defaults";
 import { ReviewerNotesField } from "./ReviewerNotesField";
+import { useLandStrandedFocus } from "./use-land-stranded-focus";
 import { useBranchPickerOptions } from "./useBranchPickerOptions";
 import { useGeneratePrDescription } from "./useGeneratePrDescription";
 import {
@@ -100,10 +118,54 @@ export function CreateLocalPrDialog({
   const selectPr = useUiStore((s) => s.selectPr);
   const setRepoTab = useUiStore((s) => s.setRepoTab);
   const queryClient = useQueryClient();
-  // Which draft the form holds, bumped only where the seed actually reseeds. A
-  // repo check can't tell drafts apart within one repo: closing and reopening
-  // mid-create puts a fresh draft behind the same path.
-  const seedGenRef = useRef(0);
+  // Which repo's draft the form holds, stamped on every open: the dialog is
+  // hoisted in RepositoryView and outlives a repository switch.
+  const draftRepoRef = useRef(repoPath);
+  // The live `open` for the create's settle, whose closure holds the submit-time one.
+  const openRef = useRef(open);
+  // An unchosen picker takes the open's focus: the seed focuses its trigger, or
+  // marks it for the wrapper's ref callback, which consumes the mark once. A
+  // close drops a mark the picker never took.
+  const pickerFocusPending = useRef<"head" | "base" | null>(null);
+  const pickerNodes = useRef<Record<"head" | "base", HTMLDivElement | null>>({
+    head: null,
+    base: null,
+  });
+  useLayoutEffect(() => {
+    openRef.current = open;
+    if (!open) pickerFocusPending.current = null;
+  }, [open]);
+  const pickerTrigger = (node: HTMLDivElement | null) =>
+    node?.querySelector<HTMLElement>('[role="combobox"]') ?? null;
+  const focusPicker = (side: "head" | "base") => {
+    const trigger = pickerTrigger(pickerNodes.current[side]);
+    pickerFocusPending.current = trigger === null ? side : null;
+    trigger?.focus();
+  };
+  const attachPicker = (side: "head" | "base", node: HTMLDivElement | null) => {
+    pickerNodes.current[side] = node;
+    if (node === null || pickerFocusPending.current !== side) return;
+    pickerFocusPending.current = null;
+    pickerTrigger(node)?.focus();
+  };
+  const attachHeadPicker = (node: HTMLDivElement | null) =>
+    attachPicker("head", node);
+  const attachBasePicker = (node: HTMLDivElement | null) =>
+    attachPicker("base", node);
+  // Set when this dialog's own draft failed to create while it was closed, so the
+  // next open shows it again; that open consumes it.
+  const failedWhileClosedRef = useRef(false);
+  // Render state for the picker's keep list: the pair the latest submit sent, a
+  // failure while closed the next open has yet to see, and whether this open
+  // holds that sent draft (an archived head or base stays listed only then).
+  const [sentPair, setSentPair] = useState<{
+    repo: string;
+    head: string;
+    base: string;
+  } | null>(null);
+  const [failedClosed, setFailedClosed] = useState(false);
+  const [holdsSent, setHoldsSent] = useState(false);
+  const [wasOpen, setWasOpen] = useState(open);
 
   const currentName = status.data?.branch?.name ?? null;
   // Retained on `open`, not on the values: an unseeded next open must resync to
@@ -111,16 +173,6 @@ export function CreateLocalPrDialog({
   // open's archived branch listed and selectable in both pickers.
   const shownDefaultHead = useRetained(defaultHead, open);
   const shownDefaultBase = useRetained(defaultBase, open);
-  // Branch options with per-branch worktree chips; drops the app-internal
-  // `gd/session/*` branches (a local PR must never target one) and archived
-  // branches, matching BranchSwitcher. `keep` retains the seeded defaults even
-  // if archived, so the head/base defaults stay selectable.
-  const { names, items, annotations } = useBranchPickerOptions(repoPath, open, [
-    currentName,
-    shownDefaultHead,
-    shownDefaultBase,
-    defaultBranch.data,
-  ]);
 
   const form = useAppForm({
     defaultValues: { head: "", base: "", title: "", body: "", notes: "" },
@@ -130,7 +182,9 @@ export function CreateLocalPrDialog({
         value.head === value.base ? "Pick two different branches." : undefined,
     },
     onSubmit: async ({ value }) => {
-      const submitGen = seedGenRef.current;
+      const run = createHold.begin();
+      setSentPair({ repo: repoPath, head: value.head, base: value.base });
+      let created = false;
       try {
         // Append the linked-issue chips as their exact keyword lines via the
         // shared composer (the single ref-block composition every create/edit
@@ -143,6 +197,7 @@ export function CreateLocalPrDialog({
           base: value.base,
           head: value.head,
         });
+        created = true;
         const notes = value.notes.trim();
         // Reviewer notes are an AI-only surface (the field renders only when AI
         // is enabled), so append + consume are gated on `aiEnabled` — Hide-AI
@@ -199,7 +254,7 @@ export function CreateLocalPrDialog({
           selectPr({ kind: "local", id: pr.id });
           // The generation pins the DRAFT: a close+reopen in this same repo
           // reseeds the form, and this settle must not close that new draft.
-          if (seedGenRef.current === submitGen) onOpenChange(false);
+          if (createHold.holds(run.gen)) onOpenChange(false);
         }
         // Local PRs have no draft concept — always fire. The event carries the
         // notes (the runner's marker-comment fetchers are remote-only, so for a
@@ -218,36 +273,98 @@ export function CreateLocalPrDialog({
           reviewNotes: notes || undefined,
         });
       } catch (e) {
+        // Only the create call's own rejection keeps the draft: past it the PR
+        // exists and a retry would be a duplicate. A local create writes app data
+        // only, so nothing can have landed behind its failure.
+        if (
+          !created &&
+          !openRef.current &&
+          draftRepoRef.current === repoPath &&
+          createHold.holds(run.gen)
+        ) {
+          failedWhileClosedRef.current = true;
+          setFailedClosed(true);
+        }
         // Read at the failure, not before it: a create that fails after a repo
         // switch has to name the repo it belongs to, same as the success arm.
         const originNote = originNoteFor(repoPath);
         if (originNote) toastErrorWithNote(e, originNote);
         else toastError(e);
+      } finally {
+        run.end();
       }
     },
   });
+  // Which draft the form holds and whether its own create runs: a repo check
+  // can't tell drafts apart within one repo, since closing and reopening
+  // mid-create puts a fresh draft behind the same path.
+  const createHold = useDraftCreateHold(form);
+
+  // Decided in the open's first render, from the inputs the seed reads, so the
+  // reopen that keeps the sent draft lists its pair from its first frame and no
+  // other open lists it at all: its repo, no head or base requested, and its
+  // create still running or failed while closed. A close drops it.
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    setHoldsSent(
+      open &&
+        sentPair !== null &&
+        sentPair.repo === repoPath &&
+        defaultHead === undefined &&
+        defaultBase === undefined &&
+        (createHold.running || failedClosed),
+    );
+    if (open) setFailedClosed(false);
+  }
+  const keepsSent = holdsSent && sentPair !== null;
+  // Branch options with per-branch worktree chips; drops the app-internal
+  // `gd/session/*` branches (a local PR must never target one) and archived
+  // branches, matching BranchSwitcher. `keep` retains the seeded defaults and a
+  // kept draft's pair even if archived, so they stay selectable.
+  const { items, annotations } = useBranchPickerOptions(repoPath, open, [
+    currentName,
+    shownDefaultHead,
+    shownDefaultBase,
+    defaultBranch.data,
+    keepsSent ? sentPair.head : null,
+    keepsSent ? sentPair.base : null,
+  ]);
 
   // keepDefaultValues: otherwise the per-render options sync clobbers the
   // seeded head/base back to empty (untouched form).
   const seedOnOpen = useEffectEvent(() => {
+    // A create still running in this repo keeps its draft with Create held, and
+    // one that failed while closed keeps it to retry; a request naming a head or
+    // base still replaces it, and another repo resets.
+    const sameRepoInFlight =
+      createHold.isRunning() && draftRepoRef.current === repoPath;
+    const keptFailure =
+      failedWhileClosedRef.current && draftRepoRef.current === repoPath;
+    failedWhileClosedRef.current = false;
+    draftRepoRef.current = repoPath;
+    const isNewRequest = defaultHead !== undefined || defaultBase !== undefined;
     // A generation still streaming — or one that settled while the dialog was
     // closed — leaves the whole draft in form state, which this reset would blank
     // on reopen.
     if (surface.shouldSkipSeed(generating)) return;
-    seedGenRef.current += 1;
+    if ((sameRepoInFlight || keptFailure) && !isNewRequest) return;
+    createHold.nextDraft();
     // Reset the linked-issue chips (and their dismissed/probed refs) to empty —
     // the dialog opens with no seeded body refs; extraction/AI seeding then
     // repopulates from the head branch + commits.
     resetLinkedIssues([]);
-    const h = defaultHead ?? currentName ?? names[0] ?? "";
-    const fallbackBase =
-      defaultBranch.data && defaultBranch.data !== h
-        ? defaultBranch.data
-        : (names.find((n) => n !== h) ?? "");
+    // The forge dialog's rule on its own-repository target: nothing guessed.
+    const seeded = defaultPrPair({
+      handedHead: defaultHead,
+      handedBase: defaultBase,
+      current: currentName,
+      defaultBranch: defaultBranch.data,
+      parentTarget: false,
+    });
     form.reset(
       {
-        head: h,
-        base: defaultBase ?? fallbackBase,
+        head: seeded.head,
+        base: seeded.base,
         title: "",
         body: "",
         // Cleared on open; ReviewerNotesField re-seeds from the head branch's
@@ -256,6 +373,8 @@ export function CreateLocalPrDialog({
       },
       { keepDefaultValues: true },
     );
+    const side = unchosenSide(seeded.head, seeded.base);
+    if (side !== null) focusPicker(side);
   });
   useSeedOnOpen(open, seedOnOpen);
 
@@ -275,9 +394,12 @@ export function CreateLocalPrDialog({
   const sameBranch = base === head;
   // Derived from the live pair's read only, never stored: the count's key carries
   // the pair, so a pair change resets `data` and the hold re-engages. A head
-  // already in its base reads as merged the moment it is created.
-  const noBase = !sameBranch && base === "";
-  const counted = !sameBranch && !noBase;
+  // already in its base reads as merged the moment it is created. An unchosen
+  // side, Merge first, outranks the same-branch check: an empty pair is no pick.
+  const unchosen = unchosenSide(head, base);
+  const noHead = unchosen === "head";
+  const noBase = unchosen === "base";
+  const counted = !sameBranch && unchosen === null;
   const nothingToMerge = counted && comparison.data?.length === 0;
   // A failed background refetch keeps the loaded count; only a read that never
   // answered for this pair counts as failed.
@@ -334,14 +456,30 @@ export function CreateLocalPrDialog({
       () => surface.noteRunSettled(false),
     );
   }
+  const isSubmitting = createHold.running;
+  // Generate's hold. A running create says why with Generate's own sentence;
+  // an unchosen side with Create's. The same branch, nothing to merge and a
+  // count still running or failed (no commits read) stay plain disables.
+  const generateHeld =
+    unchosen !== null || sameBranch || ahead.length === 0 || isSubmitting;
+  const generateReason = (() => {
+    switch (true) {
+      case isSubmitting:
+        return CREATE_PENDING_GENERATE_REASON;
+      case unchosen !== null:
+        return UNCHOSEN_COPY[unchosen];
+      default:
+        return undefined;
+    }
+  })();
   // Context-sensitive reuse of the `generate-commit-message` binding while this
   // dialog is open. `run` is undefined with AI off — no Generate surface, so
   // the chord falls through instead of being swallowed for nothing. A running
-  // create holds it like the button: the draft it would revise has been sent.
-  const isSubmitting = useSelector(form.store, (s) => s.isSubmitting);
+  // create holds it like the button: the draft it would revise has been sent
+  // (`generateHeld` covers it; the explicit conjunct is what the
+  // generate-held-while-submitting guard reads).
   const generateChord = useGenerateChord({
-    enabled:
-      !generating && !(sameBranch || ahead.length === 0) && !isSubmitting,
+    enabled: !generating && !generateHeld && !isSubmitting,
     run: aiEnabled ? runGenerate : undefined,
   });
   const generateHint = generateChord.hint;
@@ -350,56 +488,71 @@ export function CreateLocalPrDialog({
   // failed count never holds: it says so and leaves Create enabled.
   const holdReason = (() => {
     switch (true) {
-      // An empty pair is no pick at all (no branches to offer); it stays disabled.
-      case sameBranch && head !== "":
-        return "Pick two different branches.";
+      case noHead:
+        return UNCHOSEN_COPY.head;
       case noBase:
-        return "Choose a base branch to merge into.";
+        return UNCHOSEN_COPY.base;
+      case sameBranch:
+        return "Pick two different branches.";
       case nothingToMerge:
         return `Nothing to merge: ${head} is already in ${base}.`;
       case counting:
-        return "Counting commits to merge…";
+        return COUNTING_COPY;
       default:
         return null;
     }
   })();
   const submitBlocked = generating || holdReason !== null;
+  // A running create holds Create with its reason, ranked above the pair's hold
+  // as in CreateIssueDialog, so the held button stays focusable and says why.
   const { blockedReason, reasonId, wrapperTitle, describedBy } =
     useDisabledReason({
-      disabled: submitBlocked,
-      reason: holdReason,
+      disabled: submitBlocked || isSubmitting,
+      reason: (() => {
+        switch (true) {
+          case isSubmitting:
+            return ACT_PENDING_REASON;
+          default:
+            return holdReason;
+        }
+      })(),
       title: SUBMIT_HINT,
     });
+  // While the reason is the unchosen line, that line is Create's description
+  // and the footer's copy stays out, so it is announced once.
+  const unchosenAnnounced =
+    unchosen !== null && blockedReason === UNCHOSEN_COPY[unchosen];
+  // A focused control that goes natively disabled (Link issue or Create on
+  // the generate chord) hands focus to Title, never a dead stop.
+  const titleId = useId();
+  useLandStrandedFocus(titleId);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         className="flex max-h-[85vh] flex-col sm:max-w-2xl"
-        // mod+enter submits from anywhere in the dialog. It's captured on
-        // DialogContent (the Popup), not the <form>: this dialog is hoisted in
-        // RepositoryView and can sit open over the Changes tab, where the global
-        // `commit` action (also mod+enter) has a live handler, and the X close
-        // button renders as a SIBLING of the form inside the Popup — a chord
-        // pressed with focus on the X would otherwise bypass a form-level
-        // handler and commit behind the dialog. Capturing on the Popup covers
-        // the X and every field, so the UNCONDITIONAL preventDefault here is
-        // what actually contains the chord. Submit only when the SubmitButton
-        // would be enabled (handleSubmit still enforces the field validators).
+        // mod+enter submits from anywhere in the dialog, the X close included:
+        // it's captured on DialogContent (the Popup), since the X renders as a
+        // sibling of the <form>. The page-level `commit` action can't answer
+        // while the dialog is open (dispatchShortcut's modal scope), and a
+        // nested modal's keys, which React bubbles here across portals, are
+        // ignored. Submit only when the SubmitButton would be enabled
+        // (handleSubmit still enforces the field validators).
         onKeyDown={(e) => {
-          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          if (fromOtherModal(e.target, e.currentTarget)) return;
+          if (eventToBinding(e) === "mod+enter") {
             e.preventDefault();
-            if (!submitBlocked) form.handleSubmit();
+            // Form-core doesn't refuse a submit while one runs, and the render-time
+            // flag lags a fast second press, so the hold's live read decides.
+            if (!e.repeat && !submitBlocked && !createHold.isRunning())
+              form.handleSubmit();
             return;
           }
-          // The generate chord runs this dialog's own Generate while it's open.
-          // This dialog is hoisted over the Changes tab, where the global
-          // generate-commit-message action has a live handler — so while that
-          // Generate exists the chord is swallowed whenever it may fire,
-          // enabled or not (the hook mirrors the global listener's own guards).
-          // With Hide-AI on there's no Generate here at all and the chord falls
-          // through instead, which is still safe: the same flag leaves
-          // CommitBox's handler DISABLED and the listener only ever runs an
-          // enabled one, and off the Changes tab CommitBox registers nothing.
+          // The generate chord runs this dialog's own Generate while it's open,
+          // swallowed whenever it may fire, enabled or not. With Hide-AI on
+          // there's no Generate here and the chord falls through to the
+          // listener, where the page-level generate-commit-message can't
+          // answer under an open dialog.
           generateChord.onKeyDown(e);
         }}
       >
@@ -407,7 +560,7 @@ export function CreateLocalPrDialog({
           className="flex min-h-0 min-w-0 flex-col gap-4"
           onSubmit={(e) => {
             e.preventDefault();
-            if (submitBlocked) return;
+            if (submitBlocked || createHold.isRunning()) return;
             form.handleSubmit();
           }}
         >
@@ -423,7 +576,7 @@ export function CreateLocalPrDialog({
           {/* Fields scroll; header and submit footer stay pinned. */}
           <div className={cn(DIALOG_SCROLL, "min-h-0 flex-1 space-y-4")}>
             <div className="flex items-end gap-2">
-              <div className="min-w-0 flex-initial">
+              <div className="min-w-0 flex-initial" ref={attachHeadPicker}>
                 <form.AppField name="head">
                   {(field) => (
                     <field.SelectField
@@ -431,6 +584,7 @@ export function CreateLocalPrDialog({
                       items={items}
                       annotations={annotations}
                       sizeToContent
+                      placeholder={BRANCH_PLACEHOLDER}
                     />
                   )}
                 </form.AppField>
@@ -438,7 +592,7 @@ export function CreateLocalPrDialog({
               <span className="shrink-0 pb-2 text-xs text-muted-foreground">
                 into
               </span>
-              <div className="min-w-0 flex-initial">
+              <div className="min-w-0 flex-initial" ref={attachBasePicker}>
                 <form.AppField name="base">
                   {(field) => (
                     <field.SelectField
@@ -446,6 +600,7 @@ export function CreateLocalPrDialog({
                       items={items}
                       annotations={annotations}
                       sizeToContent
+                      placeholder={BRANCH_PLACEHOLDER}
                     />
                   )}
                 </form.AppField>
@@ -458,16 +613,19 @@ export function CreateLocalPrDialog({
               </p>
               {(() => {
                 switch (true) {
+                  case unchosen !== null:
+                    return (
+                      <p
+                        id={unchosenAnnounced ? reasonId : undefined}
+                        className="text-xs text-muted-foreground"
+                      >
+                        {UNCHOSEN_COPY[unchosen]}
+                      </p>
+                    );
                   case sameBranch:
                     return (
                       <p className="text-xs text-warning">
                         Pick two different branches.
-                      </p>
-                    );
-                  case noBase:
-                    return (
-                      <p className="text-xs text-muted-foreground">
-                        Choose a base branch to merge into.
                       </p>
                     );
                   case nothingToMerge:
@@ -482,13 +640,13 @@ export function CreateLocalPrDialog({
                   case counting:
                     return (
                       <p className="text-xs text-muted-foreground">
-                        Counting commits to merge…
+                        {COUNTING_COPY}
                       </p>
                     );
                   case countFailed:
                     return (
                       <p className="text-xs text-muted-foreground">
-                        Couldn't count the commits to merge.
+                        {COUNT_FAILED_COPY}
                       </p>
                     );
                   default:
@@ -508,6 +666,7 @@ export function CreateLocalPrDialog({
             >
               {(field) => (
                 <field.TextField
+                  id={titleId}
                   label="Title"
                   placeholder="Summarize the change"
                 />
@@ -532,25 +691,17 @@ export function CreateLocalPrDialog({
                         Cancel
                       </Button>
                     ) : (
-                      // Nothing to merge stays a plain disable; a running create
-                      // says why.
                       <DisabledReasonButton
                         type="button"
                         variant="outline"
                         size="xs"
-                        disabled={
-                          sameBranch || ahead.length === 0 || isSubmitting
-                        }
-                        reason={
-                          isSubmitting
-                            ? CREATE_PENDING_GENERATE_REASON
-                            : undefined
-                        }
+                        disabled={generateHeld}
+                        reason={generateReason}
                         onClick={runGenerate}
                         // The chord is only offered while it would do something —
                         // a disabled Generate's shortcut is dead too.
                         title={
-                          !(sameBranch || ahead.length === 0 || isSubmitting)
+                          !generateHeld
                             ? `Generate the title and description with AI${generateHint}`
                             : "Generate the title and description with AI"
                         }
@@ -613,13 +764,14 @@ export function CreateLocalPrDialog({
               >
                 <form.SubmitButton
                   focusableWhenDisabled={!!blockedReason}
-                  disabled={submitBlocked}
+                  disabled={submitBlocked || isSubmitting}
+                  pending={isSubmitting}
                   aria-describedby={describedBy}
                   className={ARIA_DISABLED_CLASS}
                 >
                   Create local PR
                 </form.SubmitButton>
-                {blockedReason ? (
+                {blockedReason && !unchosenAnnounced ? (
                   <span id={reasonId} className="sr-only">
                     {blockedReason}
                   </span>

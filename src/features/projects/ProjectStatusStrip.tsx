@@ -65,6 +65,7 @@ import type {
   ProjectStatusValue,
 } from "@/lib/git/types";
 import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
+import { fromOtherModal } from "@/lib/hotkeys/open-modal";
 import { useRovingRows } from "@/lib/list-keyboard-nav";
 import { pendingWriteReason } from "@/lib/offline-writes";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -749,6 +750,7 @@ export function ProjectStatusUpdateDialog({
         // DialogContent rather than the <form>: the X close is the form's
         // SIBLING, so a form-level handler would miss the chord pressed there.
         onKeyDown={(e) => {
+          if (fromOtherModal(e.target, e.currentTarget)) return;
           if (eventToBinding(e) === "mod+enter") {
             e.preventDefault();
             if (heldReason === null) form.handleSubmit();
@@ -777,9 +779,8 @@ export function ProjectStatusUpdateDialog({
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
             <form.AppField name="status">
               {(field) => (
-                // A raw Select rather than `SelectField`, which draws no
-                // placeholder: a post starts with no status, and the empty field
-                // has to say it's the step to take.
+                // Placeholder on purpose: a post starts with no status, and the
+                // empty field has to say it's the step to take.
                 <div className="space-y-2">
                   <Label htmlFor={statusId}>Status</Label>
                   <Select

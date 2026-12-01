@@ -12,6 +12,7 @@ import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
+import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { MarkdownEditor } from "@/components/markdown-editor";
 import { RelativeTime } from "@/components/relative-time";
 import { Badge } from "@/components/ui/badge";
@@ -175,6 +176,9 @@ export function TagDetailView({
   const editSessionRef = useLatestRef(editSession);
   const [editTitle, setEditTitle] = useState("");
   const [editNotes, setEditNotes] = useState("");
+  // The notes the open editor was seeded from: a save clears only notes the user
+  // saw and emptied, never ones a refetch brought in after the dialog opened.
+  const [editSeededNotes, setEditSeededNotes] = useState("");
   const [editPrerelease, setEditPrerelease] = useState(false);
   const [editLatest, setEditLatest] = useState(false);
   const [editSyncUpdater, setEditSyncUpdater] = useState(true);
@@ -204,6 +208,7 @@ export function TagDetailView({
     setEditSession(null);
     setEditTitle("");
     setEditNotes("");
+    setEditSeededNotes("");
     setEditPrerelease(false);
     setEditLatest(false);
     setEditSyncUpdater(true);
@@ -506,6 +511,7 @@ export function TagDetailView({
           // is structurally false — sending it here was the bug that stripped
           // Latest on publish.
           latest: undefined,
+          clearNotes: false,
         });
       } catch (e) {
         onError(e);
@@ -518,8 +524,8 @@ export function TagDetailView({
       // `draft`/`latest` below are read off the rendered release at submit
       // time, so an older answer behind the open dialog holds the save.
       if (relStale || refuseWhileOffline()) return;
-      // Empty notes leave the body untouched (the edit skips `--notes`), so
-      // there's nothing to carry into the manifest either.
+      // Emptied notes clear the body only when the release had notes; either
+      // way there's nothing to carry into the manifest, which keeps its notes.
       const syncManifest =
         canSyncUpdater && editSyncUpdater && !!editNotes.trim();
       setSyncArmed(syncManifest);
@@ -549,6 +555,8 @@ export function TagDetailView({
           // an eligible release). A draft can't be Latest, so omit the flag and
           // let GitHub decide on publish.
           latest: rel.isDraft ? undefined : editLatest,
+          // Compared with the seeded notes, not the live release body.
+          clearNotes: editSeededNotes.trim() !== "" && editNotes.trim() === "",
         });
       } catch (e) {
         // The capture dies with the save it was taken for — phase 1 failing
@@ -657,6 +665,7 @@ export function TagDetailView({
                     if (relStale) return;
                     setEditTitle(rel.name);
                     setEditNotes(rel.body);
+                    setEditSeededNotes(rel.body);
                     setEditPrerelease(rel.isPrerelease);
                     setEditLatest(isLatest);
                     setEditSyncUpdater(true);
@@ -717,7 +726,15 @@ export function TagDetailView({
         <ScrollArea className="min-h-0 flex-1 overflow-hidden">
           <div className={cn("space-y-4 p-4", PLACEHOLDER_FADE, staleDim)}>
             {rel.body.trim() ? (
-              <Markdown refs={mentions.refs}>{rel.body}</Markdown>
+              <Markdown
+                refs={mentions.refs}
+                hostedImages={hostedImagesFor(
+                  mentions.refs?.repoPath,
+                  mentions.ghHost,
+                )}
+              >
+                {rel.body}
+              </Markdown>
             ) : (
               <p className="text-xs text-muted-foreground italic">
                 No release notes.
@@ -892,6 +909,10 @@ export function TagDetailView({
                     // sizing.
                     textareaClassName="min-h-24 font-mono"
                     mentions={mentions}
+                    hostedImages={hostedImagesFor(
+                      mentions.refs?.repoPath,
+                      mentions.ghHost,
+                    )}
                   />
                 </div>
                 {/* GitLab has neither pre-release nor a per-release latest flag. */}

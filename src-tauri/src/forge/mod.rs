@@ -18,6 +18,7 @@ pub mod http;
 pub mod jira;
 pub mod model;
 pub mod my_work;
+pub mod pr_content;
 pub mod session;
 
 use crate::error::{AppError, AppResult};
@@ -71,8 +72,10 @@ pub(crate) fn bracketed_split(rest: &str) -> Option<(&str, &str)> {
 pub(crate) fn remote_host(url: &str) -> Option<String> {
     let authority = remote_authority(url)?;
     // A bracketed literal's host is its span; otherwise the first `:` opens the port.
-    let host = bracketed_split(&authority)
-        .map_or_else(|| authority.split(':').next().unwrap_or(&authority), |(span, _)| span);
+    let host = bracketed_split(&authority).map_or_else(
+        || authority.split(':').next().unwrap_or(&authority),
+        |(span, _)| span,
+    );
     Some(host.to_string())
 }
 
@@ -123,7 +126,10 @@ pub(crate) fn is_safe_authority(value: &str) -> bool {
         Some((h, p)) => (h, Some(p)),
         None => (value, None),
     };
-    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     {
         return false;
     }
@@ -157,8 +163,8 @@ fn split_remote_url(url: &str) -> (bool, &str, Option<&str>) {
         // A span that doesn't close isn't host syntax, so the first `:` wins.
         let prefix = rest.split('/').next().unwrap_or(rest);
         let host_start = prefix.find("@[").map_or(0, |i| i + 1);
-        let after_host = bracketed_split(&rest[host_start..])
-            .map_or(0, |(span, _)| host_start + span.len());
+        let after_host =
+            bracketed_split(&rest[host_start..]).map_or(0, |(span, _)| host_start + span.len());
         rest[after_host..].find(['/', ':']).map(|i| after_host + i)
     };
     let path_separator = if had_scheme { b'/' } else { b':' };
@@ -169,7 +175,9 @@ fn split_remote_url(url: &str) -> (bool, &str, Option<&str>) {
         ),
         None => (rest, None),
     };
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
     (had_scheme, authority, path)
 }
 
@@ -292,8 +300,12 @@ pub(crate) fn remote_path(url: &str) -> Option<String> {
 /// verbatim.
 pub(crate) fn web_repo_url(remote_url: &str) -> Option<String> {
     let trimmed = remote_url.trim_start();
-    let is_plain_http = trimmed.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"));
-    let is_https = trimmed.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    let is_plain_http = trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+    let is_https = trimmed
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
     let has_non_web_scheme = !is_plain_http && !is_https && trimmed.contains("://");
     let scheme = if is_plain_http { "http" } else { "https" };
     let authority = if has_non_web_scheme {
@@ -496,6 +508,173 @@ pub(crate) fn cap_readme(body: &str) -> String {
     body[..end].to_string()
 }
 
+/// What a forge write that timed out may already have done. Each `&'static str` noun
+/// names the item the user is told to check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LandedWrite {
+    /// A create.
+    Created(&'static str),
+    /// A pull or merge request create, whose head branch was pushed before the write.
+    CreatedAfterPush(&'static str),
+    /// A conversation comment.
+    Posted,
+    /// An edit to an existing item.
+    Saved(&'static str),
+    /// Any other write, or one whose helper has no noun for it.
+    Changed,
+}
+
+/// Line 1 of every may-have-landed sentence, never starting with `Timeout`'s lead (the
+/// frontend's `mayHaveLanded` keys on that). scripts/attached-failure-leads.test.mjs reads
+/// these literals; keep them plain `format!` strings.
+fn landed_lead(host: &str, write: LandedWrite) -> String {
+    match write {
+        LandedWrite::Created(noun) => format!(
+            "{host} didn't answer in time, so the {noun} may still have been created. Check for it before trying again."
+        ),
+        LandedWrite::CreatedAfterPush(noun) => format!(
+            "{host} didn't answer in time. The branch was pushed, and the {noun} may still have been created. Check for it before trying again."
+        ),
+        LandedWrite::Posted => format!(
+            "{host} didn't answer in time, so your comment may still have been posted. Check the conversation before posting again."
+        ),
+        LandedWrite::Saved(noun) => format!(
+            "{host} didn't answer in time, so your changes may still have been saved. Check the {noun} before saving again."
+        ),
+        LandedWrite::Changed => format!(
+            "{host} didn't answer in time, so your change may still have gone through. Check before trying again."
+        ),
+    }
+}
+
+/// A CLI write that timed out: the landed lead, then the CLI timeout on line 2.
+pub(crate) fn write_timed_out(host: &str, write: LandedWrite, seconds: u64) -> AppError {
+    let lead = landed_lead(host, write);
+    AppError::WriteTimedOut(format!("{lead}\n{host} CLI timed out after {seconds}s."))
+}
+
+/// An HTTP write that was sent and not answered in time: the landed lead, then the
+/// transport's own text.
+pub(crate) fn request_timed_out(host: &str, write: LandedWrite, detail: &str) -> AppError {
+    let lead = landed_lead(host, write);
+    AppError::WriteTimedOut(format!("{lead}\n{detail}"))
+}
+
+/// A write's Err with a timeout turned into `write_timed_out`'s. A `WriteTimedOut` a
+/// helper already built is re-led with this caller's sentence (line 2 kept), except
+/// under `Changed`, which never replaces a lead; anything else is unchanged.
+pub(crate) fn timed_out_write(e: AppError, host: &str, write: LandedWrite) -> AppError {
+    match e {
+        AppError::Timeout(seconds) => write_timed_out(host, write, seconds),
+        AppError::WriteTimedOut(message) if write != LandedWrite::Changed => {
+            let lead = landed_lead(host, write);
+            AppError::WriteTimedOut(match message.split_once('\n') {
+                Some((_, rest)) => format!("{lead}\n{rest}"),
+                None => lead,
+            })
+        }
+        other => other,
+    }
+}
+
+/// An error's text for a sentence that wraps it: an `InvalidArgument`'s own message
+/// (its Display lead `invalid argument: ` would read as a second headline), else Display.
+pub(crate) fn error_detail(e: AppError) -> String {
+    match e {
+        AppError::InvalidArgument(m) => m,
+        other => other.to_string(),
+    }
+}
+
+/// The text after `{host}` in the unread-reply sentence: every builder of it fills this
+/// one copy, so the frontend's `mayHaveLanded` match can't drift from any of them.
+const UNREAD_REPLY_LEAD: &str = " accepted the request but its reply couldn't be read, so the ";
+
+/// A create the forge accepted whose reply is neither empty nor JSON, so the item may
+/// exist. It shares the forge's own kind, so the label is that forge's; the frontend's
+/// `mayHaveLanded` keys on the text after `{host}`, and
+/// scripts/attached-failure-leads.test.mjs reads these literals.
+pub(crate) fn created_reply_unreadable(
+    provider: Provider,
+    noun: &str,
+    after_push: bool,
+) -> AppError {
+    let host = match provider {
+        Provider::GitHub => "GitHub",
+        Provider::GitLab => "GitLab",
+        Provider::Bitbucket => "Bitbucket",
+    };
+    let pushed = if after_push {
+        "The branch was pushed. "
+    } else {
+        ""
+    };
+    let message = format!("{pushed}{host}{UNREAD_REPLY_LEAD}{noun} may already exist. Check before creating it again.");
+    match provider {
+        Provider::GitHub => AppError::Gh(message),
+        Provider::GitLab => AppError::Glab(message),
+        Provider::Bitbucket => AppError::Bitbucket(message),
+    }
+}
+
+/// `created_reply_unreadable`'s sentence for a Jira create, under kind `jira`; Jira is no
+/// `Provider`, and nothing is pushed before a Jira create.
+pub(crate) fn jira_reply_unreadable(noun: &str) -> AppError {
+    AppError::Jira(format!(
+        "Jira{UNREAD_REPLY_LEAD}{noun} may already exist. Check before creating it again."
+    ))
+}
+
+/// An edit `host` accepted whose reply couldn't be read, so the change may be saved, under
+/// `wrap`'s kind (Jira is no `Provider`). The frontend's `mayHaveLanded` keys on the text
+/// after `{host}`, and scripts/attached-failure-leads.test.mjs reads this literal.
+pub(crate) fn saved_reply_unreadable(host: &str, wrap: fn(String) -> AppError) -> AppError {
+    wrap(format!(
+        "{host}{UNREAD_REPLY_LEAD}change may already be saved. Check before trying again."
+    ))
+}
+
+/// An accepted create's reply: empty or whitespace is `Null` (created, fields unknown),
+/// any JSON value is itself, and anything else is `created_reply_unreadable`'s error.
+pub(crate) fn created_reply(
+    reply: &str,
+    provider: Provider,
+    noun: &str,
+    after_push: bool,
+) -> AppResult<serde_json::Value> {
+    if reply.trim().is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_str::<serde_json::Value>(reply)
+        .map_err(|_| created_reply_unreadable(provider, noun, after_push))
+}
+
+/// An error a wrap sets in parentheses, split so its first line goes inside them and
+/// any further lines (a timed-out write's transport line) follow the closing one: line
+/// one never ends inside an open parenthesis, and a one-line error reads `({e})`.
+pub(crate) fn paren_parts(e: &AppError) -> (String, String) {
+    let text = e.to_string();
+    match text.split_once('\n') {
+        Some((first, rest)) => (first.to_string(), format!("\n{rest}")),
+        None => (text, String::new()),
+    }
+}
+
+/// A timed-out write's technical cause (the first non-empty line after its hedge line,
+/// trimmed: the CLI or transport text, never a paragraph appended after it), for a wrap
+/// that says the hedge in its own words; None for any other error or for one with nothing
+/// after its hedge.
+pub(crate) fn timed_out_cause(e: &AppError) -> Option<&str> {
+    match e {
+        AppError::WriteTimedOut(message) => message
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .find(|line| !line.is_empty()),
+        _ => None,
+    }
+}
+
 /// Drive a set of futures CONCURRENTLY and collect their results in input order — a
 /// tiny local `join_all` so we don't pull in the `futures` crate. All futures share
 /// this task (no spawn), so they may borrow non-`'static` data; each poll advances
@@ -598,11 +777,11 @@ pub(crate) async fn detect_non_github(repo_path: &str) -> Option<(Provider, Stri
 /// (interactive-helper suppression + a transient `insteadOf` rewrite for `user@`
 /// remotes).
 pub async fn credential_config_for_remote(repo_path: &str, remote: &str) -> AppResult<Vec<String>> {
-    let url = match crate::git::remote::git_remote_url(repo_path.to_string(), remote.to_string()).await
-    {
-        Ok(u) => u,
-        Err(_) => return Ok(Vec::new()),
-    };
+    let url =
+        match crate::git::remote::git_remote_url(repo_path.to_string(), remote.to_string()).await {
+            Ok(u) => u,
+            Err(_) => return Ok(Vec::new()),
+        };
     if !is_https_remote(&url) {
         return Ok(Vec::new()); // SSH → keys, not helpers
     }
@@ -619,7 +798,9 @@ pub async fn credential_config_for_remote(repo_path: &str, remote: &str) -> AppR
     };
     // Fail open when the CLI can't be resolved — ambient auth (e.g. GCM) must keep working.
     match provider {
-        Some(Provider::GitLab) => Ok(gitlab::clone_credential_config(&url).await.unwrap_or_default()),
+        Some(Provider::GitLab) => Ok(gitlab::clone_credential_config(&url)
+            .await
+            .unwrap_or_default()),
         Some(Provider::Bitbucket) => {
             if bitbucket::seed_git_credential().await {
                 Ok(bitbucket::bitbucket_credential_entries(&url))
@@ -627,7 +808,9 @@ pub async fn credential_config_for_remote(repo_path: &str, remote: &str) -> AppR
                 Ok(Vec::new())
             }
         }
-        _ => Ok(github::clone_credential_config(&url).await.unwrap_or_default()),
+        _ => Ok(github::clone_credential_config(&url)
+            .await
+            .unwrap_or_default()),
     }
 }
 
@@ -790,10 +973,7 @@ pub async fn jira_validate(site: String) -> AppResult<jira::JiraAccountInfo> {
 /// Search a site's Jira projects for the link picker (`GET
 /// /rest/api/3/project/search`, single page).
 #[tauri::command]
-pub async fn jira_project_search(
-    site: String,
-    query: String,
-) -> AppResult<Vec<jira::JiraProject>> {
+pub async fn jira_project_search(site: String, query: String) -> AppResult<Vec<jira::JiraProject>> {
     jira::project_search(&site, &query).await
 }
 
@@ -984,11 +1164,7 @@ pub async fn jira_comment_edit(
 
 /// Delete one of your own comments on a Jira issue.
 #[tauri::command]
-pub async fn jira_comment_delete(
-    site: String,
-    key: String,
-    comment_id: String,
-) -> AppResult<()> {
+pub async fn jira_comment_delete(site: String, key: String, comment_id: String) -> AppResult<()> {
     jira::comment_delete(&site, &key, &comment_id).await
 }
 
@@ -1046,11 +1222,7 @@ pub async fn jira_worklog_update(
 
 /// Delete one of your own worklog entries on a Jira issue.
 #[tauri::command]
-pub async fn jira_worklog_delete(
-    site: String,
-    key: String,
-    worklog_id: String,
-) -> AppResult<()> {
+pub async fn jira_worklog_delete(site: String, key: String, worklog_id: String) -> AppResult<()> {
     jira::worklog_delete(&site, &key, &worklog_id).await
 }
 
@@ -1295,12 +1467,12 @@ pub async fn forge_clone(
     // open: ambient auth or a public repo must still clone when the CLI is absent.
     let https = is_https_remote(&clone_url);
     let extra = match provider {
-        Provider::GitLab if https => {
-            gitlab::clone_credential_config(&clone_url).await.unwrap_or_default()
-        }
-        Provider::GitHub if https => {
-            github::clone_credential_config(&clone_url).await.unwrap_or_default()
-        }
+        Provider::GitLab if https => gitlab::clone_credential_config(&clone_url)
+            .await
+            .unwrap_or_default(),
+        Provider::GitHub if https => github::clone_credential_config(&clone_url)
+            .await
+            .unwrap_or_default(),
         Provider::GitLab | Provider::GitHub => Vec::new(),
         Provider::Bitbucket => {
             if bitbucket::seed_git_credential().await {
@@ -1362,9 +1534,10 @@ pub async fn forge_pr_list(
 pub struct PrListPage {
     pub rows: Vec<crate::github::pr::PrInfo>,
     /// True only when a GitLab unfiltered list walk stopped at its row horizon and the
-    /// horizon clamped the requested limit; every other provider and read says false.
-    /// It means the walk stopped there, never that older rows were proven to exist: a
-    /// leg holding exactly its horizon's rows and nothing older still reports true.
+    /// horizon clamped the requested limit, or GitHub's unfiltered "unmerged" walk stopped
+    /// at its page cap with a cursor still pending; every other provider and read says
+    /// false. It means the walk stopped there, never that older rows were proven to
+    /// exist: a leg holding exactly its horizon's rows and nothing older still reports true.
     pub capped: bool,
 }
 
@@ -1385,10 +1558,7 @@ pub async fn forge_pr_list_page(
         Some((Provider::Bitbucket, _)) => {
             (bitbucket::list_prs(&repo_path, &state, limit).await?, false)
         }
-        _ => (
-            github::list_prs(&repo_path, &state, limit, lens, filter).await?,
-            false,
-        ),
+        _ => github::list_prs_page(&repo_path, &state, limit, lens, filter).await?,
     };
     Ok(PrListPage { rows, capped })
 }
@@ -1505,17 +1675,494 @@ pub async fn forge_prs_for_branch(
     head: String,
     lens: Option<String>,
 ) -> AppResult<Vec<crate::github::pr::PrInfo>> {
-    match detect_non_github(&repo_path).await {
-        Some((Provider::GitLab, _)) => {
-            reject_upstream_on_non_github(lens.as_deref())?;
-            gitlab::prs_for_branch(&repo_path, &head).await
-        }
-        Some((Provider::Bitbucket, _)) => {
-            reject_upstream_on_non_github(lens.as_deref())?;
-            bitbucket::prs_for_branch(&repo_path, &head).await
-        }
-        _ => github::prs_for_branch(&repo_path, &head, lens).await,
+    let provider = detect_non_github(&repo_path)
+        .await
+        .map(|(provider, _)| provider);
+    if matches!(provider, Some(Provider::GitLab | Provider::Bitbucket)) {
+        reject_upstream_on_non_github(lens.as_deref())?;
     }
+    prs_for_branch_heads(&repo_path, &head, |name| {
+        let (repo_path, lens) = (repo_path.clone(), lens.clone());
+        async move {
+            match provider {
+                Some(Provider::GitLab) => gitlab::prs_for_branch(&repo_path, &name).await,
+                Some(Provider::Bitbucket) => bitbucket::prs_for_branch(&repo_path, &name).await,
+                _ => github::prs_for_branch(&repo_path, &name, lens).await,
+            }
+        }
+    })
+    .await
+}
+
+/// [`forge_prs_for_branch`]'s lookup: `head` and the names [`pr_lookup_heads`] adds, each
+/// read by `read`.
+async fn prs_for_branch_heads<F, Fut>(
+    repo_path: &str,
+    head: &str,
+    read: F,
+) -> AppResult<Vec<crate::github::pr::PrInfo>>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Vec<crate::github::pr::PrInfo>>>,
+{
+    prs_for_heads(pr_lookup_heads(repo_path, head, None).await, read).await
+}
+
+/// [`forge_prs_for_branch`]'s lookup over `heads`, each name read by `read` and the
+/// answers folded by [`fold_head_reads`].
+async fn prs_for_heads<F, Fut>(
+    heads: Vec<String>,
+    read: F,
+) -> AppResult<Vec<crate::github::pr::PrInfo>>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Vec<crate::github::pr::PrInfo>>>,
+{
+    let mut reads = Vec::new();
+    for name in heads {
+        reads.push(read(name).await);
+    }
+    fold_head_reads(reads)
+}
+
+/// The head names' answers as one list: any rows found win over another name's failed
+/// read (the caller then offers View instead of a create that would refuse); no rows and
+/// a failure is that failure; otherwise none. Pure.
+fn fold_head_reads(
+    reads: Vec<AppResult<Vec<crate::github::pr::PrInfo>>>,
+) -> AppResult<Vec<crate::github::pr::PrInfo>> {
+    let mut found = Vec::new();
+    let mut first_error = None;
+    for read in reads {
+        match read {
+            Ok(rows) => found.push(rows),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    let rows = unique_by_number(found);
+    match first_error {
+        Some(e) if rows.is_empty() => Err(e),
+        _ => Ok(rows),
+    }
+}
+
+/// Each head name's rows in lookup order, a request found under two names kept once, at
+/// its first sighting. Pure.
+fn unique_by_number(found: Vec<Vec<crate::github::pr::PrInfo>>) -> Vec<crate::github::pr::PrInfo> {
+    let mut seen = std::collections::HashSet::new();
+    found
+        .into_iter()
+        .flatten()
+        .filter(|row| seen.insert(row.number))
+        .collect()
+}
+
+/// The head names a pull request lookup for `head` asks under: `head`, then the name of
+/// the origin branch it is a renamed copy of, unless that name is `base`. Network-free: with
+/// no local remote HEAD the default stays unmeasured and does not exclude. A failed reflog
+/// or upstream read is logged and gives `[head]`; a lookup never fails over it.
+pub(crate) async fn pr_lookup_heads(
+    repo_path: &str,
+    head: &str,
+    base: Option<&str>,
+) -> Vec<String> {
+    let mut heads = vec![head.to_string()];
+    match crate::git::branches::renamed_copy_of(repo_path, head).await {
+        Ok(Some(copy))
+            if copy.remote == "origin" && Some(copy.upstream_branch.as_str()) != base =>
+        {
+            heads.push(copy.upstream_branch);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("gitdesktop: renamed-copy read for {head} failed (looked up as is): {e}")
+        }
+    }
+    heads
+}
+
+/// Open pull or merge requests on a remote branch, as a rename that deletes the branch
+/// there reads them. `unchecked` lists every scope that could not be read: a failure is
+/// never reported as "none open".
+#[derive(Debug, serde::Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RemoteBranchPulls {
+    /// The remote's URL names no host: nothing to look up.
+    NoForge,
+    /// A host the app cannot identify as a signed-in forge.
+    Unidentified { host: String },
+    Checked {
+        provider: &'static str,
+        items: Vec<RemoteBranchPull>,
+        unchecked: Vec<UncheckedScope>,
+    },
+}
+
+/// One open request headed on the branch; `repo` is the `owner/name` (or GitLab full path)
+/// it lives in.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBranchPull {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub is_draft: bool,
+    pub scope: PullScope,
+    pub repo: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UncheckedScope {
+    pub scope: PullScope,
+    pub error: AppError,
+}
+
+/// Where a request was looked up: the repository the remote points at, or the one it was
+/// forked from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PullScope {
+    Repository,
+    Parent,
+}
+
+/// Which forge serves a remote, decided by [`remote_forge`].
+#[derive(Debug, PartialEq, Eq)]
+enum RemoteForge {
+    NoForge,
+    Unidentified(String),
+    /// `host` is the host both scopes read on ([`lookup_host`]).
+    GitHub {
+        host: String,
+    },
+    GitLab,
+    Bitbucket,
+}
+
+/// The host of a remote URL that names one, decided by its SHAPE before [`remote_host`]
+/// (which reads `C:/x` as host `c`): a `file:` URL, a drive path on Windows, and anything
+/// without `://` that is not scp form are paths. Scp form, git's rule: the first `:` comes
+/// before any `/`, is not a drive letter's (on Windows only: one ASCII letter then `:`,
+/// decided on the whole string before a `user@` is stripped), and leaves a host. Pure.
+fn forge_url_host(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+    {
+        return None;
+    }
+    if !url.contains("://") {
+        let colon = url.find(':')?;
+        if url.find('/').is_some_and(|slash| slash < colon) {
+            return None;
+        }
+        // git's `has_dos_drive_prefix` exists on Windows only; elsewhere `c:x` is host `c`.
+        if cfg!(windows) && colon == 1 && url.as_bytes()[0].is_ascii_alphabetic() {
+            return None;
+        }
+        let host = url[..colon].rsplit('@').next().unwrap_or_default();
+        if host.is_empty() {
+            return None;
+        }
+    }
+    remote_host(url)
+}
+
+/// The forge serving a remote at `url`, given glab's signed-in hosts and the host gh holds
+/// a stored login for (`gh_host_for_url`). gitlab.com, bitbucket.org and glab's hosts map
+/// to their forge; github.com is GitHub signed in or not; any other host is GitHub only
+/// with a stored gh login, else unidentified. Pure.
+fn remote_forge(url: &str, glab_hosts: &[String], gh_host: Option<&str>) -> RemoteForge {
+    let Some(host) = forge_url_host(url) else {
+        return RemoteForge::NoForge;
+    };
+    match provider_for_remote_host(&host, glab_hosts) {
+        Some(Provider::GitLab) => RemoteForge::GitLab,
+        Some(Provider::Bitbucket) => RemoteForge::Bitbucket,
+        _ => match lookup_host(gh_host, &host) {
+            Some(lookup) => RemoteForge::GitHub {
+                host: lookup.to_string(),
+            },
+            None => RemoteForge::Unidentified(host),
+        },
+    }
+}
+
+/// One scope's answered read: the rows it kept, and an error when it may not have seen
+/// every request (a full page, or rows that wouldn't parse), which leaves the scope
+/// unchecked beside its rows.
+#[derive(Debug, Default)]
+pub(crate) struct ScopeRead {
+    pub(crate) rows: Vec<RemoteBranchPull>,
+    pub(crate) incomplete: Option<AppError>,
+}
+
+impl ScopeRead {
+    /// `raw` rows answered a read that asked for `page` per page: a full page may hide more.
+    pub(crate) fn paged(rows: Vec<RemoteBranchPull>, raw: usize, page: usize) -> Self {
+        let incomplete = (raw >= page)
+            .then(|| AppError::Command(format!("GitDesktop read only the first {page} matches.")));
+        Self { rows, incomplete }
+    }
+
+    /// As [`Self::paged`], also incomplete when the forge said `more` pages follow; a short
+    /// page that names more gets a sentence without a count.
+    pub(crate) fn paged_more(
+        rows: Vec<RemoteBranchPull>,
+        raw: usize,
+        page: usize,
+        more: bool,
+    ) -> Self {
+        if more && raw < page {
+            let incomplete =
+                AppError::Command("GitDesktop read only the first page of matches.".to_string());
+            return Self {
+                rows,
+                incomplete: Some(incomplete),
+            };
+        }
+        Self::paged(rows, raw, page)
+    }
+
+    /// `dropped` rows wouldn't parse: `unreadable`'s error, which outranks a full page.
+    pub(crate) fn dropping(
+        mut self,
+        dropped: usize,
+        unreadable: impl FnOnce() -> AppError,
+    ) -> Self {
+        if dropped > 0 {
+            self.incomplete = Some(unreadable());
+        }
+        self
+    }
+}
+
+/// Fold the two scope reads into the answer: each read's rows, and each failed or
+/// incomplete read as an unchecked scope, so neither hides the other. Pure.
+fn fold_remote_branch_pulls(
+    provider: &'static str,
+    repository: AppResult<ScopeRead>,
+    parent: AppResult<ScopeRead>,
+) -> RemoteBranchPulls {
+    let mut items = Vec::new();
+    let mut unchecked = Vec::new();
+    for (scope, read) in [
+        (PullScope::Repository, repository),
+        (PullScope::Parent, parent),
+    ] {
+        match read {
+            Ok(read) => {
+                items.extend(read.rows);
+                if let Some(error) = read.incomplete {
+                    unchecked.push(UncheckedScope { scope, error });
+                }
+            }
+            Err(error) => unchecked.push(UncheckedScope { scope, error }),
+        }
+    }
+    RemoteBranchPulls::Checked {
+        provider,
+        items,
+        unchecked,
+    }
+}
+
+/// The `Repository` scope's rows: requests headed on `branch` exactly whose head lives in
+/// this repository, so a fork's same-named branch never counts. Pure.
+pub(crate) fn repository_scope_rows(
+    rows: Vec<crate::github::pr::PrInfo>,
+    branch: &str,
+    repo: &str,
+) -> Vec<RemoteBranchPull> {
+    rows.into_iter()
+        .filter(|row| !row.cross_repository && row.head_ref_name == branch)
+        .map(|row| RemoteBranchPull {
+            number: row.number,
+            title: row.title,
+            url: row.url,
+            is_draft: row.is_draft,
+            scope: PullScope::Repository,
+            repo: repo.to_string(),
+        })
+        .collect()
+}
+
+/// GitLab's repository scope from the rows a read of `page` per page answered: the page
+/// is judged on the raw rows, before the filter. Pure.
+fn repository_scope_read(
+    rows: Vec<crate::github::pr::PrInfo>,
+    branch: &str,
+    repo: &str,
+    page: usize,
+) -> ScopeRead {
+    let raw = rows.len();
+    ScopeRead::paged(repository_scope_rows(rows, branch, repo), raw, page)
+}
+
+/// GitLab and Bitbucket resolve their project from origin, so another remote is not read.
+fn origin_only(noun: &str) -> AppError {
+    AppError::Command(format!("GitDesktop looks up {noun} on origin only."))
+}
+
+/// Open pull or merge requests on `remote`'s branch `branch`, in the repository the remote
+/// points at and in the one it was forked from. The command's own `Err`s are an invalid
+/// `remote` or `branch` and a remote with no URL; every forge failure is an unchecked
+/// scope. GitLab and Bitbucket read origin only.
+#[tauri::command]
+pub async fn forge_prs_on_remote_branch(
+    repo_path: String,
+    remote: String,
+    branch: String,
+) -> AppResult<RemoteBranchPulls> {
+    Box::pin(open_prs_on_remote_branch(&repo_path, &remote, &branch)).await
+}
+
+/// [`forge_prs_on_remote_branch`]'s body, the entry an MCP tool calls when one is added.
+pub(crate) async fn open_prs_on_remote_branch(
+    repo_path: &str,
+    remote: &str,
+    branch: &str,
+) -> AppResult<RemoteBranchPulls> {
+    crate::git::branches::validate_ref_name(remote)?;
+    crate::git::branches::validate_ref_name(branch)?;
+    // Drop the cached URL and re-read it, so the forge decision and origin's reads in the
+    // GitLab and Bitbucket arms below answer for one fresh URL.
+    crate::git::remote::invalidate_remote_url_cache(repo_path, remote);
+    let url = crate::git::remote::git_remote_url(repo_path.to_string(), remote.to_string()).await?;
+    let Some(host) = forge_url_host(&url) else {
+        return Ok(RemoteBranchPulls::NoForge);
+    };
+    // Each read below is paid only when an earlier answer leaves it open.
+    let glab_hosts = if host == "github.com" || provider_for_host(&host).is_some() {
+        Vec::new()
+    } else {
+        glab::known_hosts().await
+    };
+    let gh_host = match provider_for_remote_host(&host, &glab_hosts) {
+        Some(Provider::GitLab | Provider::Bitbucket) => None,
+        _ => crate::github::runner::gh_host_for_url(&url).await,
+    };
+    let is_origin = remote == "origin";
+    let (provider, repository, parent): (&'static str, _, _) =
+        match remote_forge(&url, &glab_hosts, gh_host.as_deref()) {
+            RemoteForge::NoForge => return Ok(RemoteBranchPulls::NoForge),
+            RemoteForge::Unidentified(host) => return Ok(RemoteBranchPulls::Unidentified { host }),
+            RemoteForge::GitHub { host } => {
+                let (repository, parent) =
+                    Box::pin(github_scopes(repo_path, remote, &url, &host, branch)).await;
+                ("github", repository, parent)
+            }
+            RemoteForge::GitLab if !is_origin => (
+                "gitlab",
+                Err(origin_only("merge requests")),
+                Err(origin_only("merge requests")),
+            ),
+            RemoteForge::GitLab => {
+                let repository = Box::pin(async {
+                    let path = gitlab::project_path(repo_path).await?;
+                    let rows = gitlab::prs_for_branch(repo_path, branch).await?;
+                    Ok::<_, AppError>(repository_scope_read(
+                        rows,
+                        branch,
+                        &path,
+                        gitlab::SOURCE_BRANCH_PAGE,
+                    ))
+                });
+                let parent = Box::pin(gitlab::parent_open_mrs(repo_path, branch));
+                let (repository, parent) = tokio::join!(repository, parent);
+                ("gitlab", repository, parent)
+            }
+            RemoteForge::Bitbucket if !is_origin => (
+                "bitbucket",
+                Err(origin_only("pull requests")),
+                Err(origin_only("pull requests")),
+            ),
+            RemoteForge::Bitbucket => {
+                let repository = Box::pin(bitbucket::repository_open_prs(repo_path, branch));
+                let parent = Box::pin(bitbucket::parent_open_prs(repo_path, branch));
+                let (repository, parent) = tokio::join!(repository, parent);
+                ("bitbucket", repository, parent)
+            }
+        };
+    Ok(fold_remote_branch_pulls(provider, repository, parent))
+}
+
+/// GitHub's two scopes, both on `host`, the remote's own host as [`lookup_host`] spells
+/// it: `run_gh` pins origin's host and would read this remote's slug on the wrong one.
+async fn github_scopes(
+    repo_path: &str,
+    remote: &str,
+    url: &str,
+    host: &str,
+    branch: &str,
+) -> (AppResult<ScopeRead>, AppResult<ScopeRead>) {
+    let url_host = remote_host(url).unwrap_or_default();
+    // Pure, so a failed read fails twice alike: one `Err` per scope (`AppError` isn't Clone).
+    let slug_of = || crate::github::slug_from_remote_url(remote, url);
+    let slug = match slug_of() {
+        Ok(slug) => slug,
+        Err(e) => {
+            let again = slug_of().err().unwrap_or_else(|| gh_signed_out(&url_host));
+            return (Err(e), Err(again));
+        }
+    };
+    // GitHub answers an old name or owner with the moved repository, so both scopes read
+    // its canonical spelling from this one answer, never the URL's.
+    let repo = match Box::pin(crate::github::pr::gh_lookup_repo_on_host(
+        repo_path, host, &slug,
+    ))
+    .await
+    {
+        Ok(repo) => repo,
+        Err(e) => return failed_read_scopes(e),
+    };
+    let repository = Box::pin(crate::github::pr::gh_open_prs_on_host(
+        repo_path, host, &repo, branch,
+    ));
+    let parent = Box::pin(crate::github::pr::gh_parent_open_prs_on_host(
+        repo_path, host, &repo, branch,
+    ));
+    tokio::join!(repository, parent)
+}
+
+/// The host both GitHub scopes read on: gh's stored-login spelling, else github.com itself,
+/// which an env token (never counted by the stored-login probe) also signs in; a failed
+/// sign-in there is the read's own error. Any other host without a stored login: None. Pure.
+fn lookup_host<'a>(gh_host: Option<&'a str>, url_host: &str) -> Option<&'a str> {
+    gh_host.or_else(|| (url_host == "github.com").then_some("github.com"))
+}
+
+/// Both scopes of a repository read that failed: the same error on each. Pure.
+fn failed_read_scopes(e: AppError) -> (AppResult<ScopeRead>, AppResult<ScopeRead>) {
+    let twin = twin_read_error(&e);
+    (Err(e), Err(twin))
+}
+
+/// The same failure for the second scope of one read (`AppError` isn't Clone): the
+/// variants a gh read returns keep their kind; any other keeps its message as a gh error.
+fn twin_read_error(e: &AppError) -> AppError {
+    match e {
+        AppError::GhNotFound => AppError::GhNotFound,
+        AppError::Gh(m) => AppError::Gh(m.clone()),
+        AppError::Timeout(s) => AppError::Timeout(*s),
+        AppError::Command(m) => AppError::Command(m.clone()),
+        AppError::InvalidArgument(m) => AppError::InvalidArgument(m.clone()),
+        other => AppError::Gh(other.to_string()),
+    }
+}
+
+fn gh_signed_out(host: &str) -> AppError {
+    AppError::Gh(format!(
+        "The GitHub CLI has no sign-in for {host}. To sign in, run: gh auth login --hostname {host}"
+    ))
 }
 
 /// Full details for one merge/pull request's read view, behind the abstraction.
@@ -1824,7 +2471,8 @@ pub async fn forge_pr_thread_create(
             gitlab::thread_create(&repo_path, number, &path, line, &side, start_line, &body).await
         }
         Some((Provider::Bitbucket, _)) => {
-            bitbucket::thread_create(&repo_path, number, &path, line, &side, start_line, &body).await
+            bitbucket::thread_create(&repo_path, number, &path, line, &side, start_line, &body)
+                .await
         }
         _ => {
             github::thread_create(
@@ -1876,8 +2524,15 @@ pub async fn forge_pr_review_submit(
             bitbucket::review_submit(&repo_path, number, &verdict, summary, &comments).await
         }
         _ => {
-            github::review_submit(&repo_path, number, &verdict, summary, &comments, lens.as_deref())
-                .await
+            github::review_submit(
+                &repo_path,
+                number,
+                &verdict,
+                summary,
+                &comments,
+                lens.as_deref(),
+            )
+            .await
         }
     }
 }
@@ -1918,14 +2573,73 @@ pub async fn forge_pr_comment(
     body: String,
     as_bot: Option<bool>,
     lens: Option<String>,
-) -> AppResult<()> {
-    match detect_non_github(&repo_path).await {
+    attachments: Option<crate::attachments::AttachmentRefs>,
+) -> AppResult<crate::attachments::CommentOutcome> {
+    let detected = detect_non_github(&repo_path).await;
+    let attachments = crate::attachments::normalize(attachments);
+    // Every attachment check runs here, before any arm posts: `attach_gate_verdict`,
+    // then `post_checks` on the staged files.
+    if attachments.is_some() {
+        match detected {
+            Some((Provider::Bitbucket, _)) => return Err(attachments_refused_on_bitbucket()),
+            Some((Provider::GitLab, _)) => {
+                refuse_empty_comment(&body)?;
+                let staged =
+                    gitlab::glab_attach_checks(&body, attachments, as_bot == Some(true)).await?;
+                if let Some(s) = staged {
+                    let tail = format!("merge_requests/{number}/notes");
+                    return gitlab::post_note_with_images(&repo_path, &tail, &body, &s).await;
+                }
+            }
+            _ => {
+                refuse_empty_comment(&body)?;
+                crate::github::lens_remote(lens.as_deref())?;
+                let staged = crate::github::pr::gh_attach_checks(
+                    &repo_path,
+                    &body,
+                    attachments,
+                    as_bot == Some(true),
+                )
+                .await?;
+                return github::comment_pr(&repo_path, number, &body, lens, staged).await;
+            }
+        }
+    }
+    match detected {
         Some((Provider::GitLab, _)) => {
             gitlab::comment_mr(&repo_path, number, &body, as_bot.unwrap_or(false)).await
         }
         Some((Provider::Bitbucket, _)) => bitbucket::comment_pr(&repo_path, number, &body).await,
-        _ => github::comment_pr(&repo_path, number, &body, lens).await,
+        _ => return github::comment_pr(&repo_path, number, &body, lens, None).await,
+    }?;
+    Ok(Default::default())
+}
+
+/// The cores' own empty-body refusal outranks every attachment check after the provider
+/// gate, as it does on a post without attachments. The GitHub arms then check the lens,
+/// the cores' next guard, the same way.
+fn refuse_empty_comment(body: &str) -> AppResult<()> {
+    if body.trim().is_empty() {
+        return Err(AppError::InvalidArgument("a comment is required".into()));
     }
+    Ok(())
+}
+
+/// The edit and create cores' empty-title refusal, raised the same way ahead of every
+/// attachment check; `sentence` is that core's own wording.
+fn refuse_empty_title(title: &str, sentence: &str) -> AppResult<()> {
+    if title.trim().is_empty() {
+        return Err(AppError::InvalidArgument(sentence.into()));
+    }
+    Ok(())
+}
+
+/// The provider check on Bitbucket, which refuses every attachment.
+fn attachments_refused_on_bitbucket() -> AppError {
+    use crate::attachments::{attach_gate_verdict, AttachForge, BITBUCKET_REFUSAL};
+    attach_gate_verdict(AttachForge::Bitbucket, None, None, false)
+        .err()
+        .unwrap_or_else(|| AppError::InvalidArgument(BITBUCKET_REFUSAL.into()))
 }
 
 /// The configured GitLab review-bot login, if any (`Some(bot_login)` when a token is
@@ -2053,7 +2767,11 @@ pub async fn forge_pr_close(repo_path: String, number: u64, lens: Option<String>
 
 /// Reopen a closed (not merged) merge/pull request, behind the abstraction.
 #[tauri::command]
-pub async fn forge_pr_reopen(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn forge_pr_reopen(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     match detect_non_github(&repo_path).await {
         Some((Provider::GitLab, _)) => gitlab::reopen_mr(&repo_path, number).await,
         // A declined Bitbucket PR can't be reopened via API or web (BCLOUD-4954). The
@@ -2079,20 +2797,20 @@ pub async fn forge_pr_request_changes(
     lens: Option<String>,
 ) -> AppResult<()> {
     match detect_non_github(&repo_path).await {
-        Some((Provider::GitLab, _)) => {
-            gitlab::request_changes_mr(&repo_path, number, &body).await
-        }
+        Some((Provider::GitLab, _)) => gitlab::request_changes_mr(&repo_path, number, &body).await,
         Some((Provider::Bitbucket, _)) => {
             bitbucket::request_changes_pr(&repo_path, number, &body).await
         }
-        _ => crate::github::pr::gh_pr_review(
-            repo_path,
-            number,
-            "request_changes".to_string(),
-            body,
-            lens,
-        )
-        .await,
+        _ => {
+            crate::github::pr::gh_pr_review(
+                repo_path,
+                number,
+                "request_changes".to_string(),
+                body,
+                lens,
+            )
+            .await
+        }
     }
 }
 
@@ -2161,17 +2879,16 @@ pub async fn forge_pr_set_reviewers(
 /// minus the user the provider would reject. For an existing PR (`Some(number)`)
 /// that's the PR author (GitHub/Bitbucket exclude them; GitLab tolerates it); at
 /// create time (`None`, no PR yet) it's the viewer. GitHub: assignable users;
-/// GitLab: project members; Bitbucket: workspace members.
+/// GitLab: project members; Bitbucket: workspace members. Returns the walked list
+/// with its `truncated` flag and the provider's `ceiling`.
 #[tauri::command]
 pub async fn forge_pr_reviewer_candidates(
     repo_path: String,
     number: Option<u64>,
     lens: Option<String>,
-) -> AppResult<Vec<model::ForgeUserRef>> {
+) -> AppResult<model::ForgeUserList> {
     match detect_non_github(&repo_path).await {
-        Some((Provider::Bitbucket, _)) => {
-            bitbucket::reviewer_candidates(&repo_path, number).await
-        }
+        Some((Provider::Bitbucket, _)) => bitbucket::reviewer_candidates(&repo_path, number).await,
         Some((Provider::GitLab, _)) => gitlab::reviewer_candidates(&repo_path, number).await,
         _ => github::reviewer_candidates(&repo_path, number, lens.as_deref()).await,
     }
@@ -2184,6 +2901,10 @@ pub async fn forge_pr_reviewer_candidates(
 /// alone on every provider (each arm omits its field rather than echoing the
 /// current value). A stacked GitHub PR's base is server-locked — the 422 explaining
 /// that passes through, so the stack must be dissolved first.
+///
+/// With `attachments`, GitHub runs `gh pr edit --attach` and may return a partial
+/// save (`failedAttachments`, `body`); GitLab uploads first and saves all or nothing;
+/// Bitbucket refuses. Without them every arm runs as before and returns the default.
 #[tauri::command]
 pub async fn forge_pr_edit(
     repo_path: String,
@@ -2192,16 +2913,51 @@ pub async fn forge_pr_edit(
     body: String,
     lens: Option<String>,
     base: Option<String>,
-) -> AppResult<()> {
-    match detect_non_github(&repo_path).await {
+    attachments: Option<crate::attachments::AttachmentRefs>,
+) -> AppResult<crate::attachments::EditOutcome> {
+    let detected = detect_non_github(&repo_path).await;
+    let attachments = crate::attachments::normalize(attachments);
+    if attachments.is_some() {
+        match detected {
+            Some((Provider::Bitbucket, _)) => return Err(attachments_refused_on_bitbucket()),
+            Some((Provider::GitLab, _)) => {
+                refuse_empty_title(&title, "a merge request title is required")?;
+                let staged = gitlab::glab_attach_checks(&body, attachments, false).await?;
+                if let Some(s) = staged {
+                    let verb = gitlab::UploadVerb::Saved;
+                    let enc = gitlab::encode_project(&gitlab::project_path(&repo_path).await?);
+                    let body = gitlab::body_with_uploads(&repo_path, &enc, &body, &s, verb).await?;
+                    let base = base.as_deref();
+                    gitlab::edit_mr_in(&repo_path, &enc, number, &title, &body, base).await?;
+                    crate::attachments::release_posted(&s, &[]).await;
+                    return Ok(Default::default());
+                }
+            }
+            _ => {
+                refuse_empty_title(&title, "a PR title is required")?;
+                crate::github::lens_remote(lens.as_deref())?;
+                let staged =
+                    crate::github::pr::gh_attach_checks(&repo_path, &body, attachments, false)
+                        .await?;
+                let base = base.as_deref();
+                return github::edit_pr(&repo_path, number, &title, &body, lens, base, staged)
+                    .await;
+            }
+        }
+    }
+    match detected {
         Some((Provider::GitLab, _)) => {
             gitlab::edit_mr(&repo_path, number, &title, &body, base.as_deref()).await
         }
         Some((Provider::Bitbucket, _)) => {
             bitbucket::edit_pr(&repo_path, number, &title, &body, base.as_deref()).await
         }
-        _ => github::edit_pr(&repo_path, number, &title, &body, lens, base.as_deref()).await,
-    }
+        _ => {
+            let base = base.as_deref();
+            return github::edit_pr(&repo_path, number, &title, &body, lens, base, None).await;
+        }
+    }?;
+    Ok(Default::default())
 }
 
 /// Group open pull requests into a NEW stack, `pull_requests` bottom→top. GitHub
@@ -2293,18 +3049,24 @@ pub async fn forge_pr_approvals(
 /// frontend gates its own control on `implemented.mrApprove` (false for GitHub); this
 /// arm serves the MCP `approve_pull_request` tool.
 #[tauri::command]
-pub async fn forge_pr_approve(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn forge_pr_approve(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     match detect_non_github(&repo_path).await {
         Some((Provider::GitLab, _)) => gitlab::approve_pr(&repo_path, number).await,
         Some((Provider::Bitbucket, _)) => bitbucket::approve_pr(&repo_path, number).await,
-        _ => crate::github::pr::gh_pr_review(
-            repo_path,
-            number,
-            "approve".to_string(),
-            String::new(),
-            lens,
-        )
-        .await,
+        _ => {
+            crate::github::pr::gh_pr_review(
+                repo_path,
+                number,
+                "approve".to_string(),
+                String::new(),
+                lens,
+            )
+            .await
+        }
     }
 }
 
@@ -2322,18 +3084,197 @@ pub async fn forge_pr_unapprove(repo_path: String, number: u64) -> AppResult<()>
     }
 }
 
-/// Merge a merge/pull request. GitHub delegates to `gh pr merge` (it has no `sha`
-/// guard, so that arg is dropped); GitLab merges via `glab` — merge/squash only — with
-/// an optional head-`sha` stale-view guard. `strategy` is merge/squash/rebase; rebase
-/// is GitHub-only.
+/// A custom commit message for a merge: `title` is one non-empty line, `body` may be
+/// `""` (an explicitly blank body).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeMessage {
+    pub title: String,
+    pub body: String,
+}
+
+/// A commit a merge writes that can take a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MergeCommitKind {
+    Squash,
+    Merge,
+}
+
+/// Why a merge writes no commit that could take a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoMergeMessageReason {
+    Rebase,
+    FastForward,
+    Stacked,
+    GitlabFastForward,
+}
+
+/// One commit the merge writes, with its default message.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeMessageCommit {
+    pub kind: MergeCommitKind,
+    /// `None` when the default is unknown.
+    pub message: Option<MergeMessage>,
+    /// True for the forge's own default text, false for a locally composed draft.
+    pub exact: bool,
+}
+
+/// The commits a merge writes, in the forge's order (squash first, then merge).
+/// `reason` is `Some` exactly when `commits` is empty.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeMessageDefaults {
+    pub commits: Vec<MergeMessageCommit>,
+    pub reason: Option<NoMergeMessageReason>,
+    /// The head commit the defaults were read under, from the same forge response;
+    /// `None` when the forge gave none, so an edited message can't be bound to a head.
+    pub head_sha: Option<String>,
+}
+
+/// The two message slots of one merge request, already shape-checked; not a wire type.
+#[derive(Debug, Default)]
+pub struct MergeMessages {
+    pub squash: Option<MergeMessage>,
+    pub merge: Option<MergeMessage>,
+}
+
+/// A message in a slot the merge does not write.
+pub(crate) const MERGE_SLOT_UNUSED: &str =
+    "The message was given for a commit this merge doesn't write.";
+
+/// The message-shape checks every merge runs before its provider is detected. The
+/// title is the one piece that rides argv on GitHub, hence its length cap.
+pub(crate) fn validate_merge_message(m: &MergeMessage) -> AppResult<()> {
+    if m.title.trim().is_empty() {
+        return Err(AppError::InvalidArgument(
+            "The commit title can't be empty.".into(),
+        ));
+    }
+    if m.title.contains(['\n', '\r', '\0']) || m.body.contains('\0') {
+        return Err(AppError::InvalidArgument(
+            "The commit title must be a single line, and the message can't contain a NUL character."
+                .into(),
+        ));
+    }
+    let n = m.title.chars().count();
+    if n > 1024 {
+        return Err(AppError::InvalidArgument(format!(
+            "The commit title is too long ({n} characters; the limit is 1,024)."
+        )));
+    }
+    Ok(())
+}
+
+/// A message body as it is sent: CRLF to LF, every leading newline dropped, trailing
+/// whitespace trimmed. The dialog's `normalizeBody` mirrors this exactly.
+pub(crate) fn normalize_merge_body(body: &str) -> String {
+    body.replace("\r\n", "\n")
+        .trim_start_matches('\n')
+        .trim_end()
+        .to_string()
+}
+
+/// The one-string form GitLab and Bitbucket take: the trimmed title, then a blank line
+/// and the normalised body when it is non-empty.
+pub(crate) fn merge_message_text(m: &MergeMessage) -> String {
+    let title = m.title.trim();
+    let body = normalize_merge_body(&m.body);
+    if body.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title}\n\n{body}")
+    }
+}
+
+/// Splits a forge's one-string message into title and body; `None` without a title.
+pub(crate) fn split_merge_message(text: &str) -> Option<MergeMessage> {
+    let text = text.replace("\r\n", "\n");
+    let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+    let title = first.trim();
+    if title.is_empty() {
+        return None;
+    }
+    Some(MergeMessage {
+        title: title.to_string(),
+        body: normalize_merge_body(rest),
+    })
+}
+
+/// The slot check for forges that write at most one commit (GitHub, Bitbucket). Its
+/// caller has already refused every strategy name it doesn't accept; `no_commit` holds
+/// that forge's names for a merge that writes no commit of its own.
+pub(crate) fn single_commit_message(
+    strategy: &str,
+    no_commit: &[&str],
+    messages: MergeMessages,
+) -> AppResult<Option<MergeMessage>> {
+    let MergeMessages { squash, merge } = messages;
+    let unused = || AppError::InvalidArgument(MERGE_SLOT_UNUSED.into());
+    match strategy {
+        "squash" if merge.is_some() => Err(unused()),
+        "squash" => Ok(squash),
+        "merge" if squash.is_some() => Err(unused()),
+        "merge" => Ok(merge),
+        _ if squash.is_none() && merge.is_none() => Ok(None),
+        s if no_commit.contains(&s) => Err(AppError::InvalidArgument(
+            "This merge method writes no commit of its own, so it can't take a commit message."
+                .into(),
+        )),
+        // Unreachable through either caller; fails closed without naming a strategy.
+        _ => Err(unused()),
+    }
+}
+
+/// The refusal of a custom message that can't be tied to a head; `noun` names the
+/// forge's item ("pull request" or "merge request").
+pub(crate) fn unbound_message_refusal(noun: &str) -> AppError {
+    AppError::InvalidArgument(format!(
+        "This edited message couldn't be tied to the {noun}'s current commits, so nothing was merged. Reload it and merge again."
+    ))
+}
+
+/// A custom message on GitHub (`provider` None) needs a full 40-hex head id and on GitLab
+/// a non-blank `sha` (GitLab would refuse a blank one only after the merge's settings
+/// update went out), so it only lands on the commits it was written for. Bitbucket has no
+/// head check and is exempt; so is a merge without a message. Pure: it reads only the
+/// provider already detected from local config.
+pub(crate) fn merge_head_refusal(
+    provider: Option<Provider>,
+    messages: &MergeMessages,
+    sha: Option<&str>,
+) -> AppResult<()> {
+    if messages.squash.is_none() && messages.merge.is_none() {
+        return Ok(());
+    }
+    match provider {
+        Some(Provider::Bitbucket) => Ok(()),
+        Some(Provider::GitLab) if sha.is_some_and(|s| !s.trim().is_empty()) => Ok(()),
+        Some(Provider::GitLab) => Err(unbound_message_refusal("merge request")),
+        _ if sha.is_some_and(crate::github::pr::is_github_head_oid) => Ok(()),
+        _ => Err(unbound_message_refusal("pull request")),
+    }
+}
+
+/// Merge a merge/pull request. GitHub delegates to `gh pr merge`, which sends `sha` as a
+/// head guard only with a custom message; GitLab merges via `glab` (merge/squash only),
+/// sending `sha` whenever it is non-empty. A custom message on GitHub or GitLab needs
+/// `sha` and is refused without one (see [`merge_head_refusal`]); Bitbucket has no head
+/// check and drops it. `strategy` is merge/squash/rebase; rebase is GitHub-only. An
+/// absent message leaves the forge's default, and one the merge can't use is refused
+/// before anything is written.
 ///
 /// `cleanup_warning` on the returned [`PrMergeOutcome`](crate::github::pr::PrMergeOutcome)
-/// means the merge was accepted with a caveat — either the PR merged but post-merge
-/// branch cleanup failed, or (`queued`) a stacked PR went to a merge QUEUE and hasn't
-/// landed, so cleanup was skipped. Both are GitHub-only: GitLab/Bitbucket fold branch
-/// deletion into the server-side merge and have no stacked-merge queue. A merge
+/// means the merge was accepted with a caveat: the PR merged but post-merge branch
+/// cleanup failed, or (`queued`) the merge isn't confirmed landed (a merge queue took it,
+/// it lands once its requirements pass, or GitHub hadn't reported it merged yet) and any
+/// requested cleanup was skipped. Every caveat is GitHub-only: GitLab and Bitbucket fold
+/// branch deletion into the server-side merge and have no merge queue here. A merge
 /// FAILURE is still an `Err`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // one flat arg per form field, IPC-shaped
 pub async fn forge_pr_merge(
     repo_path: String,
     number: u64,
@@ -2341,22 +3282,76 @@ pub async fn forge_pr_merge(
     delete_branch: bool,
     sha: Option<String>,
     lens: Option<String>,
+    squash_message: Option<MergeMessage>,
+    merge_message: Option<MergeMessage>,
 ) -> AppResult<crate::github::pr::PrMergeOutcome> {
-    match detect_non_github(&repo_path).await {
-        Some((Provider::GitLab, _)) => gitlab::merge_mr(
+    for m in [&squash_message, &merge_message].into_iter().flatten() {
+        validate_merge_message(m)?;
+    }
+    let messages = MergeMessages {
+        squash: squash_message,
+        merge: merge_message,
+    };
+    let provider = detect_non_github(&repo_path).await.map(|(p, _)| p);
+    merge_head_refusal(provider, &messages, sha.as_deref())?;
+    match provider {
+        Some(Provider::GitLab) => gitlab::merge_mr(
             &repo_path,
             number,
             &strategy,
             delete_branch,
             sha.as_deref(),
+            &messages,
         )
         .await
         .map(|()| crate::github::pr::PrMergeOutcome::default()),
         // Bitbucket has no expected-hash guard, so `sha` is dropped.
-        Some((Provider::Bitbucket, _)) => bitbucket::merge_pr(&repo_path, number, &strategy, delete_branch)
+        Some(Provider::Bitbucket) => {
+            bitbucket::merge_pr(&repo_path, number, &strategy, delete_branch, messages)
+                .await
+                .map(|()| crate::github::pr::PrMergeOutcome::default())
+        }
+        _ => {
+            crate::github::pr::gh_pr_merge(
+                repo_path,
+                number,
+                strategy,
+                delete_branch,
+                sha,
+                lens,
+                messages,
+            )
             .await
-            .map(|()| crate::github::pr::PrMergeOutcome::default()),
-        _ => crate::github::pr::gh_pr_merge(repo_path, number, strategy, delete_branch, lens).await,
+        }
+    }
+}
+
+/// The commits a merge with `strategy` would write and each one's default message,
+/// read for the merge dialog. An empty `commits` (with its `reason`) means the merge
+/// writes no commit that could take a message, so `forge_pr_merge` refuses one.
+#[tauri::command]
+pub async fn forge_pr_merge_message_defaults(
+    repo_path: String,
+    number: u64,
+    strategy: String,
+    lens: Option<String>,
+) -> AppResult<MergeMessageDefaults> {
+    match detect_non_github(&repo_path).await {
+        Some((Provider::GitLab, _)) => {
+            gitlab::mr_merge_message_defaults(&repo_path, number, &strategy).await
+        }
+        Some((Provider::Bitbucket, _)) => {
+            bitbucket::merge_message_defaults(&repo_path, number, &strategy).await
+        }
+        _ => {
+            crate::github::pr::gh_pr_merge_message_defaults(
+                &repo_path,
+                number,
+                &strategy,
+                lens.as_deref(),
+            )
+            .await
+        }
     }
 }
 
@@ -2381,6 +3376,44 @@ pub async fn forge_issue_list(
         )),
         _ => github::list_issues(&repo_path, &state, limit, lens, filter).await,
     }
+}
+
+/// One [`forge_issue_list_page`] answer: the rows plus whether a read horizon cut
+/// them, the issue twin of [`PrListPage`].
+#[derive(serde::Serialize)]
+pub struct IssueListPage {
+    pub rows: Vec<crate::github::issue::IssueInfo>,
+    /// True only when a GitLab unfiltered issue walk stopped at its row horizon short
+    /// of the requested limit; GitHub and every filtered read say false. Like
+    /// [`PrListPage::capped`], it never proves older rows exist.
+    pub capped: bool,
+}
+
+/// [`forge_issue_list`] with the cap flag the Issues panel needs to tell a
+/// horizon-limited page from a complete one. Same arguments and provider arms.
+#[tauri::command]
+pub async fn forge_issue_list_page(
+    repo_path: String,
+    state: String,
+    limit: Option<u32>,
+    lens: Option<String>,
+    filter: Option<model::RemoteListFilter>,
+) -> AppResult<IssueListPage> {
+    let (rows, capped) = match detect_non_github(&repo_path).await {
+        Some((Provider::GitLab, _)) => {
+            gitlab::list_issues_page(&repo_path, &state, limit, filter.as_ref()).await?
+        }
+        Some((Provider::Bitbucket, _)) => {
+            return Err(AppError::InvalidArgument(
+                "Bitbucket issues aren't supported yet.".into(),
+            ));
+        }
+        _ => (
+            github::list_issues(&repo_path, &state, limit, lens, filter).await?,
+            false,
+        ),
+    };
+    Ok(IssueListPage { rows, capped })
 }
 
 /// Full details for one issue's read view, behind the abstraction.
@@ -2442,21 +3475,26 @@ pub async fn forge_ci_run_list(
 /// read. `page` is 1-based; `limit` is clamped to 1..=100 by each provider arm.
 /// `total_count` is present only where the provider reports one (GitHub always,
 /// Bitbucket usually, GitLab never), so a consumer must treat `None` as unknown
-/// rather than zero.
+/// rather than zero. `filters` narrows the page server-side (a facet a provider can't
+/// honour is refused); `branch` stays for callers that pass only it, and a non-empty
+/// `filters.branch` wins over it.
 #[tauri::command]
 pub async fn forge_ci_run_page(
     repo_path: String,
     limit: u32,
     page: u32,
     branch: Option<String>,
+    filters: Option<crate::github::actions::RunFilters>,
 ) -> AppResult<crate::github::actions::CiRunPage> {
     let page = page.max(1);
+    let filters = crate::github::actions::merge_branch(branch, filters);
+    crate::github::actions::validate_run_filters(&filters)?;
     match detect_non_github(&repo_path).await {
-        Some((Provider::GitLab, _)) => gitlab::run_page(&repo_path, limit, page, branch).await,
+        Some((Provider::GitLab, _)) => gitlab::run_page(&repo_path, limit, page, filters).await,
         Some((Provider::Bitbucket, _)) => {
-            bitbucket::run_page(&repo_path, limit, page, branch).await
+            bitbucket::run_page(&repo_path, limit, page, filters).await
         }
-        _ => github::run_page(&repo_path, limit, page, branch).await,
+        _ => github::run_page(&repo_path, limit, page, filters).await,
     }
 }
 
@@ -2779,8 +3817,40 @@ pub async fn forge_release_create(
 }
 
 /// Edit a release's title/notes (GitHub also its draft/prerelease/latest state),
-/// behind the abstraction. The GitLab arm drops the GitHub-only toggles.
+/// behind the abstraction. The GitLab arm drops the GitHub-only toggles. Empty
+/// notes keep the release's notes unless `clear_notes` is `Some(true)`, which
+/// empties them; with non-empty notes it is ignored.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn forge_release_save(
+    repo_path: String,
+    tag: String,
+    title: String,
+    notes: String,
+    prerelease: bool,
+    draft: bool,
+    latest: Option<bool>,
+    clear_notes: Option<bool>,
+) -> AppResult<()> {
+    let clear = clear_notes.unwrap_or(false);
+    match detect_non_github(&repo_path).await {
+        Some((Provider::GitLab, _)) => {
+            gitlab::edit_release(&repo_path, &tag, &title, &notes, clear).await
+        }
+        Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
+            "Bitbucket releases aren't supported yet.".into(),
+        )),
+        _ => {
+            github::edit_release(
+                &repo_path, &tag, &title, &notes, prerelease, draft, latest, clear,
+            )
+            .await
+        }
+    }
+}
+
+/// [`forge_release_save`] without the clear signal, for the MCP server, whose
+/// `update_release` reads empty notes as "leave them unchanged".
 pub async fn forge_release_edit(
     repo_path: String,
     tag: String,
@@ -2790,13 +3860,10 @@ pub async fn forge_release_edit(
     draft: bool,
     latest: Option<bool>,
 ) -> AppResult<()> {
-    match detect_non_github(&repo_path).await {
-        Some((Provider::GitLab, _)) => gitlab::edit_release(&repo_path, &tag, &title, &notes).await,
-        Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
-            "Bitbucket releases aren't supported yet.".into(),
-        )),
-        _ => github::edit_release(&repo_path, &tag, &title, &notes, prerelease, draft, latest).await,
-    }
+    forge_release_save(
+        repo_path, tag, title, notes, prerelease, draft, latest, None,
+    )
+    .await
 }
 
 /// Sync a release's `latest.json` updater manifest to the edited notes. GitHub-only —
@@ -2816,9 +3883,7 @@ pub async fn forge_release_sync_updater_notes(
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
             "Bitbucket releases aren't supported yet.".into(),
         )),
-        _ => {
-            crate::github::release::gh_release_sync_updater_notes(&repo_path, &tag, &notes).await
-        }
+        _ => crate::github::release::gh_release_sync_updater_notes(&repo_path, &tag, &notes).await,
     }
 }
 
@@ -2886,14 +3951,42 @@ pub async fn forge_issue_comment(
     number: u64,
     body: String,
     lens: Option<String>,
-) -> AppResult<()> {
-    match detect_non_github(&repo_path).await {
+    attachments: Option<crate::attachments::AttachmentRefs>,
+) -> AppResult<crate::attachments::CommentOutcome> {
+    let detected = detect_non_github(&repo_path).await;
+    let attachments = crate::attachments::normalize(attachments);
+    // Every attachment check runs here, before any arm posts: `attach_gate_verdict`,
+    // then `post_checks` on the staged files.
+    // Bitbucket keeps its issues refusal first, so its arm below answers either way.
+    if attachments.is_some() {
+        match detected {
+            Some((Provider::Bitbucket, _)) => {}
+            Some((Provider::GitLab, _)) => {
+                refuse_empty_comment(&body)?;
+                let staged = gitlab::glab_attach_checks(&body, attachments, false).await?;
+                if let Some(s) = staged {
+                    let tail = format!("issues/{number}/notes");
+                    return gitlab::post_note_with_images(&repo_path, &tail, &body, &s).await;
+                }
+            }
+            _ => {
+                refuse_empty_comment(&body)?;
+                crate::github::lens_remote(lens.as_deref())?;
+                let staged =
+                    crate::github::pr::gh_attach_checks(&repo_path, &body, attachments, false)
+                        .await?;
+                return github::comment_issue(&repo_path, number, &body, lens, staged).await;
+            }
+        }
+    }
+    match detected {
         Some((Provider::GitLab, _)) => gitlab::comment_issue(&repo_path, number, &body).await,
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
             "Bitbucket issues aren't supported yet.".into(),
         )),
-        _ => github::comment_issue(&repo_path, number, &body, lens).await,
-    }
+        _ => return github::comment_issue(&repo_path, number, &body, lens, None).await,
+    }?;
+    Ok(Default::default())
 }
 
 /// Edit an issue conversation comment's body, behind the abstraction. GitHub edits
@@ -2943,8 +4036,35 @@ pub async fn forge_issue_delete_comment(
     }
 }
 
-/// Close an issue, behind the abstraction. `reason` is GitHub's close reason
-/// (`completed`/`not_planned`); GitLab has no close reason and ignores it.
+/// An issue close reason, in the API's spelling (`completed` / `not_planned`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    Completed,
+    NotPlanned,
+}
+
+impl CloseReason {
+    /// Accepts the two API spellings, with an empty reason meaning `Completed`;
+    /// anything else is refused.
+    pub fn parse(reason: &str) -> AppResult<Self> {
+        match reason {
+            "" | "completed" => Ok(Self::Completed),
+            "not_planned" => Ok(Self::NotPlanned),
+            _ => Err(AppError::InvalidArgument(format!(
+                "unknown close reason: {reason}"
+            ))),
+        }
+    }
+
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::NotPlanned => "not_planned",
+        }
+    }
+}
+
+/// Close an issue, behind the abstraction.
 #[tauri::command]
 pub async fn forge_issue_close(
     repo_path: String,
@@ -2952,18 +4072,66 @@ pub async fn forge_issue_close(
     reason: String,
     lens: Option<String>,
 ) -> AppResult<()> {
+    forge_issue_close_outcome(repo_path, number, reason, lens)
+        .await
+        .map(|_| ())
+}
+
+/// What an issue close did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueCloseOutcome {
+    /// Closed now, with the reason the close recorded (`None` where the forge has no
+    /// close reason).
+    Closed(Option<CloseReason>),
+    /// Already closed: nothing was written, and its existing reason is untouched.
+    AlreadyClosed,
+}
+
+/// Closes an issue and reports what the close did. The reason parses before the
+/// provider dispatch, so every forge refuses the same input. The GitLab arm never
+/// receives the reason: GitLab has no close reason to record.
+pub async fn forge_issue_close_outcome(
+    repo_path: String,
+    number: u64,
+    reason: String,
+    lens: Option<String>,
+) -> AppResult<IssueCloseOutcome> {
+    let reason = CloseReason::parse(&reason)?;
     match detect_non_github(&repo_path).await {
         Some((Provider::GitLab, _)) => gitlab::close_issue(&repo_path, number).await,
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
             "Bitbucket issues aren't supported yet.".into(),
         )),
-        _ => github::close_issue(&repo_path, number, &reason, lens).await,
+        _ => github::close_issue(&repo_path, number, reason, lens).await,
     }
 }
 
 /// Reopen a closed issue, behind the abstraction.
 #[tauri::command]
-pub async fn forge_issue_reopen(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn forge_issue_reopen(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
+    forge_issue_reopen_outcome(repo_path, number, lens)
+        .await
+        .map(|_| ())
+}
+
+/// What an issue reopen did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueReopenOutcome {
+    Reopened,
+    /// Already open: nothing was written.
+    AlreadyOpen,
+}
+
+/// Reopens an issue and reports what the reopen did.
+pub async fn forge_issue_reopen_outcome(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<IssueReopenOutcome> {
     match detect_non_github(&repo_path).await {
         Some((Provider::GitLab, _)) => gitlab::reopen_issue(&repo_path, number).await,
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
@@ -2974,7 +4142,9 @@ pub async fn forge_issue_reopen(repo_path: String, number: u64, lens: Option<Str
 }
 
 /// Edit an issue's title/body, behind the abstraction — the shared edit dialog.
-/// GitHub PATCHes the issue; GitLab PUTs title/description.
+/// GitHub PATCHes the issue; GitLab PUTs title/description. With `attachments`,
+/// GitHub runs `gh issue edit --attach` and may return a partial save
+/// (`failedAttachments`, `body`); GitLab uploads first and saves all or nothing.
 #[tauri::command]
 pub async fn forge_issue_edit(
     repo_path: String,
@@ -2982,14 +4152,44 @@ pub async fn forge_issue_edit(
     title: String,
     body: String,
     lens: Option<String>,
-) -> AppResult<()> {
-    match detect_non_github(&repo_path).await {
+    attachments: Option<crate::attachments::AttachmentRefs>,
+) -> AppResult<crate::attachments::EditOutcome> {
+    let detected = detect_non_github(&repo_path).await;
+    let attachments = crate::attachments::normalize(attachments);
+    // Bitbucket keeps its issues refusal first, so its arm below answers either way.
+    if attachments.is_some() {
+        match detected {
+            Some((Provider::Bitbucket, _)) => {}
+            Some((Provider::GitLab, _)) => {
+                refuse_empty_title(&title, "an issue title is required")?;
+                let staged = gitlab::glab_attach_checks(&body, attachments, false).await?;
+                if let Some(s) = staged {
+                    let verb = gitlab::UploadVerb::Saved;
+                    let enc = gitlab::encode_project(&gitlab::project_path(&repo_path).await?);
+                    let body = gitlab::body_with_uploads(&repo_path, &enc, &body, &s, verb).await?;
+                    gitlab::edit_issue_in(&repo_path, &enc, number, &title, &body).await?;
+                    crate::attachments::release_posted(&s, &[]).await;
+                    return Ok(Default::default());
+                }
+            }
+            _ => {
+                refuse_empty_title(&title, "an issue title is required")?;
+                crate::github::lens_remote(lens.as_deref())?;
+                let staged =
+                    crate::github::pr::gh_attach_checks(&repo_path, &body, attachments, false)
+                        .await?;
+                return github::edit_issue(&repo_path, number, &title, &body, lens, staged).await;
+            }
+        }
+    }
+    match detected {
         Some((Provider::GitLab, _)) => gitlab::edit_issue(&repo_path, number, &title, &body).await,
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
             "Bitbucket issues aren't supported yet.".into(),
         )),
-        _ => github::edit_issue(&repo_path, number, &title, &body, lens).await,
-    }
+        _ => return github::edit_issue(&repo_path, number, &title, &body, lens, None).await,
+    }?;
+    Ok(Default::default())
 }
 
 /// Lock an issue's conversation, behind the abstraction. GitHub locks with an
@@ -3014,7 +4214,11 @@ pub async fn forge_issue_lock(
 
 /// Unlock an issue's conversation, behind the abstraction.
 #[tauri::command]
-pub async fn forge_issue_unlock(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn forge_issue_unlock(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     match detect_non_github(&repo_path).await {
         Some((Provider::GitLab, _)) => gitlab::lock_issue(&repo_path, number, false).await,
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
@@ -3047,7 +4251,11 @@ pub async fn forge_issue_transfer(
 /// this server-side (GitHub: admin/triage; GitLab: owner) — their errors
 /// surface as-is.
 #[tauri::command]
-pub async fn forge_issue_delete(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn forge_issue_delete(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     match detect_non_github(&repo_path).await {
         Some((Provider::GitLab, _)) => gitlab::delete_issue(&repo_path, number).await,
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
@@ -3200,14 +4408,76 @@ pub async fn forge_repo_labels(
     }
 }
 
+/// Page size and page bound of the assignable-user and reviewer-candidate walks on
+/// GitHub and GitLab. Bitbucket's walk keeps `bitbucket::BB_MAX_PAGES`.
+pub(crate) const USER_LIST_PAGE_SIZE: usize = 100;
+pub(crate) const USER_LIST_MAX_PAGES: usize = 10;
+pub(crate) const USER_LIST_CEILING: usize = USER_LIST_PAGE_SIZE * USER_LIST_MAX_PAGES;
+
+/// Walks a 1-based `page=N` list until a page comes back short or `max_pages` is spent.
+/// The bool is "stopped at the bound with the last page full": the walk cannot prove the
+/// list ended there, so it reports it cut. A failed page fails the whole walk. Pages
+/// are awaited one at a time so the command future stays small.
+///
+/// `budget` (one page's own timeout) bounds the whole walk: it is checked before each
+/// page after the first, and a spent budget fails the read as a timed-out page does.
+/// A page in flight is never cancelled, so the worst case is the budget plus one page.
+pub(crate) async fn walk_numbered_pages<T, F, Fut>(
+    page_size: usize,
+    max_pages: usize,
+    budget: std::time::Duration,
+    fetch_page: F,
+) -> AppResult<(Vec<T>, bool)>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Vec<T>>>,
+{
+    walk_numbered_pages_clocked(
+        page_size,
+        max_pages,
+        budget,
+        std::time::Instant::now,
+        fetch_page,
+    )
+    .await
+}
+
+async fn walk_numbered_pages_clocked<T, F, Fut>(
+    page_size: usize,
+    max_pages: usize,
+    budget: std::time::Duration,
+    now: impl Fn() -> std::time::Instant,
+    mut fetch_page: F,
+) -> AppResult<(Vec<T>, bool)>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Vec<T>>>,
+{
+    let start = now();
+    let mut rows = Vec::new();
+    for page in 1..=max_pages {
+        if page > 1 && now().duration_since(start) >= budget {
+            return Err(AppError::Timeout(budget.as_secs()));
+        }
+        let batch = fetch_page(page).await?;
+        let full = batch.len() >= page_size;
+        rows.extend(batch);
+        if !full {
+            return Ok((rows, false));
+        }
+    }
+    Ok((rows, true))
+}
+
 /// The repo's assignable users for the assignee picker, behind the abstraction.
 /// GitHub lists repo assignees (avatar login-derived); GitLab lists project members
-/// (with their avatars). Returns `ForgeUserRef`s so the picker renders avatars.
+/// (with their avatars). Returns the walked list with its `truncated` flag and the
+/// provider's `ceiling`; nobody is excluded, the viewer included.
 #[tauri::command]
 pub async fn forge_assignable_users(
     repo_path: String,
     lens: Option<String>,
-) -> AppResult<Vec<model::ForgeUserRef>> {
+) -> AppResult<model::ForgeUserList> {
     match detect_non_github(&repo_path).await {
         Some((Provider::GitLab, _)) => gitlab::assignable_users(&repo_path).await,
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
@@ -3292,10 +4562,11 @@ pub async fn forge_mr_set_assignees(
     }
 }
 
-/// Create an issue, behind the abstraction. Returns the new number + URL. GitHub sends
-/// the full field set; GitLab takes everything but the org issue type (no analogue —
-/// the dialog hides that picker). `milestone` is whatever `forge_milestones` returned
-/// as `number`.
+/// Create an issue, behind the abstraction. GitHub sends the full field set; GitLab
+/// takes everything but the org issue type (the dialog hides that picker). `milestone`
+/// is whatever `forge_milestones` returned as `number`. With `attachments`, GitHub runs
+/// `gh issue create --attach` and reports failed images and a failed follow-up
+/// (`followupError`) on the created issue; GitLab uploads first and posts all or nothing.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn forge_issue_create(
@@ -3307,8 +4578,47 @@ pub async fn forge_issue_create(
     milestone: Option<u64>,
     issue_type: Option<String>,
     lens: Option<String>,
-) -> AppResult<crate::github::pr::PrRef> {
-    match detect_non_github(&repo_path).await {
+    attachments: Option<crate::attachments::AttachmentRefs>,
+) -> AppResult<crate::attachments::PrCreateOutcome> {
+    use crate::attachments::created_outcome;
+    let detected = detect_non_github(&repo_path).await;
+    let attachments = crate::attachments::normalize(attachments);
+    // Bitbucket keeps its issues refusal first, so its arm below answers either way.
+    if attachments.is_some() {
+        match detected {
+            Some((Provider::Bitbucket, _)) => {}
+            Some((Provider::GitLab, _)) => {
+                refuse_empty_title(&title, "an issue title is required")?;
+                let staged = gitlab::glab_attach_checks(&body, attachments, false).await?;
+                if let Some(s) = staged {
+                    let verb = gitlab::UploadVerb::Posted;
+                    // Every lookup the create needs runs before the first upload, so a miss
+                    // uploads nothing.
+                    let enc = gitlab::encode_project(&gitlab::project_path(&repo_path).await?);
+                    let ids = gitlab::create_assignee_ids(&repo_path, &enc, &assignees).await?;
+                    let body = gitlab::body_with_uploads(&repo_path, &enc, &body, &s, verb).await?;
+                    let pr = gitlab::create_issue_in(
+                        &repo_path, &enc, &title, &body, &labels, &ids, milestone,
+                    )
+                    .await?;
+                    return Ok(created_outcome(pr, Some(&s), Vec::new(), Ok(())).await);
+                }
+            }
+            _ => {
+                refuse_empty_title(&title, "an issue title is required")?;
+                crate::github::lens_remote(lens.as_deref())?;
+                let staged =
+                    crate::github::pr::gh_attach_checks(&repo_path, &body, attachments, false)
+                        .await?;
+                return github::create_issue(
+                    &repo_path, &title, &body, labels, assignees, milestone, issue_type, lens,
+                    staged,
+                )
+                .await;
+            }
+        }
+    }
+    let pr = match detected {
         Some((Provider::GitLab, _)) => {
             gitlab::create_issue(&repo_path, &title, &body, &labels, &assignees, milestone).await
         }
@@ -3316,12 +4626,13 @@ pub async fn forge_issue_create(
             "Bitbucket issues aren't supported yet.".into(),
         )),
         _ => {
-            github::create_issue(
-                &repo_path, &title, &body, labels, assignees, milestone, issue_type, lens,
+            return github::create_issue(
+                &repo_path, &title, &body, labels, assignees, milestone, issue_type, lens, None,
             )
-            .await
+            .await;
         }
-    }
+    }?;
+    Ok(created_outcome(pr, None, Vec::new(), Ok(())).await)
 }
 
 /// The repo's web URL for "View on GitHub/GitLab", behind the abstraction.
@@ -3757,10 +5068,7 @@ pub async fn forge_gl_hook_test(
     hook_id: String,
     trigger: String,
 ) -> AppResult<()> {
-    gl_only!(
-        repo_path,
-        gitlab::test_hook(&repo_path, &hook_id, &trigger)
-    )
+    gl_only!(repo_path, gitlab::test_hook(&repo_path, &hook_id, &trigger))
 }
 
 #[tauri::command]
@@ -3892,10 +5200,29 @@ pub async fn forge_gl_mr_auto_merge(
     strategy: String,
     delete_branch: bool,
     sha: Option<String>,
+    squash_message: Option<MergeMessage>,
+    merge_message: Option<MergeMessage>,
 ) -> AppResult<()> {
+    for m in [&squash_message, &merge_message].into_iter().flatten() {
+        validate_merge_message(m)?;
+    }
+    let messages = MergeMessages {
+        squash: squash_message,
+        merge: merge_message,
+    };
+    // Ahead of the GitLab-only gate: it reads no forge, and the frontend arms
+    // auto-merge only on GitLab.
+    merge_head_refusal(Some(Provider::GitLab), &messages, sha.as_deref())?;
     gl_only!(
         repo_path,
-        gitlab::auto_merge_mr(&repo_path, number, &strategy, delete_branch, sha.as_deref())
+        gitlab::auto_merge_mr(
+            &repo_path,
+            number,
+            &strategy,
+            delete_branch,
+            sha.as_deref(),
+            &messages
+        )
     )
 }
 
@@ -4202,19 +5529,23 @@ pub async fn forge_bb_repo_settings_update(
     repo_path: String,
     input: bitbucket::BitbucketRepoSettingsInput,
 ) -> AppResult<bitbucket::BitbucketRepoSettings> {
-    bb_only!(repo_path, bitbucket::update_repo_settings(&repo_path, input))
+    bb_only!(
+        repo_path,
+        bitbucket::update_repo_settings(&repo_path, input)
+    )
 }
 
 #[tauri::command]
-pub async fn forge_bb_default_reviewers(
-    repo_path: String,
-) -> AppResult<Vec<model::ForgeUserRef>> {
+pub async fn forge_bb_default_reviewers(repo_path: String) -> AppResult<Vec<model::ForgeUserRef>> {
     bb_only!(repo_path, bitbucket::default_reviewers(&repo_path))
 }
 
 #[tauri::command]
 pub async fn forge_bb_default_reviewer_add(repo_path: String, uuid: String) -> AppResult<()> {
-    bb_only!(repo_path, bitbucket::default_reviewer_add(&repo_path, &uuid))
+    bb_only!(
+        repo_path,
+        bitbucket::default_reviewer_add(&repo_path, &uuid)
+    )
 }
 
 #[tauri::command]
@@ -4227,9 +5558,7 @@ pub async fn forge_bb_default_reviewer_remove(repo_path: String, uuid: String) -
 
 /// Workspace members WITHOUT the PR-author exclusion — the default-reviewers picker.
 #[tauri::command]
-pub async fn forge_bb_member_candidates(
-    repo_path: String,
-) -> AppResult<Vec<model::ForgeUserRef>> {
+pub async fn forge_bb_member_candidates(repo_path: String) -> AppResult<Vec<model::ForgeUserRef>> {
     bb_only!(repo_path, bitbucket::member_candidates(&repo_path))
 }
 
@@ -4417,7 +5746,10 @@ pub async fn forge_bb_pr_task_create(
     number: u64,
     text: String,
 ) -> AppResult<bitbucket::PrTask> {
-    bb_only!(repo_path, bitbucket::pr_task_create(&repo_path, number, &text))
+    bb_only!(
+        repo_path,
+        bitbucket::pr_task_create(&repo_path, number, &text)
+    )
 }
 
 /// Edit a PR task's text (`task_id` is the numeric server id as a String).
@@ -4471,9 +5803,7 @@ pub async fn forge_bb_custom_pipelines(repo_path: String) -> AppResult<Vec<Strin
 
 /// The repo's deployment environments, sorted by rank ascending (Bitbucket-only).
 #[tauri::command]
-pub async fn forge_bb_environments(
-    repo_path: String,
-) -> AppResult<Vec<bitbucket::BbEnvironment>> {
+pub async fn forge_bb_environments(repo_path: String) -> AppResult<Vec<bitbucket::BbEnvironment>> {
     bb_only!(repo_path, bitbucket::environments(&repo_path))
 }
 
@@ -4496,7 +5826,10 @@ pub async fn forge_publish_targets(repo_path: String) -> AppResult<PublishTarget
         .unwrap_or(false);
     let gl = gitlab::cli_ready().await;
     // Bitbucket is publishable iff an account is stored (keyring read, no network).
-    let bb = bitbucket::account().await.map(|a| a.is_some()).unwrap_or(false);
+    let bb = bitbucket::account()
+        .await
+        .map(|a| a.is_some())
+        .unwrap_or(false);
     Ok(PublishTargets {
         github: gh,
         gitlab: gl,
@@ -4505,10 +5838,11 @@ pub async fn forge_publish_targets(repo_path: String) -> AppResult<PublishTarget
 }
 
 /// Publish a local repo, behind the abstraction. The PROVIDER IS EXPLICIT — a
-/// not-yet-published repo has no remote to detect one from. GitHub creates +
-/// pushes via `gh repo create --push`; GitLab creates via `glab repo create`,
-/// wires `origin`, and pushes with the one-shot credential helper. GitLab has no
-/// homepage field (the dialog hides it) and drops it here.
+/// not-yet-published repo has no remote to detect one from. GitHub creates via
+/// `gh repo create` (which wires `origin`), then pushes through the app's own network
+/// push; GitLab creates via `glab repo create`, wires `origin`, and pushes with the
+/// one-shot credential helper. GitLab has no homepage field (the dialog hides it) and
+/// drops it here.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // mirrors gh_publish_repo's field set + provider
 pub async fn forge_publish_repo(
@@ -4523,15 +5857,87 @@ pub async fn forge_publish_repo(
     // Optional — GitHub/GitLab arms ignore it; a missing arg deserializes to None.
     workspace: Option<String>,
 ) -> AppResult<String> {
-    match provider {
+    forge_publish_repo_core(
+        &state,
+        provider,
+        repo_path,
+        name,
+        private,
+        description,
+        homepage,
+        topics,
+        workspace,
+    )
+    .await
+}
+
+// A `mod` item: the only test-only form gitlab.rs's source scans cut from this file.
+#[cfg(test)]
+mod publish_hook {
+    pub(super) type Hook = std::sync::Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+    >;
+
+    tokio::task_local! {
+        /// Awaited in [`super::forge_publish_repo_core`] after the branch hold and its
+        /// refusal, before the provider call, and again once the provider call returned
+        /// while the hold is still in scope.
+        pub(super) static PUBLISH_HELD_HOOK: Hook;
+    }
+
+    pub(super) async fn reached() {
+        if let Ok(wait) = PUBLISH_HELD_HOOK.try_with(|hook| hook()) {
+            wait.await;
+        }
+    }
+
+    pub(super) async fn returned() {
+        reached().await;
+    }
+}
+
+#[cfg(not(test))]
+mod publish_hook {
+    pub(super) async fn reached() {}
+    pub(super) async fn returned() {}
+}
+
+/// The provider-dispatch core of [`forge_publish_repo`], taking a plain `&AppState` so
+/// the publishing refusal is testable off the Tauri runtime.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forge_publish_repo_core(
+    state: &crate::state::AppState,
+    provider: Provider,
+    repo_path: String,
+    name: String,
+    private: bool,
+    description: String,
+    homepage: String,
+    topics: Vec<String>,
+    workspace: Option<String>,
+) -> AppResult<String> {
+    // Every provider pushes HEAD's branch, so it is refused before the remote repository
+    // is created; a detached HEAD leaves each provider's own refusal. The branch is held
+    // against rename, delete and archive, registered before the refusal and released when
+    // the provider call returns; a detached HEAD registers nothing.
+    let _publishing = match crate::git::branches::current_branch_name(&repo_path).await? {
+        Some(b) => {
+            let held = crate::git::branches::hold_publishing_branch(&repo_path, &b).await;
+            crate::git::remote::refuse_publishing_branch(&repo_path, &b).await?;
+            Some(held)
+        }
+        None => None,
+    };
+    publish_hook::reached().await;
+    let published = match provider {
         Provider::GitLab => {
-            gitlab::publish_repo(&state, &repo_path, &name, private, &description, &topics).await
+            gitlab::publish_repo(state, &repo_path, &name, private, &description, &topics).await
         }
         // Bitbucket: homepage maps to `website`; topics are dropped (no topics on
         // Bitbucket); `workspace` names the target (required).
         Provider::Bitbucket => {
             bitbucket::publish_repo(
-                &state,
+                state,
                 &repo_path,
                 &name,
                 private,
@@ -4542,10 +5948,20 @@ pub async fn forge_publish_repo(
             .await
         }
         Provider::GitHub => {
-            github::publish_repo(&repo_path, &name, private, &description, &homepage, topics)
-                .await
+            github::publish_repo(
+                state,
+                &repo_path,
+                &name,
+                private,
+                &description,
+                &homepage,
+                topics,
+            )
+            .await
         }
-    }
+    };
+    publish_hook::returned().await;
+    published
 }
 
 /// Create a merge/pull request, behind the abstraction. Every arm pushes the head
@@ -4554,7 +5970,8 @@ pub async fn forge_publish_repo(
 /// GitLab arm injects glab's own one-shot helper (`clone_credential_config`).
 /// GitHub then delegates to `gh pr create`; GitLab POSTs the MR with draft mapped to
 /// the `Draft:` title prefix; Bitbucket POSTs after a duplicate-PR pre-guard (a
-/// duplicate create silently overwrites there). Returns the new number + URL.
+/// duplicate create silently overwrites there). Returns `{number, url,
+/// failedAttachments, followupError}`.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn forge_pr_create(
@@ -4569,19 +5986,30 @@ pub async fn forge_pr_create(
     labels: Option<Vec<String>>,
     assignees: Option<Vec<String>>,
     lens: Option<String>,
-) -> AppResult<crate::github::pr::PrRef> {
-    // Deref the managed `State` and delegate to the core, so non-Tauri callers (the
-    // MCP server) can create a PR with an `AppState` they own.
-    forge_pr_create_core(
-        &state, repo_path, base, head, title, body, draft, reviewers, labels, assignees, lens,
+    attachments: Option<crate::attachments::AttachmentRefs>,
+) -> AppResult<crate::attachments::PrCreateOutcome> {
+    // Deref the managed `State` and delegate to the dispatch core, which takes a plain
+    // `&AppState` so the MCP server can reach it through `forge_pr_create_core`.
+    forge_pr_create_with_attachments(
+        &state,
+        repo_path,
+        base,
+        head,
+        title,
+        body,
+        draft,
+        reviewers,
+        labels,
+        assignees,
+        lens,
+        attachments,
     )
     .await
 }
 
-/// The provider-dispatch core of [`forge_pr_create`], taking a plain `&AppState`
-/// (not a Tauri-managed `State`) so it is callable off the Tauri runtime — the MCP
-/// server's `create_pull_request` tool routes through it. The `#[tauri::command]`
-/// wrapper above delegates here after dereffing its `State`.
+/// The attachment-free entry to [`forge_pr_create_with_attachments`] for the MCP
+/// server's `create_pull_request` tool, callable off the Tauri runtime. The outcome's
+/// `followup_error` is how a created PR reports labels/assignees that weren't applied.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forge_pr_create_core(
     state: &crate::state::AppState,
@@ -4595,7 +6023,52 @@ pub(crate) async fn forge_pr_create_core(
     labels: Option<Vec<String>>,
     assignees: Option<Vec<String>>,
     lens: Option<String>,
-) -> AppResult<crate::github::pr::PrRef> {
+) -> AppResult<crate::attachments::PrCreateOutcome> {
+    forge_pr_create_with_attachments(
+        state, repo_path, base, head, title, body, draft, reviewers, labels, assignees, lens, None,
+    )
+    .await
+}
+
+/// The provider-dispatch core of [`forge_pr_create`], taking a plain `&AppState` (not
+/// a Tauri-managed `State`). It runs the provider gate; the GitHub and GitLab cores run
+/// the rest of `attach_gate_verdict` and `post_checks` before their push.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forge_pr_create_with_attachments(
+    state: &crate::state::AppState,
+    repo_path: String,
+    base: String,
+    head: String,
+    title: String,
+    body: String,
+    draft: bool,
+    reviewers: Option<Vec<String>>,
+    labels: Option<Vec<String>>,
+    assignees: Option<Vec<String>>,
+    lens: Option<String>,
+    attachments: Option<crate::attachments::AttachmentRefs>,
+) -> AppResult<crate::attachments::PrCreateOutcome> {
+    // Every arm pushes `head` to origin, so it is refused before any network call. A head
+    // failing validation skips the guard and gets its provider's own wording.
+    if crate::git::branches::validate_ref_name(&head).is_ok() {
+        crate::git::remote::refuse_publishing_branch(&repo_path, &head).await?;
+    }
+    crate::git::status::refuse_mirror_push(
+        &repo_path,
+        crate::git::status::PushRemote::Named("origin"),
+    )
+    .await?;
+    // A renamed copy of a non-base, non-default origin branch is refused before the
+    // dispatch, so this one site covers every forge and the MCP tool.
+    if let Some(copy) =
+        crate::git::branches::renamed_copy_refusing_create(&repo_path, &head, &base).await?
+    {
+        return Err(AppError::PushUpstreamNameMismatch {
+            branch: head,
+            remote: copy.remote,
+            remote_branch: copy.upstream_branch,
+        });
+    }
     let detected = detect_non_github(&repo_path).await;
     // The upstream lens (a fork contribution to the PARENT) is GitHub-only. Reject it
     // for GitLab/Bitbucket BEFORE any dispatch or remote work (`None`/`Some("origin")`
@@ -4625,10 +6098,23 @@ pub(crate) async fn forge_pr_create_core(
             "Labels and assignees aren't supported for Bitbucket pull requests.".into(),
         ));
     }
-    match detected {
+    let attachments = crate::attachments::normalize(attachments);
+    if attachments.is_some() && matches!(detected, Some((Provider::Bitbucket, _))) {
+        return Err(attachments_refused_on_bitbucket());
+    }
+    let pr = match detected {
         Some((Provider::GitLab, _)) => {
             gitlab::create_mr(
-                state, &repo_path, &base, &head, &title, &body, draft, &labels, &assignees,
+                state,
+                &repo_path,
+                &base,
+                &head,
+                &title,
+                &body,
+                draft,
+                &labels,
+                &assignees,
+                attachments,
             )
             .await
         }
@@ -4646,29 +6132,567 @@ pub(crate) async fn forge_pr_create_core(
             .await
         }
         _ => {
-            crate::github::pr::gh_pr_create_core(
-                state, repo_path, base, head, title, body, draft, labels, assignees, lens,
+            return crate::github::pr::gh_pr_create_core(
+                state,
+                repo_path,
+                base,
+                head,
+                title,
+                body,
+                draft,
+                labels,
+                assignees,
+                lens,
+                attachments,
             )
-            .await
+            .await;
         }
-    }
+    }?;
+    Ok(crate::attachments::PrCreateOutcome {
+        pr,
+        failed_attachments: Vec::new(),
+        followup_error: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The Issues panel reads `rows` and `capped` off this page, exactly as the PR
+    /// panel reads [`PrListPage`].
+    #[test]
+    fn issue_list_page_wire_keys() {
+        let page = IssueListPage {
+            rows: vec![crate::github::issue::IssueInfo {
+                number: 3,
+                url: "u".into(),
+                title: "t".into(),
+                state: "OPEN".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                author: None,
+                labels: Vec::new(),
+            }],
+            capped: true,
+        };
+        let wire = serde_json::to_value(&page).unwrap();
+        let mut keys: Vec<&str> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["capped", "rows"]);
+        assert_eq!(wire["capped"], serde_json::json!(true));
+        assert_eq!(wire["rows"][0]["number"], serde_json::json!(3));
+        assert_eq!(wire["rows"][0]["createdAt"], serde_json::json!(""));
+    }
+
+    /// The MCP-facing edit is the save without the clear signal, so `update_release`
+    /// with empty notes keeps them; only the save is a Tauri command.
+    #[test]
+    fn release_edit_is_the_save_without_a_clear() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let src = src.split("\nmod tests {").next().unwrap();
+        let wrapper = |src: &str| {
+            let body = crate::github::repo_meta::tests::wiring_body(src, "forge_release_edit");
+            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            flat.contains(
+                "forge_release_save( repo_path, tag, title, notes, prerelease, draft, latest, None, )",
+            )
+        };
+        assert!(wrapper(src));
+        let at = src.find("pub async fn forge_release_edit(").unwrap();
+        let cleared = format!(
+            "{}{}",
+            &src[..at],
+            src[at..].replacen("latest, None,", "latest, Some(true),", 1)
+        );
+        assert_ne!(cleared, src, "the clearing mutant changed nothing");
+        assert!(!wrapper(&cleared), "a wrapper that clears must flip");
+        let head = |name: &str| {
+            let at = src.find(&format!("pub async fn {name}(")).unwrap();
+            src[..at].rsplit("\n\n").next().unwrap().to_string()
+        };
+        assert!(head("forge_release_save").contains("#[tauri::command]"));
+        assert!(!head("forge_release_edit").contains("#[tauri::command]"));
+    }
+
+    /// An absent flag keeps the notes, and both forge arms get the save's own flag:
+    /// a default of "clear" would let the MCP edit's empty notes wipe them.
+    #[test]
+    fn release_save_keeps_notes_unless_asked_and_hands_both_arms_the_flag() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let src = src.split("\nmod tests {").next().unwrap();
+        let pinned = |src: &str| {
+            let body = crate::github::repo_meta::tests::wiring_body(src, "forge_release_save");
+            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            flat.contains("let clear = clear_notes.unwrap_or(false);")
+                && flat.contains("gitlab::edit_release(&repo_path, &tag, &title, &notes, clear)")
+                && flat.contains(
+                    "github::edit_release( &repo_path, &tag, &title, &notes, prerelease, draft, latest, clear, )",
+                )
+        };
+        assert!(pinned(src));
+        let at = src.find("pub async fn forge_release_save(").unwrap();
+        for (from, to) in [
+            ("unwrap_or(false)", "unwrap_or(true)"),
+            ("&notes, clear)", "&notes, false)"),
+            ("latest, clear,", "latest, false,"),
+        ] {
+            let mutant = format!("{}{}", &src[..at], src[at..].replacen(from, to, 1));
+            assert_ne!(mutant, src, "{from}");
+            assert!(!pinned(&mutant), "mutant passed: {from} -> {to}");
+        }
+    }
+
+    /// Runs the walker over canned page sizes; returns its result and the pages asked for.
+    async fn walk_canned(
+        sizes: &[usize],
+        fail_on: Option<usize>,
+        max_pages: usize,
+    ) -> (AppResult<(Vec<u32>, bool)>, Vec<usize>) {
+        let requested = std::cell::RefCell::new(Vec::new());
+        let budget = std::time::Duration::from_secs(30);
+        let out = walk_numbered_pages(100, max_pages, budget, |page| {
+            requested.borrow_mut().push(page);
+            let rows = sizes.get(page - 1).copied().unwrap_or(0);
+            async move {
+                if fail_on == Some(page) {
+                    Err(AppError::InvalidArgument(format!("page {page} failed")))
+                } else {
+                    Ok(vec![0u32; rows])
+                }
+            }
+        })
+        .await;
+        (out, requested.into_inner())
+    }
+
+    #[tokio::test]
+    async fn forge_user_list_walk_stops_on_a_short_page() {
+        let (out, asked) = walk_canned(&[], None, 10).await;
+        assert_eq!(out.expect("ok"), (vec![], false));
+        assert_eq!(asked, [1]);
+
+        let (out, asked) = walk_canned(&[37], None, 10).await;
+        let (rows, truncated) = out.expect("ok");
+        assert_eq!((rows.len(), truncated), (37, false));
+        assert_eq!(asked, [1]);
+
+        // A full page then an empty one is a complete list of exactly one page.
+        let (out, asked) = walk_canned(&[100, 0], None, 10).await;
+        let (rows, truncated) = out.expect("ok");
+        assert_eq!((rows.len(), truncated), (100, false));
+        assert_eq!(asked, [1, 2]);
+
+        let (out, asked) = walk_canned(&[100, 100, 12], None, 10).await;
+        let (rows, truncated) = out.expect("ok");
+        assert_eq!((rows.len(), truncated), (212, false));
+        assert_eq!(asked, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn forge_user_list_walk_reports_truncated_at_the_page_bound() {
+        let (out, asked) = walk_canned(&[100; 12], None, 10).await;
+        let (rows, truncated) = out.expect("ok");
+        assert_eq!((rows.len(), truncated), (1000, true));
+        assert_eq!(asked.len(), 10);
+
+        // A page larger than the page size still reads full.
+        let (out, asked) = walk_canned(&[150, 150], None, 2).await;
+        let (rows, truncated) = out.expect("ok");
+        assert_eq!((rows.len(), truncated), (300, true));
+        assert_eq!(asked, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn forge_user_list_walk_fails_whole_on_a_failed_page() {
+        let (out, asked) = walk_canned(&[100, 100, 100], Some(2), 10).await;
+        assert!(out.is_err(), "a mid-walk failure returns no partial list");
+        assert_eq!(asked, [1, 2], "page 3 is never requested");
+    }
+
+    /// An empty comment carrying attachments keeps the cores' own refusal, ahead of
+    /// every attachment check (which would report the missing staged file instead).
+    #[tokio::test]
+    async fn an_empty_comment_with_attachments_is_refused_before_its_checks() {
+        use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+        let refs = || {
+            Some(crate::attachments::AttachmentRefs {
+                session: "0123456789abcdef0123456789abcdef".into(),
+                names: vec!["image-1.png".into()],
+            })
+        };
+        fn required(r: &AppResult<crate::attachments::CommentOutcome>) -> bool {
+            matches!(r, Err(AppError::InvalidArgument(m)) if m == "a comment is required")
+        }
+        for origin in ["https://github.com/o/r.git", "https://gitlab.com/o/r.git"] {
+            let dir = tempfile::Builder::new()
+                .prefix("gd-attach-empty-")
+                .tempdir()
+                .expect("create temp dir");
+            let repo = dir.path().to_string_lossy().into_owned();
+            run_git(Some(&repo), &["init", "-q"], TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+            run_git(
+                Some(&repo),
+                &["remote", "add", "origin", origin],
+                TEST_GIT_HANG_GUARD,
+            )
+            .await
+            .unwrap();
+            let pr = forge_pr_comment(repo.clone(), 1, " \n".into(), None, None, refs()).await;
+            assert!(required(&pr), "{origin} PR comment: {pr:?}");
+            let issue = forge_issue_comment(repo, 1, String::new(), None, refs()).await;
+            assert!(required(&issue), "{origin} issue comment: {issue:?}");
+        }
+    }
+
+    #[test]
+    fn close_reason_parses_the_api_spellings_and_refuses_the_rest() {
+        for (input, want) in [
+            ("", CloseReason::Completed),
+            ("completed", CloseReason::Completed),
+            ("not_planned", CloseReason::NotPlanned),
+        ] {
+            assert_eq!(CloseReason::parse(input).unwrap(), want, "{input:?}");
+        }
+        for input in [
+            "duplicate",
+            "not planned",
+            "NOT_PLANNED",
+            " completed",
+            "garbage",
+        ] {
+            let refused = CloseReason::parse(input);
+            assert!(
+                matches!(&refused, Err(AppError::InvalidArgument(m))
+                    if *m == format!("unknown close reason: {input}")),
+                "{input:?}: {refused:?}"
+            );
+        }
+        assert_eq!(CloseReason::Completed.as_api_str(), "completed");
+        assert_eq!(CloseReason::NotPlanned.as_api_str(), "not_planned");
+    }
+
+    /// The same unknown reason is refused on both forges, ahead of the dispatch. The
+    /// remotes' owner and the issue number don't exist, so a regressed guard reaches
+    /// no real issue.
+    #[tokio::test]
+    async fn an_unknown_close_reason_is_refused_on_every_forge() {
+        use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+        for origin in [
+            "https://github.com/gd-test-no-such-owner/none.git",
+            "https://gitlab.com/gd-test-no-such-owner/none.git",
+        ] {
+            let dir = tempfile::Builder::new()
+                .prefix("gd-close-reason-")
+                .tempdir()
+                .expect("create temp dir");
+            let repo = dir.path().to_string_lossy().into_owned();
+            run_git(Some(&repo), &["init", "-q"], TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+            run_git(
+                Some(&repo),
+                &["remote", "add", "origin", origin],
+                TEST_GIT_HANG_GUARD,
+            )
+            .await
+            .unwrap();
+            let out = forge_issue_close(repo, 2_147_483_647, "garbage".into(), None).await;
+            assert!(
+                matches!(&out, Err(AppError::InvalidArgument(m))
+                    if m == "unknown close reason: garbage"),
+                "{origin}: {out:?}"
+            );
+        }
+    }
+
+    /// An unknown lens keeps its own refusal ahead of every attachment check on GitHub.
+    #[tokio::test]
+    async fn an_unknown_lens_with_attachments_is_refused_before_its_checks() {
+        use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+        let refs = || {
+            Some(crate::attachments::AttachmentRefs {
+                session: "0123456789abcdef0123456789abcdef".into(),
+                names: vec!["image-1.png".into()],
+            })
+        };
+        fn unknown(r: &AppResult<crate::attachments::CommentOutcome>) -> bool {
+            matches!(r, Err(AppError::InvalidArgument(m)) if m == "unknown remote lens: bogus")
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("gd-attach-lens-")
+            .tempdir()
+            .expect("create temp dir");
+        let repo = dir.path().to_string_lossy().into_owned();
+        run_git(Some(&repo), &["init", "-q"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        run_git(
+            Some(&repo),
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        let body = "![x](image-1.png)".to_string();
+        let lens = || Some("bogus".to_string());
+        let pr = forge_pr_comment(repo.clone(), 1, body.clone(), None, lens(), refs()).await;
+        assert!(unknown(&pr), "PR comment: {pr:?}");
+        let issue = forge_issue_comment(repo, 1, body, lens(), refs()).await;
+        assert!(unknown(&issue), "issue comment: {issue:?}");
+    }
+
+    /// A temp repository whose only configuration is an `origin` URL.
+    async fn origin_only_repo(origin: &str) -> tempfile::TempDir {
+        use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+        let dir = tempfile::Builder::new()
+            .prefix("gd-attach-edit-")
+            .tempdir()
+            .expect("create temp dir");
+        let repo = dir.path().to_string_lossy().into_owned();
+        run_git(Some(&repo), &["init", "-q"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        run_git(
+            Some(&repo),
+            &["remote", "add", "origin", origin],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        dir
+    }
+
+    fn edit_refs() -> Option<crate::attachments::AttachmentRefs> {
+        Some(crate::attachments::AttachmentRefs {
+            session: "0123456789abcdef0123456789abcdef".into(),
+            names: vec!["image-1.png".into()],
+        })
+    }
+
+    fn refused_with(r: &AppResult<crate::attachments::EditOutcome>, sentence: &str) -> bool {
+        matches!(r, Err(AppError::InvalidArgument(m)) if m == sentence)
+    }
+
+    /// An empty title on an edit carrying attachments keeps each core's own refusal,
+    /// ahead of every attachment check (which would report the missing staged file).
+    #[tokio::test]
+    async fn an_empty_title_on_an_edit_with_attachments_is_refused_before_its_checks() {
+        let body = || "![x](image-1.png)".to_string();
+        for (origin, pr_sentence) in [
+            ("https://github.com/o/r.git", "a PR title is required"),
+            (
+                "https://gitlab.com/o/r.git",
+                "a merge request title is required",
+            ),
+        ] {
+            let dir = origin_only_repo(origin).await;
+            let repo = dir.path().to_string_lossy().into_owned();
+            let pr = forge_pr_edit(
+                repo.clone(),
+                1,
+                " \n".into(),
+                body(),
+                None,
+                None,
+                edit_refs(),
+            )
+            .await;
+            assert!(refused_with(&pr, pr_sentence), "{origin} PR edit: {pr:?}");
+            let issue = forge_issue_edit(repo, 1, " \n".into(), body(), None, edit_refs()).await;
+            assert!(
+                refused_with(&issue, "an issue title is required"),
+                "{origin} issue edit: {issue:?}"
+            );
+        }
+    }
+
+    /// An unknown lens on a GitHub edit carrying attachments keeps its own refusal.
+    #[tokio::test]
+    async fn an_unknown_lens_on_an_edit_with_attachments_is_refused_before_its_checks() {
+        let dir = origin_only_repo("https://github.com/o/r.git").await;
+        let repo = dir.path().to_string_lossy().into_owned();
+        let body = || "![x](image-1.png)".to_string();
+        let lens = || Some("bogus".to_string());
+        let unknown = "unknown remote lens: bogus";
+        let pr = forge_pr_edit(
+            repo.clone(),
+            1,
+            "T".into(),
+            body(),
+            lens(),
+            None,
+            edit_refs(),
+        )
+        .await;
+        assert!(refused_with(&pr, unknown), "PR edit: {pr:?}");
+        let issue = forge_issue_edit(repo, 1, "T".into(), body(), lens(), edit_refs()).await;
+        assert!(refused_with(&issue, unknown), "issue edit: {issue:?}");
+    }
+
+    /// Bitbucket answers an edit carrying attachments before any call: the PR edit with
+    /// the attachment refusal, the issue edit with its issues refusal.
+    #[tokio::test]
+    async fn bitbucket_edits_with_attachments_are_refused_before_any_call() {
+        let dir = origin_only_repo("https://bitbucket.org/o/r.git").await;
+        let repo = dir.path().to_string_lossy().into_owned();
+        let body = || "![x](image-1.png)".to_string();
+        let pr = forge_pr_edit(repo.clone(), 1, "T".into(), body(), None, None, edit_refs()).await;
+        assert!(
+            refused_with(&pr, crate::attachments::BITBUCKET_REFUSAL),
+            "PR edit: {pr:?}"
+        );
+        let issue = forge_issue_edit(repo, 1, "T".into(), body(), None, edit_refs()).await;
+        assert!(
+            refused_with(&issue, "Bitbucket issues aren't supported yet."),
+            "issue edit: {issue:?}"
+        );
+    }
+
+    /// The refusal an issue create returned, if it is `InvalidArgument(sentence)`.
+    fn create_refused_with(
+        r: &AppResult<crate::attachments::PrCreateOutcome>,
+        sentence: &str,
+    ) -> bool {
+        matches!(r, Err(AppError::InvalidArgument(m)) if m == sentence)
+    }
+
+    async fn create_issue_with_attachments(
+        repo: String,
+        title: &str,
+        lens: Option<String>,
+    ) -> AppResult<crate::attachments::PrCreateOutcome> {
+        forge_issue_create(
+            repo,
+            title.into(),
+            "![x](image-1.png)".into(),
+            vec!["bug".into()],
+            vec!["a".into()],
+            Some(3),
+            Some("Bug".into()),
+            lens,
+            edit_refs(),
+        )
+        .await
+    }
+
+    /// An empty title on an issue create carrying attachments keeps the core's own
+    /// refusal on GitHub and GitLab, ahead of every attachment check.
+    #[tokio::test]
+    async fn an_empty_title_on_an_issue_create_with_attachments_is_refused_before_its_checks() {
+        for origin in ["https://github.com/o/r.git", "https://gitlab.com/o/r.git"] {
+            let dir = origin_only_repo(origin).await;
+            let repo = dir.path().to_string_lossy().into_owned();
+            let r = create_issue_with_attachments(repo, " \n", None).await;
+            assert!(
+                create_refused_with(&r, "an issue title is required"),
+                "{origin}: {:?}",
+                r.as_ref().err()
+            );
+        }
+    }
+
+    /// An unknown lens on a GitHub issue create carrying attachments keeps its own refusal.
+    #[tokio::test]
+    async fn an_unknown_lens_on_an_issue_create_with_attachments_is_refused_before_its_checks() {
+        let dir = origin_only_repo("https://github.com/o/r.git").await;
+        let repo = dir.path().to_string_lossy().into_owned();
+        let r = create_issue_with_attachments(repo, "T", Some("bogus".into())).await;
+        assert!(
+            create_refused_with(&r, "unknown remote lens: bogus"),
+            "{:?}",
+            r.as_ref().err()
+        );
+    }
+
+    /// Bitbucket answers an issue create carrying attachments with its issues refusal.
+    #[tokio::test]
+    async fn bitbucket_issue_create_with_attachments_is_refused_before_any_call() {
+        let dir = origin_only_repo("https://bitbucket.org/o/r.git").await;
+        let repo = dir.path().to_string_lossy().into_owned();
+        let r = create_issue_with_attachments(repo, "T", None).await;
+        assert!(
+            create_refused_with(&r, "Bitbucket issues aren't supported yet."),
+            "{:?}",
+            r.as_ref().err()
+        );
+    }
+
+    /// Runs the walker over full pages on a fake clock that each fetch moves `step`
+    /// seconds; returns its result and the pages asked for.
+    async fn walk_on_clock(
+        step: u64,
+        budget: u64,
+        max_pages: usize,
+    ) -> (AppResult<(Vec<u32>, bool)>, Vec<usize>) {
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(0u64);
+        let requested = std::cell::RefCell::new(Vec::new());
+        let out = walk_numbered_pages_clocked(
+            100,
+            max_pages,
+            std::time::Duration::from_secs(budget),
+            || base + std::time::Duration::from_secs(elapsed.get()),
+            |page| {
+                requested.borrow_mut().push(page);
+                elapsed.set(elapsed.get() + step);
+                async { Ok(vec![0u32; 100]) }
+            },
+        )
+        .await;
+        (out, requested.into_inner())
+    }
+
+    #[tokio::test]
+    async fn forge_user_list_walk_fails_once_its_budget_is_spent() {
+        // Pages at 0s and 20s start inside a 30s budget; the third would start at 40s.
+        let (out, asked) = walk_on_clock(20, 30, 10).await;
+        assert!(
+            matches!(out, Err(AppError::Timeout(30))),
+            "a spent budget fails the read as a timed-out page does: {out:?}"
+        );
+        assert_eq!(asked, [1, 2], "no page starts after the budget is spent");
+
+        // The first page always runs, however long it takes, and a walk inside its
+        // budget reads to the bound.
+        let (out, asked) = walk_on_clock(45, 30, 1).await;
+        assert_eq!(out.expect("ok").0.len(), 100);
+        assert_eq!(asked, [1]);
+        let (out, asked) = walk_on_clock(1, 30, 10).await;
+        assert_eq!(out.expect("ok"), (vec![0u32; 1000], true));
+        assert_eq!(asked.len(), 10);
+    }
+
     #[test]
     fn remote_host_parses_https_and_ssh_forms() {
-        assert_eq!(remote_host("https://github.com/o/r").as_deref(), Some("github.com"));
+        assert_eq!(
+            remote_host("https://github.com/o/r").as_deref(),
+            Some("github.com")
+        );
         assert_eq!(
             remote_host("https://gitlab.acme.com:8443/g/s/r.git").as_deref(),
             Some("gitlab.acme.com"),
         );
-        assert_eq!(remote_host("git@github.com:o/r.git").as_deref(), Some("github.com"));
-        assert_eq!(remote_host("ssh://git@gitlab.com/g/r.git").as_deref(), Some("gitlab.com"));
+        assert_eq!(
+            remote_host("git@github.com:o/r.git").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            remote_host("ssh://git@gitlab.com/g/r.git").as_deref(),
+            Some("gitlab.com")
+        );
         // Mixed case is normalized.
-        assert_eq!(remote_host("https://GitLab.com/o/r").as_deref(), Some("gitlab.com"));
+        assert_eq!(
+            remote_host("https://GitLab.com/o/r").as_deref(),
+            Some("gitlab.com")
+        );
         // No host → None (local path).
         assert_eq!(remote_host("/local/path"), None);
     }
@@ -4780,7 +6804,10 @@ mod tests {
             Some("host:2222"),
         );
         // The first colon ends the scp authority, even before a later at-sign.
-        assert_eq!(remote_authority("user:pw@host:o/r").as_deref(), Some("user"));
+        assert_eq!(
+            remote_authority("user:pw@host:o/r").as_deref(),
+            Some("user")
+        );
         // Userinfo alone leaves no host in the authority.
         assert_eq!(remote_authority("https://user@/o/r"), None);
     }
@@ -4846,9 +6873,16 @@ mod tests {
     fn remote_authority_bracket_after_slash_stays_path_data() {
         for (url, path) in [
             ("git@github.com:o/x@[2001:db8::2]:r", "o/x@[2001:db8::2]:r"),
-            ("ssh://git@github.com/o/x@[2001:db8::2]/r", "o/x@[2001:db8::2]/r"),
+            (
+                "ssh://git@github.com/o/x@[2001:db8::2]/r",
+                "o/x@[2001:db8::2]/r",
+            ),
         ] {
-            assert_eq!(remote_authority(url).as_deref(), Some("github.com"), "{url}");
+            assert_eq!(
+                remote_authority(url).as_deref(),
+                Some("github.com"),
+                "{url}"
+            );
             assert_eq!(remote_path(url).as_deref(), Some(path), "{url}");
         }
     }
@@ -4872,10 +6906,7 @@ mod tests {
 
     #[test]
     fn remote_authority_scp_bracketed_host_follows_userinfo() {
-        for (url, path) in [
-            ("user:pw@[::1]:o/r", "o/r"),
-            ("x@y@[::1]:p", "p"),
-        ] {
+        for (url, path) in [("user:pw@[::1]:o/r", "o/r"), ("x@y@[::1]:p", "p")] {
             assert_eq!(remote_authority(url).as_deref(), Some("[::1]"), "{url}");
             assert_eq!(remote_path(url).as_deref(), Some(path), "{url}");
         }
@@ -5045,20 +7076,35 @@ mod tests {
     fn provider_for_remote_host_classifies_by_requested_host() {
         let glab_hosts = vec!["gitlab.acme.com".to_string()];
         // Canonical hosts route directly, no glab config needed.
-        assert_eq!(provider_for_remote_host("gitlab.com", &[]), Some(Provider::GitLab));
-        assert_eq!(provider_for_remote_host("bitbucket.org", &[]), Some(Provider::Bitbucket));
+        assert_eq!(
+            provider_for_remote_host("gitlab.com", &[]),
+            Some(Provider::GitLab)
+        );
+        assert_eq!(
+            provider_for_remote_host("bitbucket.org", &[]),
+            Some(Provider::Bitbucket)
+        );
         // github.com → None (gh-default routing), even if it somehow appears in glab_hosts.
         assert_eq!(provider_for_remote_host("github.com", &glab_hosts), None);
         // A glab-known custom host is self-managed GitLab.
-        assert_eq!(provider_for_remote_host("gitlab.acme.com", &glab_hosts), Some(Provider::GitLab));
+        assert_eq!(
+            provider_for_remote_host("gitlab.acme.com", &glab_hosts),
+            Some(Provider::GitLab)
+        );
         // An unknown host (GHE or otherwise) → None.
-        assert_eq!(provider_for_remote_host("github.example.com", &glab_hosts), None);
+        assert_eq!(
+            provider_for_remote_host("github.example.com", &glab_hosts),
+            None
+        );
     }
 
     #[test]
     fn only_canonical_hosts_route_away_from_github() {
         assert_eq!(provider_for_host("gitlab.com"), Some(Provider::GitLab));
-        assert_eq!(provider_for_host("bitbucket.org"), Some(Provider::Bitbucket));
+        assert_eq!(
+            provider_for_host("bitbucket.org"),
+            Some(Provider::Bitbucket)
+        );
         // GitHub.com + Enterprise + self-managed GitLab → None: gh's own detection stays
         // authoritative for GitHub; self-managed GitLab resolves later in `detect_non_github`.
         assert_eq!(provider_for_host("github.com"), None);
@@ -5073,34 +7119,77 @@ mod tests {
         assert_eq!(remote_authority(url).as_deref(), Some("tok"));
         assert_eq!(remote_path(url).as_deref(), Some("en@github.com/o/r"));
         for (url, authority, path) in [
-            ("https://github.com/x@evil.com/repo", "github.com", "x@evil.com/repo"),
+            (
+                "https://github.com/x@evil.com/repo",
+                "github.com",
+                "x@evil.com/repo",
+            ),
             ("https://github.com/o/a@b.git", "github.com", "o/a@b"),
-            ("ssh://git@host:2222/o/a@evil.com/r", "host:2222", "o/a@evil.com/r"),
+            (
+                "ssh://git@host:2222/o/a@evil.com/r",
+                "host:2222",
+                "o/a@evil.com/r",
+            ),
             ("https://host:443.helper=!evil/o/a@b.git", "host", "o/a@b"),
-            ("git@github.com:x@evil.com/repo.git", "github.com", "x@evil.com/repo"),
+            (
+                "git@github.com:x@evil.com/repo.git",
+                "github.com",
+                "x@evil.com/repo",
+            ),
             ("github.com:o/a@b.git", "github.com", "o/a@b"),
             ("https://github.com/@", "github.com", "@"),
         ] {
-            assert_eq!(remote_authority(url).as_deref(), Some(authority), "authority {url}");
+            assert_eq!(
+                remote_authority(url).as_deref(),
+                Some(authority),
+                "authority {url}"
+            );
             assert_eq!(remote_path(url).as_deref(), Some(path), "path {url}");
         }
-        assert_eq!(remote_path("https://user@github.com/o/r.git").as_deref(), Some("o/r"));
-        assert_eq!(remote_path("git@github.com:o/r.git").as_deref(), Some("o/r"));
+        assert_eq!(
+            remote_path("https://user@github.com/o/r.git").as_deref(),
+            Some("o/r")
+        );
+        assert_eq!(
+            remote_path("git@github.com:o/r.git").as_deref(),
+            Some("o/r")
+        );
         // https, with and without .git, default and custom port.
-        assert_eq!(remote_path("https://gitlab.com/group/repo.git").as_deref(), Some("group/repo"));
-        assert_eq!(remote_path("https://gitlab.com/group/repo").as_deref(), Some("group/repo"));
+        assert_eq!(
+            remote_path("https://gitlab.com/group/repo.git").as_deref(),
+            Some("group/repo")
+        );
+        assert_eq!(
+            remote_path("https://gitlab.com/group/repo").as_deref(),
+            Some("group/repo")
+        );
         assert_eq!(
             remote_path("https://gitlab.acme.com:8443/g/sub/repo.git").as_deref(),
             Some("g/sub/repo"),
         );
         // scp form keeps the nested group path.
-        assert_eq!(remote_path("git@gitlab.com:group/sub/repo.git").as_deref(), Some("group/sub/repo"));
-        assert_eq!(remote_path("ssh://git@gitlab.com/group/repo.git").as_deref(), Some("group/repo"));
+        assert_eq!(
+            remote_path("git@gitlab.com:group/sub/repo.git").as_deref(),
+            Some("group/sub/repo")
+        );
+        assert_eq!(
+            remote_path("ssh://git@gitlab.com/group/repo.git").as_deref(),
+            Some("group/repo")
+        );
         // GitHub `owner/repo` slug (what `gh_origin_slug` passes to `gh -R`),
         // in https and scp forms with and without `.git`.
-        assert_eq!(remote_path("https://github.com/theBGuy/biome.git").as_deref(), Some("theBGuy/biome"));
-        assert_eq!(remote_path("git@github.com:theBGuy/biome.git").as_deref(), Some("theBGuy/biome"));
-        assert_eq!(remote_path("https://github.com/theBGuy/biome").as_deref(), Some("theBGuy/biome"));
+        assert_eq!(
+            remote_path("https://github.com/theBGuy/biome.git").as_deref(),
+            Some("theBGuy/biome")
+        );
+        assert_eq!(
+            remote_path("git@github.com:theBGuy/biome.git").as_deref(),
+            Some("theBGuy/biome")
+        );
+        assert_eq!(
+            remote_path("https://github.com/theBGuy/biome").as_deref(),
+            Some("theBGuy/biome")
+        );
         // host only → no path.
         assert_eq!(remote_path("https://gitlab.com"), None);
         assert_eq!(remote_path("/local/path"), None);
@@ -5114,7 +7203,11 @@ mod tests {
             "[2001:DB8::1]:o/a@b.git",
             "git@[2001:DB8::1]:o/a@b.git",
         ] {
-            assert_eq!(remote_authority(url).as_deref(), Some("[2001:db8::1]"), "{url}");
+            assert_eq!(
+                remote_authority(url).as_deref(),
+                Some("[2001:db8::1]"),
+                "{url}"
+            );
             assert_eq!(remote_host(url).as_deref(), Some("[2001:db8::1]"), "{url}");
             assert_eq!(remote_path(url).as_deref(), Some("o/a@b"), "{url}");
         }
@@ -5139,7 +7232,10 @@ mod tests {
         assert_eq!(remote_path("git@[2001:db8::1/path]:group/repo"), None);
         // The remote_authority gate: URLs it refuses yield no path from either arm,
         // so fork_url_from_origin can't splice onto a malformed origin.
-        assert_eq!(remote_path("https://[2001:db8::1/path]:8443/group/repo"), None);
+        assert_eq!(
+            remote_path("https://[2001:db8::1/path]:8443/group/repo"),
+            None
+        );
         assert_eq!(remote_path("git@[::1]junk:group/repo"), None);
         // The gate also refuses an EMPTY authority, so a file:// remote no longer
         // yields its filesystem path as a bogus owner/repo slug.
@@ -5272,7 +7368,10 @@ mod tests {
             "octocat"
         );
         // A leading dot/underscore repo is legitimate and still passes the grammar.
-        assert_eq!(fork_owner_from_full_name("octocat/.github").unwrap(), "octocat");
+        assert_eq!(
+            fork_owner_from_full_name("octocat/.github").unwrap(),
+            "octocat"
+        );
         // A space, a traversal segment, or a flag-leading segment is refused.
         assert!(fork_owner_from_full_name("bad owner/x").is_err());
         assert!(fork_owner_from_full_name("../x").is_err());
@@ -5372,8 +7471,7 @@ mod tests {
             forge_search_repos(Provider::GitHub, "rust".into(), "nonsense".into(), 1).await;
         assert!(matches!(bad_sort, Err(AppError::InvalidArgument(_))));
         // page is 1-based; 0 is rejected.
-        let zero_page =
-            forge_search_repos(Provider::GitHub, "rust".into(), "best".into(), 0).await;
+        let zero_page = forge_search_repos(Provider::GitHub, "rust".into(), "best".into(), 0).await;
         assert!(matches!(zero_page, Err(AppError::InvalidArgument(_))));
     }
 
@@ -5484,10 +7582,10 @@ mod tests {
     /// minting an owner-named one.
     #[tokio::test]
     async fn ensure_fork_remote_is_idempotent_and_prefers_a_url_match() {
-        use crate::git::runner::{run_git, DEFAULT_TIMEOUT};
+        use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
 
         async fn run(repo: &str, args: &[&str]) -> String {
-            run_git(Some(repo), args, DEFAULT_TIMEOUT)
+            run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
                 .await
                 .unwrap()
                 .stdout_lossy()
@@ -5511,19 +7609,20 @@ mod tests {
         run(&repo_s, &["init", "-q"]).await;
         run(
             &repo_s,
-            &["remote", "add", "origin", "https://github.com/base/proj.git"],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/base/proj.git",
+            ],
         )
         .await;
 
         let state = crate::state::AppState::default();
-        let first = forge_ensure_fork_remote_core(
-            &state,
-            repo_s.clone(),
-            "contrib".into(),
-            "proj".into(),
-        )
-        .await
-        .expect("first call adds the remote");
+        let first =
+            forge_ensure_fork_remote_core(&state, repo_s.clone(), "contrib".into(), "proj".into())
+                .await
+                .expect("first call adds the remote");
         assert_eq!(first, "contrib");
         assert_eq!(
             run(&repo_s, &["remote", "get-url", "contrib"]).await.trim(),
@@ -5531,14 +7630,10 @@ mod tests {
             "the fork URL follows origin's https scheme"
         );
 
-        let second = forge_ensure_fork_remote_core(
-            &state,
-            repo_s.clone(),
-            "contrib".into(),
-            "proj".into(),
-        )
-        .await
-        .expect("second call is a no-op");
+        let second =
+            forge_ensure_fork_remote_core(&state, repo_s.clone(), "contrib".into(), "proj".into())
+                .await
+                .expect("second call is a no-op");
         assert_eq!(second, "contrib");
         assert_eq!(
             remotes(&repo_s).await,
@@ -5567,7 +7662,11 @@ mod tests {
         // userinfo and PORT must survive, or the remote git happily adds is one it
         // can never reach.
         for (tag, origin, expected) in [
-            ("scp", "git@github.com:base/proj.git", "git@github.com:contrib/proj.git"),
+            (
+                "scp",
+                "git@github.com:base/proj.git",
+                "git@github.com:contrib/proj.git",
+            ),
             (
                 "ssh-port",
                 "ssh://git@ghe.acme.com:2222/base/proj.git",
@@ -5579,7 +7678,11 @@ mod tests {
                 "https://ghe.acme.com:8443/contrib/proj.git",
             ),
             // No `.git` on origin ⇒ none on the fork URL either.
-            ("no-suffix", "https://ghe.acme.com:8443/base/proj", "https://ghe.acme.com:8443/contrib/proj"),
+            (
+                "no-suffix",
+                "https://ghe.acme.com:8443/base/proj",
+                "https://ghe.acme.com:8443/contrib/proj",
+            ),
         ] {
             let sub = dir.path().join(tag);
             std::fs::create_dir_all(&sub).unwrap();
@@ -5775,5 +7878,1897 @@ mod tests {
             ),
             "a/old.txt \"b/\\\"q\\\".txt\"",
         );
+    }
+
+    fn keep_local_git(dir: &std::path::Path, args: &[&str]) {
+        use crate::git::runner::TestGitEnv;
+        let out = std::process::Command::new("git")
+            .test_git_env()
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A repository on `feat/x` whose only `origin` is a local three-slash `file:///` URL
+    /// pinned non-mirror, so a global `remote.origin.*` can't define a hostless origin.
+    /// NETWORK BAN: that URL has an empty authority, so `detect_non_github` answers None
+    /// before any host read, and every call below carries an input the GitHub arm
+    /// refuses locally (an empty publish `name`, an empty PR `title`), so a removed guard
+    /// ends in that local refusal, never a network call. Nothing here pushes.
+    fn keep_local_hostless_origin_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-forge-keep-local-")
+            .tempdir()
+            .unwrap();
+        let p = dir.path();
+        let nowhere = p.join("nowhere.git").to_string_lossy().replace('\\', "/");
+        let url = format!("file:///{}", nowhere.trim_start_matches('/'));
+        keep_local_git(p, &["init", "-q", "-b", "main"]);
+        keep_local_git(p, &["config", "user.name", "t"]);
+        keep_local_git(p, &["config", "user.email", "t@example.com"]);
+        keep_local_git(p, &["config", "remote.origin.url", &url]);
+        keep_local_git(p, &["config", "remote.origin.mirror", "false"]);
+        keep_local_git(p, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+        keep_local_git(p, &["checkout", "-q", "-b", "feat/x"]);
+        keep_local_git(p, &["branch", "gd/session/x"]);
+        let repo = p.to_string_lossy().into_owned();
+        (dir, repo)
+    }
+
+    /// GitHub with an EMPTY name: `gh_publish_repo` refuses it as its first statement.
+    async fn publish_with_empty_name(repo: &str) -> AppResult<String> {
+        forge_publish_repo_core(
+            &crate::state::AppState::default(),
+            Provider::GitHub,
+            repo.to_string(),
+            String::new(),
+            true,
+            String::new(),
+            String::new(),
+            Vec::new(),
+            None,
+        )
+        .await
+    }
+
+    /// An EMPTY title on a hostless-origin fixture: the GitHub arm refuses it locally.
+    async fn pr_create_with_empty_title(repo: &str, head: &str) -> AppResult<()> {
+        pr_create_into(repo, head, "main").await
+    }
+
+    /// [`pr_create_with_empty_title`] into `base`.
+    async fn pr_create_into(repo: &str, head: &str, base: &str) -> AppResult<()> {
+        forge_pr_create_core(
+            &crate::state::AppState::default(),
+            repo.to_string(),
+            base.into(),
+            head.into(),
+            String::new(),
+            String::new(),
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    fn is_local_refusal<T: std::fmt::Debug>(result: AppResult<T>, expected: &str, row: &str) {
+        match result {
+            Err(AppError::InvalidArgument(m)) if m == expected => {}
+            other => panic!("{row}: expected the provider's local refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn keep_local_refuses_publish_repository_before_the_provider() {
+        let (_dir, repo) = keep_local_hostless_origin_repo();
+        crate::git::branches::set_branch_keep_local_core(&repo, "feat/x", true)
+            .await
+            .unwrap();
+        match publish_with_empty_name(&repo).await {
+            Err(AppError::BranchKeptLocal { branch }) => assert_eq!(branch, "feat/x"),
+            other => panic!("expected the Keep local refusal, got {other:?}"),
+        }
+        keep_local_git(
+            std::path::Path::new(&repo),
+            &["checkout", "-q", "gd/session/x"],
+        );
+        match publish_with_empty_name(&repo).await {
+            Err(AppError::BranchIsAgentSession { branch }) => assert_eq!(branch, "gd/session/x"),
+            other => panic!("expected the session refusal, got {other:?}"),
+        }
+        // A detached HEAD skips the branch check.
+        keep_local_git(
+            std::path::Path::new(&repo),
+            &["checkout", "-q", "--detach", "feat/x"],
+        );
+        let required = "a repository name is required";
+        is_local_refusal(publish_with_empty_name(&repo).await, required, "detached");
+        keep_local_git(std::path::Path::new(&repo), &["checkout", "-q", "feat/x"]);
+        crate::git::branches::set_branch_keep_local_core(&repo, "feat/x", false)
+            .await
+            .unwrap();
+        is_local_refusal(
+            publish_with_empty_name(&repo).await,
+            required,
+            "unmarked twin",
+        );
+    }
+
+    #[tokio::test]
+    async fn keep_local_refuses_pr_create_before_any_network_call() {
+        let (_dir, repo) = keep_local_hostless_origin_repo();
+        crate::git::branches::set_branch_keep_local_core(&repo, "feat/x", true)
+            .await
+            .unwrap();
+        match pr_create_with_empty_title(&repo, "feat/x").await {
+            Err(AppError::BranchKeptLocal { branch }) => assert_eq!(branch, "feat/x"),
+            other => panic!("expected the Keep local refusal, got {other:?}"),
+        }
+        match pr_create_with_empty_title(&repo, "gd/session/x").await {
+            Err(AppError::BranchIsAgentSession { branch }) => assert_eq!(branch, "gd/session/x"),
+            other => panic!("expected the session refusal, got {other:?}"),
+        }
+        let required = "a PR title is required";
+        // Where refs can alias, Keep local holds for a case variant of the marked branch;
+        // on a case-sensitive disk the variant is another branch and reaches the provider.
+        let variant = pr_create_with_empty_title(&repo, "Feat/X").await;
+        if crate::git::branches::refs_can_alias(&repo).await {
+            match variant {
+                Err(AppError::BranchKeptLocal { branch }) => assert_eq!(branch, "feat/x"),
+                other => panic!("case: a folding store refuses the variant, got {other:?}"),
+            }
+        } else {
+            is_local_refusal(variant, required, "case");
+        }
+        // An invalid head skips the guard and gets the provider's own wording.
+        is_local_refusal(
+            pr_create_with_empty_title(&repo, "feat x").await,
+            "invalid branch: feat x",
+            "invalid head",
+        );
+        crate::git::branches::set_branch_keep_local_core(&repo, "feat/x", false)
+            .await
+            .unwrap();
+        is_local_refusal(
+            pr_create_with_empty_title(&repo, "feat/x").await,
+            required,
+            "unmarked twin",
+        );
+    }
+
+    /// A mirror `origin` refuses Create PR before any network call, whatever the head;
+    /// with the mirror off the same call ends in the provider's local refusal.
+    #[tokio::test]
+    async fn mirror_refusal_refuses_pr_create_before_any_network_call() {
+        let (_dir, repo) = keep_local_hostless_origin_repo();
+        let url = crate::git::remote::git_remote_url(repo.clone(), "origin".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            remote_host(&url),
+            None,
+            "the fixture origin has no host: {url}"
+        );
+        keep_local_git(
+            std::path::Path::new(&repo),
+            &["config", "remote.origin.mirror", "true"],
+        );
+        for head in ["feat/x", "main"] {
+            match pr_create_with_empty_title(&repo, head).await {
+                Err(AppError::PushRemoteIsMirror { remote }) => assert_eq!(remote, "origin"),
+                other => panic!("{head}: expected the mirror refusal, got {other:?}"),
+            }
+        }
+        keep_local_git(
+            std::path::Path::new(&repo),
+            &["config", "remote.origin.mirror", "false"],
+        );
+        let required = "a PR title is required";
+        is_local_refusal(
+            pr_create_with_empty_title(&repo, "feat/x").await,
+            required,
+            "twin",
+        );
+    }
+
+    /// A work repository whose `origin` is a bare repository behind a `file:///` URL (so
+    /// `detect_non_github` answers None before any host read; every create below carries
+    /// an empty title, so nothing is pushed), with `followRemoteHEAD=never` and only
+    /// push-minted tracking refs, so no `refs/remotes/origin/HEAD` exists until a row pins
+    /// one. Branches: `new` renamed from `old`; `feat` renamed from `main` (checked out);
+    /// `stacked` and `hotfix` created from `origin/develop` and `origin/release`;
+    /// `fromorigin` created from `origin/main`; `forkcopy` renamed from `other`, which
+    /// tracks `fork`.
+    fn renamed_copy_fixture() -> (tempfile::TempDir, String, String, String) {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-forge-renamed-copy-")
+            .tempdir()
+            .unwrap();
+        let p = dir.path();
+        let work = p.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        keep_local_git(p, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        let bare = p.join("origin.git").to_string_lossy().replace('\\', "/");
+        let url = format!("file:///{}", bare.trim_start_matches('/'));
+        let git = |args: &[&str]| keep_local_git(&work, args);
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "core.logAllRefUpdates", "true"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "seed"]);
+        for (remote, mirror) in [("origin", "false"), ("fork", "false")] {
+            git(&["remote", "add", remote, &url]);
+            git(&["config", &format!("remote.{remote}.mirror"), mirror]);
+            git(&[
+                "config",
+                &format!("remote.{remote}.followRemoteHEAD"),
+                "never",
+            ]);
+        }
+        for branch in ["old", "develop", "release", "other"] {
+            git(&["branch", branch]);
+        }
+        git(&["push", "-q", "origin", "main", "old", "develop", "release"]);
+        git(&["push", "-q", "fork", "other"]);
+        git(&["branch", "-q", "-u", "origin/old", "old"]);
+        git(&["branch", "-m", "old", "new"]);
+        git(&["branch", "-q", "-u", "fork/other", "other"]);
+        git(&["branch", "-m", "other", "forkcopy"]);
+        git(&["branch", "-q", "--track", "stacked", "origin/develop"]);
+        git(&["branch", "-q", "--track", "hotfix", "origin/release"]);
+        git(&["branch", "-q", "--track", "fromorigin", "origin/main"]);
+        git(&["branch", "-q", "-u", "origin/main", "main"]);
+        git(&["branch", "-m", "main", "feat"]);
+        let work = work.to_string_lossy().into_owned();
+        (dir, work, bare, url)
+    }
+
+    fn pin_origin_head(work: &str, target: Option<&str>) {
+        use crate::git::runner::TestGitEnv;
+        let dir = std::path::Path::new(work);
+        match target {
+            Some(t) => keep_local_git(
+                dir,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    &format!("refs/remotes/origin/{t}"),
+                ],
+            ),
+            None => {
+                let _ = std::process::Command::new("git")
+                    .test_git_env()
+                    .current_dir(dir)
+                    .args(["symbolic-ref", "-d", "refs/remotes/origin/HEAD"])
+                    .output();
+            }
+        }
+        let present = std::process::Command::new("git")
+            .test_git_env()
+            .current_dir(dir)
+            .args(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert_eq!(present, target.is_some(), "the remote-HEAD pin");
+    }
+
+    fn expect_renamed_copy_refusal(result: AppResult<()>, branch: &str, upstream: &str, row: &str) {
+        match result {
+            Err(AppError::PushUpstreamNameMismatch {
+                branch: b,
+                remote,
+                remote_branch,
+            }) => assert_eq!(
+                (b.as_str(), remote.as_str(), remote_branch.as_str()),
+                (branch, "origin", upstream),
+                "{row}"
+            ),
+            other => panic!("{row}: expected the renamed-copy refusal, got {other:?}"),
+        }
+    }
+
+    /// Create PR refuses a renamed copy of a non-base, non-default origin branch before the
+    /// dispatch (so one test covers every forge), measuring the default from the local
+    /// remote HEAD, else live; a failed live read fails the create with that read's error.
+    #[tokio::test]
+    async fn create_pr_refuses_a_renamed_copy_of_a_non_default_branch() {
+        let (_dir, work, bare, url) = renamed_copy_fixture();
+        let required = "a PR title is required";
+        pin_origin_head(&work, Some("main"));
+        expect_renamed_copy_refusal(
+            pr_create_into(&work, "new", "main").await,
+            "new",
+            "old",
+            "present",
+        );
+        for (head, base) in [
+            ("new", "old"),
+            ("stacked", "main"),
+            ("hotfix", "develop"),
+            ("feat", "main"),
+            ("feat", "develop"),
+            ("forkcopy", "main"),
+        ] {
+            let row = format!("present {head} into {base}");
+            is_local_refusal(pr_create_into(&work, head, base).await, required, &row);
+        }
+        pin_origin_head(&work, None);
+        // (i) the live read answers main, the upstream itself.
+        is_local_refusal(
+            pr_create_into(&work, "feat", "develop").await,
+            required,
+            "(i)",
+        );
+        keep_local_git(
+            std::path::Path::new(&bare),
+            &["symbolic-ref", "HEAD", "refs/heads/develop"],
+        );
+        expect_renamed_copy_refusal(
+            pr_create_into(&work, "feat", "develop").await,
+            "feat",
+            "main",
+            "(i) control",
+        );
+        keep_local_git(
+            std::path::Path::new(&bare),
+            &["symbolic-ref", "HEAD", "refs/heads/main"],
+        );
+        // (ii)
+        expect_renamed_copy_refusal(
+            pr_create_into(&work, "new", "main").await,
+            "new",
+            "old",
+            "(ii)",
+        );
+        // (iii) a failed live read is the create's error, and no push runs after it.
+        let missing = format!("{url}-missing");
+        keep_local_git(
+            std::path::Path::new(&work),
+            &["config", "remote.origin.url", &missing],
+        );
+        let spawned = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = {
+            let spawned = spawned.clone();
+            std::sync::Arc::new(move |args: &[&str]| {
+                spawned
+                    .lock()
+                    .unwrap()
+                    .push(args.first().copied().unwrap_or("").to_string());
+            })
+        };
+        let created = crate::git::runner::GIT_SPAWN_LOG
+            .scope(log, pr_create_into(&work, "new", "main"))
+            .await;
+        match created {
+            Err(AppError::Git { .. }) => {}
+            other => panic!("(iii): expected the live read's git error, got {other:?}"),
+        }
+        let verbs = spawned.lock().unwrap().clone();
+        assert!(!verbs.iter().any(|v| v == "push"), "(iii): {verbs:?}");
+        assert_eq!(
+            verbs.iter().filter(|v| *v == "ls-remote").count(),
+            1,
+            "(iii): {verbs:?}"
+        );
+        keep_local_git(
+            std::path::Path::new(&work),
+            &["config", "remote.origin.url", &url],
+        );
+        // (iv)
+        is_local_refusal(
+            pr_create_into(&work, "fromorigin", "develop").await,
+            required,
+            "(iv) start point",
+        );
+        is_local_refusal(
+            pr_create_into(&work, "feat", "main").await,
+            required,
+            "(iv) into its upstream",
+        );
+        // A head failing branch validation reaches its provider as today, whose own
+        // branch refusal answers word for word.
+        is_local_refusal(
+            pr_create_into(&work, "a~1", "main").await,
+            "invalid branch name: a~1",
+            "invalid head reaches the provider",
+        );
+    }
+
+    /// Lookups add the origin name a head is a renamed copy of, unless it is the base;
+    /// every other shape, and every failed read, looks up the head alone. Network-free.
+    #[tokio::test]
+    async fn pr_lookup_heads_adds_the_renamed_copys_upstream_name() {
+        let (dir, work, _bare, _url) = renamed_copy_fixture();
+        let heads = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        pin_origin_head(&work, Some("main"));
+        assert_eq!(
+            pr_lookup_heads(&work, "new", None).await,
+            heads(&["new", "old"])
+        );
+        assert_eq!(
+            pr_lookup_heads(&work, "new", Some("main")).await,
+            heads(&["new", "old"])
+        );
+        assert_eq!(
+            pr_lookup_heads(&work, "new", Some("old")).await,
+            heads(&["new"])
+        );
+        for head in [
+            "stacked",
+            "hotfix",
+            "feat",
+            "fromorigin",
+            "forkcopy",
+            "nosuch",
+            "a~1",
+        ] {
+            assert_eq!(
+                pr_lookup_heads(&work, head, None).await,
+                heads(&[head]),
+                "{head}"
+            );
+        }
+        let nowhere = dir.path().to_string_lossy().into_owned();
+        assert_eq!(
+            pr_lookup_heads(&nowhere, "new", None).await,
+            heads(&["new"])
+        );
+        // Unmeasured, the default's renamed copy is looked up under the default too.
+        pin_origin_head(&work, None);
+        assert_eq!(
+            pr_lookup_heads(&work, "feat", None).await,
+            heads(&["feat", "main"])
+        );
+    }
+
+    /// The branch lookup reads the names `pr_lookup_heads` adds: a request only the
+    /// renamed copy's origin name has is found. Network-free.
+    #[tokio::test]
+    async fn the_branch_lookup_reads_the_renamed_copys_origin_name() {
+        let (_dir, work, _bare, _url) = renamed_copy_fixture();
+        pin_origin_head(&work, Some("main"));
+        let found = prs_for_branch_heads(&work, "new", |name| async move {
+            Ok(if name == "old" {
+                vec![serde_json::from_value(serde_json::json!({
+                    "number": 7, "url": "u7", "title": "t", "baseRefName": "main",
+                    "headRefName": "old", "isDraft": false, "state": "OPEN",
+                    "isCrossRepository": false,
+                }))
+                .unwrap()]
+            } else {
+                Vec::new()
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(found.iter().map(|p| p.number).collect::<Vec<_>>(), [7]);
+    }
+
+    /// Which forge serves a remote, by URL shape first: a path is no forge, and so is a
+    /// drive spelling on Windows (`remote_host` alone reads `C:/x` as host `c`); an
+    /// ssh-config alias is an unidentified host, and an unknown host is GitHub only with a
+    /// stored gh login.
+    #[test]
+    fn remote_forge_decides_by_url_shape_then_host() {
+        let glab = vec!["git.corp.example".to_string()];
+        let github = |host: &str| RemoteForge::GitHub { host: host.into() };
+        // A drive letter is a path only on Windows; elsewhere git reads ssh to host `c`.
+        let drive = || {
+            if cfg!(windows) {
+                RemoteForge::NoForge
+            } else {
+                github("c")
+            }
+        };
+        let rows: [(&str, Option<&str>, RemoteForge); 24] = [
+            ("git@h:o/r.git", None, RemoteForge::Unidentified("h".into())),
+            ("C@h:o/r.git", None, RemoteForge::Unidentified("h".into())),
+            ("C:/x", Some("c"), drive()),
+            ("C:\\x", Some("c"), drive()),
+            ("c:/Users/me/repo.git", Some("c"), drive()),
+            ("../x.git", None, RemoteForge::NoForge),
+            ("/srv/x.git", None, RemoteForge::NoForge),
+            ("/srv/a:b/x.git", Some("srv"), RemoteForge::NoForge),
+            ("./dir:x", Some("dir"), RemoteForge::NoForge),
+            ("../x:y", Some("x"), RemoteForge::NoForge),
+            ("file:///x", Some("x"), RemoteForge::NoForge),
+            ("file://server/share", Some("server"), RemoteForge::NoForge),
+            ("FILE:///C:/x", Some("c"), RemoteForge::NoForge),
+            (
+                "github-work:org/repo",
+                None,
+                RemoteForge::Unidentified("github-work".into()),
+            ),
+            ("https://github.com/o/r.git", None, github("github.com")),
+            (
+                "git@github.com:o/r.git",
+                Some("github.com"),
+                github("github.com"),
+            ),
+            (
+                "https://gitlab.com/g/p.git",
+                Some("gitlab.com"),
+                RemoteForge::GitLab,
+            ),
+            ("git@bitbucket.org:w/r.git", None, RemoteForge::Bitbucket),
+            (
+                "https://git.corp.example/g/p.git",
+                None,
+                RemoteForge::GitLab,
+            ),
+            ("git@git.corp.example:g/p.git", None, RemoteForge::GitLab),
+            (
+                "https://ghe.corp.example/o/r.git",
+                Some("ghe.corp.example"),
+                github("ghe.corp.example"),
+            ),
+            (
+                "https://ghe.corp.example/o/r.git",
+                None,
+                RemoteForge::Unidentified("ghe.corp.example".into()),
+            ),
+            (
+                "git@host.example:org/repo",
+                None,
+                RemoteForge::Unidentified("host.example".into()),
+            ),
+            (
+                "ssh://git@host.example:2222/org/repo.git",
+                None,
+                RemoteForge::Unidentified("host.example".into()),
+            ),
+        ];
+        for (url, gh, expected) in rows {
+            assert_eq!(remote_forge(url, &glab, gh), expected, "{url} (gh {gh:?})");
+        }
+    }
+
+    fn pull(number: u64, scope: PullScope) -> RemoteBranchPull {
+        RemoteBranchPull {
+            number,
+            title: format!("t{number}"),
+            url: format!("https://example.test/{number}"),
+            is_draft: false,
+            scope,
+            repo: "o/r".into(),
+        }
+    }
+
+    /// A failed scope is always an unchecked entry carrying its error, never an empty list,
+    /// and never hides the other scope's rows.
+    #[test]
+    fn fold_keeps_each_scopes_rows_and_reports_each_failure() {
+        let err = || Err(AppError::Command("offline".into()));
+        let ok = |n: u64, s: PullScope| {
+            Ok(ScopeRead {
+                rows: vec![pull(n, s)],
+                incomplete: None,
+            })
+        };
+        let read = |r: RemoteBranchPulls| match r {
+            RemoteBranchPulls::Checked {
+                provider,
+                items,
+                unchecked,
+            } => (
+                provider,
+                items.iter().map(|i| i.number).collect::<Vec<_>>(),
+                unchecked
+                    .iter()
+                    .map(|u| {
+                        assert!(matches!(&u.error, AppError::Command(m) if m == "offline"));
+                        u.scope
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            other => panic!("expected checked, got {other:?}"),
+        };
+        use PullScope::{Parent, Repository};
+        assert_eq!(
+            read(fold_remote_branch_pulls(
+                "gitlab",
+                ok(1, Repository),
+                ok(2, Parent)
+            )),
+            ("gitlab", vec![1, 2], vec![])
+        );
+        assert_eq!(
+            read(fold_remote_branch_pulls("github", err(), ok(2, Parent))),
+            ("github", vec![2], vec![Repository])
+        );
+        assert_eq!(
+            read(fold_remote_branch_pulls("github", ok(1, Repository), err())),
+            ("github", vec![1], vec![Parent])
+        );
+        assert_eq!(
+            read(fold_remote_branch_pulls("bitbucket", err(), err())),
+            ("bitbucket", vec![], vec![Repository, Parent])
+        );
+        assert_eq!(
+            read(fold_remote_branch_pulls(
+                "github",
+                Ok(ScopeRead::default()),
+                Ok(ScopeRead::default())
+            )),
+            ("github", vec![], vec![])
+        );
+        // An incomplete read keeps its rows AND leaves its scope unchecked.
+        let partial = |n: u64, s: PullScope| {
+            Ok(ScopeRead {
+                rows: vec![pull(n, s)],
+                incomplete: Some(AppError::Command("offline".into())),
+            })
+        };
+        assert_eq!(
+            read(fold_remote_branch_pulls(
+                "gitlab",
+                partial(1, Repository),
+                ok(2, Parent)
+            )),
+            ("gitlab", vec![1, 2], vec![Repository])
+        );
+        assert_eq!(
+            read(fold_remote_branch_pulls(
+                "github",
+                ok(1, Repository),
+                partial(2, Parent)
+            )),
+            ("github", vec![1, 2], vec![Parent])
+        );
+    }
+
+    /// A read whose raw row count reaches the page it asked for keeps its rows and is
+    /// unchecked, on every forge's page size; a short page is complete.
+    #[test]
+    fn a_full_page_leaves_the_scope_unchecked_beside_its_rows() {
+        let pages = [
+            ("github", crate::github::pr::LOOKUP_PAGE, 100),
+            ("gitlab", gitlab::SOURCE_BRANCH_PAGE, 100),
+            ("bitbucket", bitbucket::SOURCE_BRANCH_PAGELEN, 50),
+        ];
+        for (provider, page, expected) in pages {
+            assert_eq!(page, expected, "{provider}");
+            let short = ScopeRead::paged(vec![pull(1, PullScope::Repository)], page - 1, page);
+            assert!(short.incomplete.is_none(), "{provider}");
+            let full = ScopeRead::paged(vec![pull(1, PullScope::Repository)], page, page);
+            match fold_remote_branch_pulls(provider, Ok(full), Ok(ScopeRead::default())) {
+                RemoteBranchPulls::Checked {
+                    items, unchecked, ..
+                } => {
+                    assert_eq!(items, [pull(1, PullScope::Repository)], "{provider}");
+                    assert_eq!(unchecked.len(), 1, "{provider}");
+                    assert_eq!(unchecked[0].scope, PullScope::Repository, "{provider}");
+                    let want = format!("GitDesktop read only the first {expected} matches.");
+                    assert!(
+                        matches!(&unchecked[0].error, AppError::Command(m) if *m == want),
+                        "{provider}: {:?}",
+                        unchecked[0].error
+                    );
+                }
+                other => panic!("{provider}: expected checked, got {other:?}"),
+            }
+        }
+        // Rows that wouldn't parse outrank a full page, and none dropped changes nothing.
+        let unreadable = || AppError::Gh("unreadable".into());
+        let both = ScopeRead::paged(Vec::new(), 100, 100).dropping(1, unreadable);
+        assert!(matches!(both.incomplete, Some(AppError::Gh(m)) if m == "unreadable"));
+        let none = ScopeRead::paged(Vec::new(), 3, 100).dropping(0, unreadable);
+        assert!(none.incomplete.is_none());
+    }
+
+    /// GitLab's repository scope: a full page of other repositories' rows keeps no item
+    /// and is incomplete, since the page is judged on the raw rows.
+    #[test]
+    fn a_full_repository_page_of_forks_is_incomplete() {
+        let fork_rows = |n: usize| -> Vec<crate::github::pr::PrInfo> {
+            (1..=n as u64)
+                .map(|number| {
+                    serde_json::from_value(serde_json::json!({
+                        "number": number, "url": "u", "title": "t", "baseRefName": "main",
+                        "headRefName": "feat", "isDraft": false, "state": "OPEN",
+                        "isCrossRepository": true,
+                    }))
+                    .unwrap()
+                })
+                .collect()
+        };
+        let page = gitlab::SOURCE_BRANCH_PAGE;
+        let read = repository_scope_read(fork_rows(page), "feat", "o/r", page);
+        assert!(read.rows.is_empty(), "gitlab");
+        let want = format!("GitDesktop read only the first {page} matches.");
+        assert!(
+            matches!(&read.incomplete, Some(AppError::Command(m)) if *m == want),
+            "gitlab: {:?}",
+            read.incomplete
+        );
+        let short = repository_scope_read(fork_rows(page - 1), "feat", "o/r", page);
+        assert!(short.incomplete.is_none(), "gitlab");
+    }
+
+    /// The second scope of a failed read carries the same kind and message.
+    #[test]
+    fn twin_read_error_keeps_the_kind_and_message() {
+        let twins = [
+            (AppError::GhNotFound, "ghNotFound"),
+            (AppError::Gh("no".into()), "gh"),
+            (AppError::Timeout(30), "timeout"),
+            (AppError::Command("c".into()), "command"),
+            (AppError::InvalidArgument("i".into()), "invalidArgument"),
+        ];
+        for (error, kind) in twins {
+            let twin = twin_read_error(&error);
+            assert_eq!(twin.to_string(), error.to_string());
+            let v = serde_json::to_value(&twin).unwrap();
+            assert_eq!(v["kind"], kind, "{error:?}");
+        }
+        let io = AppError::Io(std::io::Error::other("disk"));
+        assert!(matches!(twin_read_error(&io), AppError::Gh(m) if m == io.to_string()));
+    }
+
+    /// A request found under both head names is listed once, at its first sighting.
+    #[test]
+    fn unique_by_number_keeps_the_first_sighting() {
+        let row = |number: u64, title: &str| -> crate::github::pr::PrInfo {
+            serde_json::from_value(serde_json::json!({
+                "number": number, "url": format!("u{number}"), "title": title,
+                "baseRefName": "main", "headRefName": "feat", "isDraft": false,
+                "state": "OPEN", "isCrossRepository": false,
+            }))
+            .unwrap()
+        };
+        let rows = unique_by_number(vec![
+            vec![row(1, "a"), row(2, "first")],
+            vec![row(2, "second"), row(3, "c")],
+        ]);
+        let seen: Vec<(u64, &str)> = rows.iter().map(|r| (r.number, r.title.as_str())).collect();
+        assert_eq!(seen, [(1, "a"), (2, "first"), (3, "c")]);
+        assert!(unique_by_number(Vec::new()).is_empty());
+    }
+
+    /// A renamed copy's lookup asks under both names: one name's rows survive the other
+    /// name's failed read; no rows and a failure is the failure; nothing found is none.
+    #[tokio::test]
+    async fn the_head_lookup_keeps_one_names_rows_over_the_others_failure() {
+        let row = |number: u64, head: &str| -> crate::github::pr::PrInfo {
+            serde_json::from_value(serde_json::json!({
+                "number": number, "url": format!("u{number}"), "title": "t",
+                "baseRefName": "main", "headRefName": head, "isDraft": false,
+                "state": "OPEN", "isCrossRepository": false,
+            }))
+            .unwrap()
+        };
+        let heads = || vec!["new".to_string(), "old".to_string()];
+        let numbers = |r: AppResult<Vec<crate::github::pr::PrInfo>>| {
+            r.map(|rows| rows.iter().map(|p| p.number).collect::<Vec<_>>())
+        };
+        // Only the old name has the request.
+        let only_old = prs_for_heads(heads(), |name| async move {
+            Ok(if name == "old" {
+                vec![row(7, "old")]
+            } else {
+                Vec::new()
+            })
+        })
+        .await;
+        assert_eq!(numbers(only_old).unwrap(), [7]);
+        // The new name's read fails; the old name's row still comes back.
+        let new_fails = prs_for_heads(heads(), |name| async move {
+            if name == "new" {
+                Err(AppError::Gh("boom".into()))
+            } else {
+                Ok(vec![row(7, "old")])
+            }
+        })
+        .await;
+        assert_eq!(numbers(new_fails).unwrap(), [7]);
+        // No rows anywhere and one failure: the failure, never "none open".
+        let failed = prs_for_heads(heads(), |name| async move {
+            if name == "old" {
+                Err(AppError::Gh("boom".into()))
+            } else {
+                Ok(Vec::new())
+            }
+        })
+        .await;
+        assert!(matches!(failed, Err(AppError::Gh(m)) if m == "boom"));
+        let none = prs_for_heads(heads(), |_| async { Ok(Vec::new()) }).await;
+        assert!(none.unwrap().is_empty());
+        // Both names are asked, in order.
+        let asked = std::sync::Mutex::new(Vec::new());
+        let _ = prs_for_heads(heads(), |name| {
+            asked.lock().unwrap().push(name);
+            async { Ok(Vec::new()) }
+        })
+        .await;
+        assert_eq!(*asked.lock().unwrap(), ["new", "old"]);
+    }
+
+    /// github.com reads without a stored login (an env token signs gh in there); any other
+    /// host needs one.
+    #[test]
+    fn the_lookup_reads_github_com_without_a_stored_login() {
+        assert_eq!(lookup_host(None, "github.com"), Some("github.com"));
+        assert_eq!(
+            lookup_host(Some("GitHub.com"), "github.com"),
+            Some("GitHub.com")
+        );
+        assert_eq!(lookup_host(Some("ghe.test"), "ghe.test"), Some("ghe.test"));
+        assert_eq!(lookup_host(None, "ghe.test"), None);
+        assert_eq!(lookup_host(None, "github.com.evil.test"), None);
+        assert_eq!(lookup_host(None, ""), None);
+    }
+
+    /// A gh that isn't installed, met at the repository read, is `GhNotFound` on both
+    /// scopes of the answer.
+    #[test]
+    fn a_missing_gh_is_gh_not_found_on_both_scopes() {
+        let (repository, parent) = failed_read_scopes(AppError::GhNotFound);
+        let RemoteBranchPulls::Checked {
+            items, unchecked, ..
+        } = fold_remote_branch_pulls("github", repository, parent)
+        else {
+            panic!("a folded read is checked");
+        };
+        assert!(items.is_empty());
+        let scopes: Vec<PullScope> = unchecked
+            .iter()
+            .map(|u| {
+                assert!(matches!(u.error, AppError::GhNotFound), "{:?}", u.error);
+                u.scope
+            })
+            .collect();
+        assert_eq!(scopes, [PullScope::Repository, PullScope::Parent]);
+    }
+
+    /// The repository scope keeps only requests headed on the branch exactly from this
+    /// repository: a fork's same-named head and another head are dropped.
+    #[test]
+    fn repository_scope_rows_drop_forks_and_other_heads() {
+        let row = |number: u64, head: &str, cross: bool| -> crate::github::pr::PrInfo {
+            serde_json::from_value(serde_json::json!({
+                "number": number, "url": format!("u{number}"), "title": format!("t{number}"),
+                "baseRefName": "main", "headRefName": head, "isDraft": number == 4,
+                "state": "OPEN", "isCrossRepository": cross,
+            }))
+            .unwrap()
+        };
+        let rows = vec![
+            row(1, "feat", false),
+            row(2, "feat", true),
+            row(3, "Feat", false),
+            row(4, "feat", false),
+            row(5, "feat/x", false),
+        ];
+        assert_eq!(
+            repository_scope_rows(rows, "feat", "o/r"),
+            vec![
+                RemoteBranchPull {
+                    number: 1,
+                    title: "t1".into(),
+                    url: "u1".into(),
+                    is_draft: false,
+                    scope: PullScope::Repository,
+                    repo: "o/r".into(),
+                },
+                RemoteBranchPull {
+                    number: 4,
+                    title: "t4".into(),
+                    url: "u4".into(),
+                    is_draft: true,
+                    scope: PullScope::Repository,
+                    repo: "o/r".into(),
+                },
+            ]
+        );
+    }
+
+    /// The wire shape the TS mirror (`types/remote-rename.ts`) reads, key for key.
+    #[test]
+    fn remote_branch_pulls_wire_shape() {
+        let v = serde_json::to_value(RemoteBranchPulls::NoForge).unwrap();
+        assert_eq!(v, serde_json::json!({"status": "noForge"}));
+        let v = serde_json::to_value(RemoteBranchPulls::Unidentified {
+            host: "github-work".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"status": "unidentified", "host": "github-work"})
+        );
+        let mut draft = pull(9, PullScope::Parent);
+        draft.is_draft = true;
+        let v = serde_json::to_value(RemoteBranchPulls::Checked {
+            provider: "gitlab",
+            items: vec![draft],
+            unchecked: vec![UncheckedScope {
+                scope: PullScope::Repository,
+                error: AppError::Command("x".into()),
+            }],
+        })
+        .unwrap();
+        let keys = |o: &serde_json::Value| {
+            let mut k: Vec<String> = o.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys(&v), ["items", "provider", "status", "unchecked"]);
+        assert_eq!(v["status"], "checked");
+        assert_eq!(v["provider"], "gitlab");
+        let item = &v["items"][0];
+        assert_eq!(
+            keys(item),
+            ["isDraft", "number", "repo", "scope", "title", "url"]
+        );
+        assert!(item.get("is_draft").is_none());
+        assert_eq!(item["isDraft"], true);
+        assert_eq!(item["scope"], "parent");
+        assert_eq!(item["number"], 9);
+        let unchecked = &v["unchecked"][0];
+        assert_eq!(keys(unchecked), ["error", "scope"]);
+        assert_eq!(unchecked["scope"], "repository");
+        assert_eq!(unchecked["error"]["kind"], "command");
+    }
+
+    /// The command's own refusals and the hostless remotes answer before any forge is
+    /// asked: a `file://` origin and a path remote are no forge.
+    #[tokio::test]
+    async fn a_hostless_remote_is_no_forge_without_any_forge_read() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-forge-remote-pulls-")
+            .tempdir()
+            .unwrap();
+        let p = dir.path();
+        keep_local_git(p, &["init", "-q", "-b", "main"]);
+        let bare = p.join("x.git").to_string_lossy().replace('\\', "/");
+        let file_url = format!("file:///{}", bare.trim_start_matches('/'));
+        keep_local_git(p, &["remote", "add", "origin", &file_url]);
+        keep_local_git(p, &["remote", "add", "local", &bare]);
+        let repo = p.to_string_lossy().into_owned();
+        for remote in ["origin", "local"] {
+            assert!(
+                matches!(
+                    open_prs_on_remote_branch(&repo, remote, "feat").await,
+                    Ok(RemoteBranchPulls::NoForge)
+                ),
+                "{remote}"
+            );
+        }
+        assert!(matches!(
+            open_prs_on_remote_branch(&repo, "origin", "-feat").await,
+            Err(AppError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            open_prs_on_remote_branch(&repo, "-x", "feat").await,
+            Err(AppError::InvalidArgument(_))
+        ));
+        assert!(open_prs_on_remote_branch(&repo, "nosuch", "feat")
+            .await
+            .is_err());
+    }
+
+    /// The lookup reads the remote's URL uncached: a `set-url` made after a cached read
+    /// is the URL it answers for. Network-free: a non-origin gitlab.com remote makes no
+    /// forge call.
+    #[tokio::test]
+    async fn the_lookup_reads_the_remote_url_uncached() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-forge-remote-pulls-")
+            .tempdir()
+            .unwrap();
+        let p = dir.path();
+        keep_local_git(p, &["init", "-q", "-b", "main"]);
+        keep_local_git(p, &["remote", "add", "fork", "../x.git"]);
+        let repo = p.to_string_lossy().into_owned();
+        let cached = crate::git::remote::git_remote_url(repo.clone(), "fork".into())
+            .await
+            .unwrap();
+        assert_eq!(cached, "../x.git");
+        keep_local_git(
+            p,
+            &["remote", "set-url", "fork", "https://gitlab.com/o/r.git"],
+        );
+        let read = open_prs_on_remote_branch(&repo, "fork", "feat").await;
+        assert!(
+            matches!(
+                read,
+                Ok(RemoteBranchPulls::Checked {
+                    provider: "gitlab",
+                    ..
+                })
+            ),
+            "{read:?}"
+        );
+    }
+
+    /// The lookup re-seeds the cached URL it read, so origin's later cached reads (the
+    /// GitLab and Bitbucket arms' project and slug) answer for the same fresh URL.
+    /// Network-free: a path is no forge.
+    #[tokio::test]
+    async fn the_lookup_reseeds_the_cached_remote_url() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-forge-remote-pulls-")
+            .tempdir()
+            .unwrap();
+        let p = dir.path();
+        keep_local_git(p, &["init", "-q", "-b", "main"]);
+        keep_local_git(p, &["remote", "add", "origin", "../a.git"]);
+        let repo = p.to_string_lossy().into_owned();
+        let cached = crate::git::remote::git_remote_url(repo.clone(), "origin".into())
+            .await
+            .unwrap();
+        assert_eq!(cached, "../a.git");
+        keep_local_git(p, &["remote", "set-url", "origin", "../b.git"]);
+        let read = open_prs_on_remote_branch(&repo, "origin", "feat").await;
+        assert!(matches!(read, Ok(RemoteBranchPulls::NoForge)), "{read:?}");
+        let after = crate::git::remote::git_remote_url(repo.clone(), "origin".into())
+            .await
+            .unwrap();
+        assert_eq!(after, "../b.git");
+    }
+
+    /// A non-origin GitLab or Bitbucket remote answers both scopes unchecked with the
+    /// origin-only error. Their canonical hosts skip the glab host read and the gh login
+    /// probe, and the arm makes no forge call, so nothing leaves the machine.
+    #[tokio::test]
+    async fn a_non_origin_gitlab_or_bitbucket_remote_is_origin_only() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-forge-remote-pulls-")
+            .tempdir()
+            .unwrap();
+        let p = dir.path();
+        keep_local_git(p, &["init", "-q", "-b", "main"]);
+        keep_local_git(p, &["remote", "add", "fork", "https://gitlab.com/o/r.git"]);
+        keep_local_git(p, &["remote", "add", "bb", "https://bitbucket.org/o/r.git"]);
+        let repo = p.to_string_lossy().into_owned();
+        for (remote, provider, noun) in [
+            ("fork", "gitlab", "merge requests"),
+            ("bb", "bitbucket", "pull requests"),
+        ] {
+            match open_prs_on_remote_branch(&repo, remote, "feat").await {
+                Ok(RemoteBranchPulls::Checked {
+                    provider: got,
+                    items,
+                    unchecked,
+                }) => {
+                    assert_eq!(got, provider);
+                    assert!(items.is_empty(), "{remote}");
+                    let want = format!("GitDesktop looks up {noun} on origin only.");
+                    let scopes: Vec<PullScope> = unchecked
+                        .iter()
+                        .map(|u| {
+                            assert!(
+                                matches!(&u.error, AppError::Command(m) if *m == want),
+                                "{remote}: {:?}",
+                                u.error
+                            );
+                            u.scope
+                        })
+                        .collect();
+                    assert_eq!(scopes, [PullScope::Repository, PullScope::Parent]);
+                }
+                other => panic!("{remote}: expected checked, got {other:?}"),
+            }
+        }
+    }
+
+    /// The repository publish holds HEAD's branch from before its refusal until the
+    /// provider call returns, so a rename or delete of it is `Busy` meanwhile: sampled
+    /// before the provider call and again after it returned.
+    #[tokio::test]
+    async fn the_repository_publish_holds_its_branch_through_the_provider_call() {
+        let (_dir, repo) = keep_local_hostless_origin_repo();
+        let busy = std::sync::Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let hook: publish_hook::Hook = {
+            let (repo, busy) = (repo.clone(), busy.clone());
+            std::sync::Arc::new(move || {
+                let (repo, busy) = (repo.clone(), busy.clone());
+                Box::pin(async move {
+                    let held = crate::git::branches::refuse_while_publishing(&repo, "feat/x").await;
+                    busy.lock().unwrap().push(matches!(
+                        held,
+                        Err(AppError::Busy { ref holder }) if holder == "a repository publish"
+                    ));
+                })
+            })
+        };
+        let result = publish_hook::PUBLISH_HELD_HOOK
+            .scope(hook, publish_with_empty_name(&repo))
+            .await;
+        is_local_refusal(result, "a repository name is required", "after the hook");
+        assert_eq!(
+            *busy.lock().unwrap(),
+            [true, true],
+            "the branch must be held before the provider call and until it returns"
+        );
+        crate::git::branches::refuse_while_publishing(&repo, "feat/x")
+            .await
+            .expect("the hold is released once the publish returns");
+    }
+
+    /// Each write kind's line 1 is the approved sentence, word for word; line 2 names the
+    /// CLI and the seconds; nothing reads as a bare git timeout.
+    #[test]
+    fn a_timed_out_write_says_it_may_have_landed() {
+        let rows = [
+            (
+                LandedWrite::Created("issue"),
+                "{host} didn't answer in time, so the issue may still have been created. Check for it before trying again.",
+            ),
+            (
+                LandedWrite::CreatedAfterPush("pull request"),
+                "{host} didn't answer in time. The branch was pushed, and the pull request may still have been created. Check for it before trying again.",
+            ),
+            (
+                LandedWrite::CreatedAfterPush("merge request"),
+                "{host} didn't answer in time. The branch was pushed, and the merge request may still have been created. Check for it before trying again.",
+            ),
+            (
+                LandedWrite::Posted,
+                "{host} didn't answer in time, so your comment may still have been posted. Check the conversation before posting again.",
+            ),
+            (
+                LandedWrite::Saved("issue"),
+                "{host} didn't answer in time, so your changes may still have been saved. Check the issue before saving again.",
+            ),
+            (
+                LandedWrite::Saved("pull request"),
+                "{host} didn't answer in time, so your changes may still have been saved. Check the pull request before saving again.",
+            ),
+            (
+                LandedWrite::Saved("merge request"),
+                "{host} didn't answer in time, so your changes may still have been saved. Check the merge request before saving again.",
+            ),
+        ];
+        for host in ["GitHub", "GitLab"] {
+            for (write, line1) in rows {
+                let AppError::WriteTimedOut(message) = write_timed_out(host, write, 150) else {
+                    panic!("{write:?}: not a WriteTimedOut");
+                };
+                let lines: Vec<&str> = message.split('\n').collect();
+                assert_eq!(lines.len(), 2, "{host} {write:?}");
+                assert_eq!(lines[0], line1.replace("{host}", host), "{write:?}");
+                assert_eq!(lines[1], format!("{host} CLI timed out after 150s."));
+                assert!(!lines[0].starts_with("git operation timed out"));
+            }
+        }
+    }
+
+    /// Only a Timeout is rewritten; every other error passes through as it was.
+    #[test]
+    fn timed_out_write_maps_only_a_timeout() {
+        let write = LandedWrite::Saved("issue");
+        assert_eq!(
+            timed_out_write(AppError::Timeout(120), "GitLab", write).to_string(),
+            write_timed_out("GitLab", write, 120).to_string()
+        );
+        assert!(matches!(
+            timed_out_write(AppError::Timeout(120), "GitLab", write),
+            AppError::WriteTimedOut(_)
+        ));
+        for e in [
+            AppError::Gh("x".to_string()),
+            AppError::Glab("x".to_string()),
+            AppError::GhNotFound,
+        ] {
+            let before = format!("{e:?}");
+            assert_eq!(format!("{:?}", timed_out_write(e, "GitHub", write)), before);
+        }
+    }
+
+    /// The generic sentence under every host, and an HTTP write's twin keeping the
+    /// transport's own text on line 2.
+    #[test]
+    fn a_changed_write_and_a_request_share_the_landed_lead() {
+        let generic = "{host} didn't answer in time, so your change may still have gone through. Check before trying again.";
+        for host in ["GitHub", "GitLab", "Bitbucket", "Jira"] {
+            let line1 = generic.replace("{host}", host);
+            assert_eq!(
+                write_timed_out(host, LandedWrite::Changed, 30).to_string(),
+                format!("{line1}\n{host} CLI timed out after 30s.")
+            );
+            let detail = format!("{host} request failed: error sending request: request timed out");
+            for (write, lead) in [
+                (LandedWrite::Changed, line1.clone()),
+                (
+                    LandedWrite::Created("worklog"),
+                    format!("{host} didn't answer in time, so the worklog may still have been created. Check for it before trying again."),
+                ),
+            ] {
+                let e = request_timed_out(host, write, &detail);
+                assert!(matches!(e, AppError::WriteTimedOut(_)), "{e:?}");
+                assert_eq!(e.to_string(), format!("{lead}\n{detail}"));
+            }
+        }
+    }
+
+    /// A helper's generic hedge takes its caller's noun with line 2 kept, byte-equal to the
+    /// caller building it itself; `Changed` never re-leads, and a one-line hedge can't panic.
+    #[test]
+    fn timed_out_write_re_leads_a_helper_hedge() {
+        let helper = write_timed_out("GitHub", LandedWrite::Changed, 150);
+        let saved = LandedWrite::Saved("issue");
+        assert_eq!(
+            format!("{:?}", timed_out_write(helper, "GitHub", saved)),
+            format!("{:?}", write_timed_out("GitHub", saved, 150))
+        );
+        let nouned = write_timed_out("GitHub", saved, 150);
+        let before = format!("{nouned:?}");
+        assert_eq!(
+            format!(
+                "{:?}",
+                timed_out_write(nouned, "GitHub", LandedWrite::Changed)
+            ),
+            before
+        );
+        let bare = AppError::WriteTimedOut("x".into());
+        assert_eq!(
+            timed_out_write(bare, "Bitbucket", LandedWrite::Created("repository")).to_string(),
+            "Bitbucket didn't answer in time, so the repository may still have been created. Check for it before trying again."
+        );
+    }
+
+    #[test]
+    fn error_detail_drops_only_the_invalid_argument_lead() {
+        assert_eq!(
+            error_detail(AppError::InvalidArgument("image-1.png is gone".into())),
+            "image-1.png is gone"
+        );
+        for e in [
+            AppError::Bitbucket("Bitbucket API error (400): x".into()),
+            AppError::Timeout(120),
+            AppError::Git {
+                code: 128,
+                stderr: "fatal: x".into(),
+            },
+        ] {
+            let display = e.to_string();
+            assert_eq!(error_detail(e), display);
+        }
+    }
+
+    /// The may-already-exist sentence, filled the way the builder must fill it.
+    fn unreadable_sentence(host: &str, noun: &str, after_push: bool) -> String {
+        let lead = if after_push {
+            "The branch was pushed. "
+        } else {
+            ""
+        };
+        format!(
+            "{lead}{host} accepted the request but its reply couldn't be read, so the {noun} may already exist. Check before creating it again."
+        )
+    }
+
+    /// Each forge's sentence rides that forge's own variant and kind, on one line.
+    #[test]
+    fn created_reply_unreadable_rides_each_forge_kind() {
+        let forges = [
+            (Provider::GitHub, "GitHub", "gh"),
+            (Provider::GitLab, "GitLab", "glab"),
+            (Provider::Bitbucket, "Bitbucket", "bitbucket"),
+        ];
+        for (provider, host, kind) in forges {
+            for after_push in [false, true] {
+                let e = created_reply_unreadable(provider, "pull request", after_push);
+                let want = unreadable_sentence(host, "pull request", after_push);
+                let variant_ok = match (&e, provider) {
+                    (AppError::Gh(m), Provider::GitHub)
+                    | (AppError::Glab(m), Provider::GitLab)
+                    | (AppError::Bitbucket(m), Provider::Bitbucket) => m == &want,
+                    _ => false,
+                };
+                assert!(variant_ok, "{provider:?} {after_push}: {e:?}");
+                assert!(!want.contains('\n'));
+                assert_eq!(
+                    serde_json::to_value(&e).unwrap(),
+                    serde_json::json!({ "kind": kind, "message": want }),
+                );
+            }
+        }
+    }
+
+    /// Jira's sentence is the same template with host Jira and no push lead, kind `jira`.
+    #[test]
+    fn jira_reply_unreadable_is_the_template_under_kind_jira() {
+        for noun in ["issue", "comment", "worklog"] {
+            let e = jira_reply_unreadable(noun);
+            assert_eq!(
+                serde_json::to_value(&e).unwrap(),
+                serde_json::json!({
+                    "kind": "jira",
+                    "message": unreadable_sentence("Jira", noun, false),
+                }),
+            );
+        }
+    }
+
+    /// An edit's sentence is one line on the shared lead, under the kind its host's wrap gives.
+    #[test]
+    fn saved_reply_unreadable_rides_the_hosts_kind() {
+        type Wrap = fn(String) -> AppError;
+        let hosts = [
+            ("GitLab", AppError::Glab as Wrap, "glab"),
+            ("Bitbucket", AppError::Bitbucket, "bitbucket"),
+            ("Jira", AppError::Jira, "jira"),
+        ];
+        for (host, wrap, kind) in hosts {
+            let want = format!(
+                "{host} accepted the request but its reply couldn't be read, so the change may already be saved. Check before trying again."
+            );
+            assert!(!want.contains('\n'));
+            assert!(want.starts_with(&format!("{host}{UNREAD_REPLY_LEAD}")));
+            assert_eq!(
+                serde_json::to_value(saved_reply_unreadable(host, wrap)).unwrap(),
+                serde_json::json!({ "kind": kind, "message": want }),
+            );
+        }
+    }
+
+    /// A one-line error reads as it did before the split; a further line follows the
+    /// closing parenthesis. Both forges whose compound wraps embed through it are covered.
+    #[test]
+    fn paren_parts_keeps_a_one_line_error_as_it_was() {
+        type Wrap = fn(String) -> AppError;
+        for wrap in [AppError::Bitbucket as Wrap, AppError::Glab] {
+            let one = wrap("API error (500): boom".into());
+            let (first, rest) = paren_parts(&one);
+            assert_eq!(
+                format!("retrying. ({first}){rest}"),
+                format!("retrying. ({one})")
+            );
+            let two = wrap("didn't answer in time.\nrequest timed out".into());
+            let text = two.to_string();
+            let (line1, line2) = text.split_once('\n').unwrap();
+            let (first, rest) = paren_parts(&two);
+            assert_eq!(
+                format!("retrying. ({first}){rest}"),
+                format!("retrying. ({line1})\n{line2}")
+            );
+        }
+    }
+
+    /// Only a timed-out write has a cause, and only the first non-empty line after its hedge.
+    #[test]
+    fn timed_out_cause_is_the_first_non_empty_line_after_the_hedge() {
+        let cli = write_timed_out("GitLab", LandedWrite::Changed, 150);
+        assert_eq!(
+            timed_out_cause(&cli),
+            Some("GitLab CLI timed out after 150s.")
+        );
+        // A recovery paragraph appended after the cause line stays out of it.
+        let paragraphs =
+            AppError::WriteTimedOut(format!("{cli}\n\nRun the upload again.\nThen check."));
+        assert_eq!(
+            timed_out_cause(&paragraphs),
+            Some("GitLab CLI timed out after 150s.")
+        );
+        assert_eq!(
+            timed_out_cause(&AppError::WriteTimedOut("hedge\n\n  cause  \n".into())),
+            Some("cause")
+        );
+        for one_line in ["hedge only", "hedge only\n  ", "hedge only\n\n \n"] {
+            assert_eq!(
+                timed_out_cause(&AppError::WriteTimedOut(one_line.into())),
+                None
+            );
+        }
+        let other = AppError::Glab("didn't answer in time.\nrequest timed out".into());
+        assert_eq!(timed_out_cause(&other), None);
+        assert_eq!(timed_out_cause(&AppError::Timeout(150)), None);
+    }
+
+    /// Empty and JSON replies are values; any other non-empty reply is the hedge.
+    #[test]
+    fn created_reply_splits_three_ways() {
+        let hedge = unreadable_sentence("GitLab", "issue", false);
+        let full = r#"{"iid":12,"web_url":"https://gitlab.com/g/p/-/merge_requests/12"}"#;
+        let values: [(&str, serde_json::Value); 8] = [
+            ("", serde_json::Value::Null),
+            ("   \r\n\t ", serde_json::Value::Null),
+            ("null", serde_json::Value::Null),
+            ("[]", serde_json::json!([])),
+            ("\"created\"", serde_json::json!("created")),
+            ("{}", serde_json::json!({})),
+            ("7", serde_json::json!(7)),
+            (full, serde_json::from_str(full).unwrap()),
+        ];
+        for (reply, want) in &values {
+            let got = created_reply(reply, Provider::GitLab, "issue", false);
+            assert_eq!(got.ok().as_ref(), Some(want), "{reply:?}");
+        }
+        let hedged = [
+            "{\"iid\":12,\"web_url\":\"https://gitlab.com/g/p/-/merge_",
+            "<!DOCTYPE html><html><head><title>Sign in</title></head><body><form method=\"post\"></form></body></html>",
+            "<html><body>502 Bad Gateway</body></html>",
+            "warning: token expires soon\n{\"iid\":12}",
+        ];
+        for reply in hedged {
+            let got = created_reply(reply, Provider::GitLab, "issue", false);
+            assert_eq!(
+                got.map_err(|e| e.to_string()),
+                Err(hedge.clone()),
+                "{reply:?}"
+            );
+            // Control: the tolerant rule this replaces reads every hedge row as created.
+            let lenient: serde_json::Value = serde_json::from_str(reply).unwrap_or_default();
+            assert_eq!(lenient, serde_json::Value::Null, "{reply:?}");
+        }
+        // Control: a bare parse errs on the empty rows, so the empty arm is needed.
+        assert!(serde_json::from_str::<serde_json::Value>("").is_err());
+        assert!(serde_json::from_str::<serde_json::Value>("   \r\n\t ").is_err());
+        // The error carries the caller's provider, noun and lead.
+        let html = hedged[2];
+        for (provider, host, noun, after_push) in [
+            (Provider::GitHub, "GitHub", "discussion", false),
+            (Provider::Bitbucket, "Bitbucket", "pull request", true),
+        ] {
+            let got = created_reply(html, provider, noun, after_push).map_err(|e| e.to_string());
+            assert_eq!(got, Err(unreadable_sentence(host, noun, after_push)));
+        }
+    }
+
+    fn mm(title: &str, body: &str) -> MergeMessage {
+        MergeMessage {
+            title: title.into(),
+            body: body.into(),
+        }
+    }
+
+    fn invalid(r: AppResult<impl std::fmt::Debug>) -> String {
+        match r {
+            Err(AppError::InvalidArgument(t)) => t,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_merge_message_refuses_each_shape_with_its_sentence() {
+        let v1 = "The commit title can't be empty.";
+        let v2 = "The commit title must be a single line, and the message can't contain a NUL character.";
+        for title in ["", "   "] {
+            assert_eq!(invalid(validate_merge_message(&mm(title, "b"))), v1);
+        }
+        for m in [
+            mm("a\nb", ""),
+            mm("a\rb", ""),
+            mm("a\0b", ""),
+            mm("a", "b\0c"),
+        ] {
+            assert_eq!(invalid(validate_merge_message(&m)), v2, "{m:?}");
+        }
+        assert!(validate_merge_message(&mm(&"x".repeat(1024), "")).is_ok());
+        let long = invalid(validate_merge_message(&mm(&"é".repeat(1025), "")));
+        assert_eq!(
+            long,
+            "The commit title is too long (1025 characters; the limit is 1,024)."
+        );
+        assert!(validate_merge_message(&mm("t", "")).is_ok());
+    }
+
+    #[test]
+    fn merge_message_text_rules_round_trip() {
+        for (text, title, body) in [
+            ("t", "t", ""),
+            ("t\n\nb", "t", "b"),
+            ("t\r\n\r\nb\r\n", "t", "b"),
+            ("t\n\n\nb", "t", "b"),
+            ("t\n\nb\n\n  \n", "t", "b"),
+            (
+                "Merge branch 'feature/dark-mode' into 'main'\n\nAdd dark mode toggle\n\nCloses #1\n\nSee merge request theBGuy/gitdesktop-gitlab-demo!1",
+                "Merge branch 'feature/dark-mode' into 'main'",
+                "Add dark mode toggle\n\nCloses #1\n\nSee merge request theBGuy/gitdesktop-gitlab-demo!1",
+            ),
+        ] {
+            assert_eq!(split_merge_message(text), Some(mm(title, body)), "{text:?}");
+        }
+        assert_eq!(normalize_merge_body("\r\n\n\nb\r\nc \t\r\n"), "b\nc");
+        assert_eq!(merge_message_text(&mm("t", "")), "t");
+        assert_eq!(merge_message_text(&mm(" t ", "b")), "t\n\nb");
+        for m in [mm("t", ""), mm("t", "b"), mm("t", "b\n\nc")] {
+            assert_eq!(split_merge_message(&merge_message_text(&m)), Some(m));
+        }
+        assert_eq!(split_merge_message(""), None);
+        assert_eq!(split_merge_message("\n\nbody"), None);
+        assert_eq!(merge_message_text(&mm("t", " \n\t ")), "t");
+        // The trims use Rust's whitespace set, which the dialog mirrors: NEL (U+0085) is
+        // whitespace and trimmed, BOM (U+FEFF) is not and stays.
+        let nel = char::from(0x85u8);
+        let bom = char::from_u32(0xFEFF).unwrap();
+        let samples = [
+            (
+                format!("t{nel}\n\nb{nel}"),
+                "t".to_string(),
+                "b".to_string(),
+            ),
+            (
+                format!("t{bom}\n\nb{bom}"),
+                format!("t{bom}"),
+                format!("b{bom}"),
+            ),
+        ];
+        for (text, title, body) in samples {
+            assert_eq!(
+                split_merge_message(&text),
+                Some(mm(&title, &body)),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_commit_message_picks_each_forges_slot() {
+        let v4 =
+            "This merge method writes no commit of its own, so it can't take a commit message.";
+        let s = || Some(mm("s", ""));
+        let m = || Some(mm("m", ""));
+        let messages = |squash: Option<MergeMessage>, merge: Option<MergeMessage>| MergeMessages {
+            squash,
+            merge,
+        };
+        for (no_commit, none_name) in [
+            (&["rebase"][..], "rebase"),
+            (&["fast_forward"][..], "fast_forward"),
+        ] {
+            let pick =
+                |name: &str, sq, mg| single_commit_message(name, no_commit, messages(sq, mg));
+            assert_eq!(pick("squash", None, None).unwrap(), None);
+            assert_eq!(pick("squash", s(), None).unwrap(), s());
+            assert_eq!(invalid(pick("squash", None, m())), MERGE_SLOT_UNUSED);
+            assert_eq!(invalid(pick("squash", s(), m())), MERGE_SLOT_UNUSED);
+            assert_eq!(pick("merge", None, None).unwrap(), None);
+            assert_eq!(invalid(pick("merge", s(), None)), MERGE_SLOT_UNUSED);
+            assert_eq!(pick("merge", None, m()).unwrap(), m());
+            assert_eq!(invalid(pick("merge", s(), m())), MERGE_SLOT_UNUSED);
+            assert_eq!(pick(none_name, None, None).unwrap(), None);
+            assert_eq!(invalid(pick(none_name, s(), None)), v4);
+            assert_eq!(invalid(pick(none_name, None, m())), v4);
+            assert_eq!(invalid(pick(none_name, s(), m())), v4);
+        }
+    }
+
+    /// The shape checks run ahead of every forge arm's own checks, so an empty title on a
+    /// name no forge knows answers the empty-title refusal. A provider lookup moved ahead
+    /// of them would still refuse here, so the order is pinned on the source below.
+    #[tokio::test]
+    async fn forge_pr_merge_checks_message_shape_first() {
+        let r = forge_pr_merge(
+            "C:/nonexistent".into(),
+            1,
+            "octopus".into(),
+            false,
+            None,
+            None,
+            Some(mm("", "b")),
+            None,
+        )
+        .await;
+        assert_eq!(invalid(r.map(|_| ())), "The commit title can't be empty.");
+    }
+
+    /// Validation precedes provider detection, so an invalid message spawns nothing.
+    #[test]
+    fn forge_pr_merge_validates_before_detecting_the_provider() {
+        let body =
+            crate::github::repo_meta::tests::wiring_body(include_str!("mod.rs"), "forge_pr_merge");
+        let ordered = |b: &str| match (
+            b.find("validate_merge_message(m)?;"),
+            b.find("detect_non_github(&repo_path)"),
+        ) {
+            (Some(check), Some(detect)) => check < detect,
+            _ => false,
+        };
+        assert!(ordered(&body), "{body}");
+        let check = "    for m in [&squash_message, &merge_message]";
+        let at = body.find(check).unwrap();
+        let early = "    let found = detect_non_github(&repo_path).await;\n";
+        let moved = format!("{}{early}{}", &body[..at], &body[at..]);
+        assert!(!ordered(&moved));
+    }
+
+    /// Arming auto-merge runs the same shape checks ahead of its GitLab-only gate, whose
+    /// own refusal is the same error kind, so the sentence tells them apart.
+    #[tokio::test]
+    async fn forge_gl_mr_auto_merge_checks_message_shape_first() {
+        let r = forge_gl_mr_auto_merge(
+            "C:/nonexistent".into(),
+            1,
+            "squash".into(),
+            false,
+            None,
+            Some(mm("", "b")),
+            None,
+        )
+        .await;
+        assert_eq!(invalid(r), "The commit title can't be empty.");
+    }
+
+    /// A squash message on a merge is refused by the slot check, which only holds while
+    /// the command hands each message to its own slot.
+    #[tokio::test]
+    async fn forge_pr_merge_keeps_each_message_in_its_own_slot() {
+        let r = forge_pr_merge(
+            "C:/nonexistent".into(),
+            1,
+            "merge".into(),
+            false,
+            Some("3b04ca7".repeat(5) + "3b04c"),
+            None,
+            Some(mm("t", "")),
+            None,
+        )
+        .await;
+        assert_eq!(invalid(r.map(|_| ())), MERGE_SLOT_UNUSED);
+    }
+
+    const UNBOUND_PR: &str = "This edited message couldn't be tied to the pull request's current commits, so nothing was merged. Reload it and merge again.";
+    const UNBOUND_MR: &str = "This edited message couldn't be tied to the merge request's current commits, so nothing was merged. Reload it and merge again.";
+
+    #[test]
+    fn merge_head_refusal_binds_a_message_on_github_and_gitlab() {
+        let full = "3b04ca7".repeat(5) + "3b04c";
+        let sha256 = "a".repeat(64);
+        let not_hex = "g".repeat(40);
+        let shas = [
+            None,
+            Some(""),
+            Some("3b04ca7"),
+            Some(full.as_str()),
+            Some(sha256.as_str()),
+            Some(not_hex.as_str()),
+        ];
+        let slots = |squash: bool, merge: bool| MergeMessages {
+            squash: squash.then(|| mm("s", "")),
+            merge: merge.then(|| mm("m", "")),
+        };
+        for provider in [None, Some(Provider::GitLab), Some(Provider::Bitbucket)] {
+            for (squash, merge) in [(false, false), (true, false), (false, true), (true, true)] {
+                let messages = slots(squash, merge);
+                for sha in shas {
+                    let got = merge_head_refusal(provider, &messages, sha);
+                    let at = format!("{provider:?} {squash} {merge} {sha:?}");
+                    let has_message = squash || merge;
+                    let want = match provider {
+                        _ if !has_message => None,
+                        Some(Provider::Bitbucket) => None,
+                        Some(Provider::GitLab) if sha.is_some_and(|s| !s.is_empty()) => None,
+                        Some(Provider::GitLab) => Some(UNBOUND_MR),
+                        _ if sha == Some(full.as_str()) => None,
+                        _ => Some(UNBOUND_PR),
+                    };
+                    match want {
+                        None => assert!(got.is_ok(), "{at}: {got:?}"),
+                        Some(text) => assert_eq!(invalid(got), text, "{at}"),
+                    }
+                }
+            }
+        }
+        assert!(
+            merge_head_refusal(Some(Provider::GitLab), &slots(true, false), Some("3b04ca7"))
+                .is_ok()
+        );
+        assert_eq!(
+            invalid(merge_head_refusal(
+                None,
+                &slots(true, false),
+                Some("3b04ca7")
+            )),
+            UNBOUND_PR
+        );
+        // A GitLab head of whitespace binds nothing: refused with a message, and ignored
+        // without one on every provider.
+        for blank in ["   ", "\t\n"] {
+            for (squash, merge) in [(false, false), (true, false), (false, true), (true, true)] {
+                let messages = slots(squash, merge);
+                let got = merge_head_refusal(Some(Provider::GitLab), &messages, Some(blank));
+                let at = format!("{blank:?} {squash} {merge}");
+                if squash || merge {
+                    assert_eq!(invalid(got), UNBOUND_MR, "{at}");
+                } else {
+                    assert!(got.is_ok(), "{at}: {got:?}");
+                }
+            }
+            for provider in [None, Some(Provider::Bitbucket)] {
+                let got = merge_head_refusal(provider, &slots(false, false), Some(blank));
+                assert!(got.is_ok(), "{provider:?} {blank:?}: {got:?}");
+            }
+        }
+    }
+
+    /// "C:/nonexistent" detects as GitHub, so the refusal comes from the head check,
+    /// which runs before any call.
+    #[tokio::test]
+    async fn forge_pr_merge_refuses_an_unbound_message_before_any_call() {
+        for sha in [None, Some("3b04ca7".to_string())] {
+            let r = forge_pr_merge(
+                "C:/nonexistent".into(),
+                1,
+                "squash".into(),
+                false,
+                sha.clone(),
+                None,
+                Some(mm("t", "")),
+                None,
+            )
+            .await;
+            assert_eq!(invalid(r.map(|_| ())), UNBOUND_PR, "{sha:?}");
+        }
+    }
+
+    /// Without its head check the command would answer the GitLab-only gate's refusal.
+    #[tokio::test]
+    async fn forge_gl_mr_auto_merge_refuses_an_unbound_message() {
+        let r = forge_gl_mr_auto_merge(
+            "C:/nonexistent".into(),
+            1,
+            "squash".into(),
+            false,
+            None,
+            Some(mm("t", "")),
+            None,
+        )
+        .await;
+        assert_eq!(invalid(r), UNBOUND_MR);
+    }
+
+    /// The head check answers first; the rebase's own no-message refusal comes once a
+    /// head is given, still before any gh call.
+    #[tokio::test]
+    async fn forge_pr_merge_asks_for_the_head_before_the_no_message_refusal() {
+        let merge = |sha: Option<String>| {
+            forge_pr_merge(
+                "C:/nonexistent".into(),
+                1,
+                "rebase".into(),
+                false,
+                sha,
+                None,
+                None,
+                Some(mm("t", "")),
+            )
+        };
+        assert_eq!(invalid(merge(None).await.map(|_| ())), UNBOUND_PR);
+        assert_eq!(
+            invalid(merge(Some("3b04ca7".repeat(5) + "3b04c")).await.map(|_| ())),
+            "This merge method writes no commit of its own, so it can't take a commit message."
+        );
+    }
+
+    fn head_checked_before_every_arm(body: &str) -> bool {
+        let call = "merge_head_refusal(provider, &messages, sha.as_deref())?;";
+        let (Some(detect), Some(check)) = (body.find("detect_non_github("), body.find(call)) else {
+            return false;
+        };
+        detect < check
+            && ["gitlab::merge_mr(", "bitbucket::merge_pr(", "gh_pr_merge("]
+                .iter()
+                .all(|arm| body.find(arm).is_some_and(|at| check < at))
+    }
+
+    #[test]
+    fn forge_pr_merge_checks_the_head_before_every_arm() {
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = flat(&crate::github::repo_meta::tests::wiring_body(
+            include_str!("mod.rs"),
+            "forge_pr_merge",
+        ));
+        assert!(head_checked_before_every_arm(&body), "{body}");
+        let call = "merge_head_refusal(provider, &messages, sha.as_deref())?;";
+        let moved = format!("{} {call}", body.replacen(call, "", 1));
+        assert!(!head_checked_before_every_arm(&moved));
+        let unbound = body.replacen(call, "merge_head_refusal(provider, &messages, None)?;", 1);
+        assert_ne!(unbound, body);
+        assert!(!head_checked_before_every_arm(&unbound));
+    }
+
+    /// True when the GitHub arm reads its flag from `list_prs_page` and no GitHub list
+    /// read sits in an arm that also spells a literal `false`.
+    fn github_arm_reads_capped(body: &str) -> bool {
+        body.contains("_ => github::list_prs_page(")
+            && body.match_indices("github::list_prs").all(|(at, _)| {
+                let arm = &body[at..];
+                !arm[..arm.find("=>").unwrap_or(arm.len())].contains("false")
+            })
+    }
+
+    /// The GitHub arm takes its cap flag from the read, never a literal `false`.
+    #[test]
+    fn forge_pr_list_page_reports_github_capped() {
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = flat(&crate::github::repo_meta::tests::wiring_body(
+            include_str!("mod.rs"),
+            "forge_pr_list_page",
+        ));
+        let arm = "_ => github::list_prs_page(&repo_path, &state, limit, lens, filter).await?,";
+        assert!(body.contains(arm), "{body}");
+        assert!(github_arm_reads_capped(&body), "{body}");
+        let old = body.replacen(
+            arm,
+            "_ => ( github::list_prs(&repo_path, &state, limit, lens, filter).await?, false, ),",
+            1,
+        );
+        assert_ne!(old, body);
+        assert!(!github_arm_reads_capped(&old));
+        let dropped = body.replacen(
+            arm,
+            "_ => github::list_prs_page(&repo_path, &state, limit, lens, filter).await.map(|(rows, _)| (rows, false))?,",
+            1,
+        );
+        assert_ne!(dropped, body);
+        assert!(!github_arm_reads_capped(&dropped));
+    }
+
+    #[test]
+    fn auto_merge_command_keeps_each_message_in_its_own_slot() {
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = flat(&crate::github::repo_meta::tests::wiring_body(
+            include_str!("mod.rs"),
+            "forge_gl_mr_auto_merge",
+        ));
+        let slots = "MergeMessages { squash: squash_message, merge: merge_message, }";
+        assert!(body.contains(slots), "{body}");
+        let swapped = body.replacen(
+            slots,
+            "MergeMessages { squash: merge_message, merge: squash_message, }",
+            1,
+        );
+        assert!(!swapped.contains(slots));
+        // The arm receives that struct itself, not an empty or partial copy.
+        let handoff = "sha.as_deref(), &messages ) )";
+        assert!(body.contains(handoff), "{body}");
+        for to in [
+            "sha.as_deref(), &MergeMessages::default() ) )",
+            "sha.as_deref(), &MergeMessages { squash: messages.squash, merge: None } ) )",
+        ] {
+            assert!(!body.replacen(handoff, to, 1).contains(handoff), "{to}");
+        }
+    }
+
+    #[test]
+    fn merge_message_defaults_wire_shape_is_camel_case() {
+        let one = MergeMessageDefaults {
+            commits: vec![MergeMessageCommit {
+                kind: MergeCommitKind::Squash,
+                message: Some(mm("t", "b")),
+                exact: true,
+            }],
+            reason: None,
+            head_sha: Some("c3bcab13".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&one).unwrap(),
+            serde_json::json!({"commits":[{"kind":"squash","message":{"title":"t","body":"b"},"exact":true}],"reason":null,"headSha":"c3bcab13"})
+        );
+        let none = MergeMessageDefaults {
+            commits: Vec::new(),
+            reason: Some(NoMergeMessageReason::GitlabFastForward),
+            head_sha: None,
+        };
+        let text = serde_json::to_string(&none).unwrap();
+        assert_eq!(
+            text,
+            r#"{"commits":[],"reason":"gitlabFastForward","headSha":null}"#
+        );
+        let one_text = serde_json::to_string(&one).unwrap();
+        let ff = serde_json::to_string(&NoMergeMessageReason::FastForward).unwrap();
+        assert_eq!(ff, r#""fastForward""#);
+        assert!(!one_text.contains("head_sha") && !text.contains("head_sha"));
+        for snake in ["gitlab_fast_forward", "fast_forward"] {
+            assert!(!text.contains(snake) && !ff.contains(snake));
+        }
+        let merge = serde_json::to_string(&MergeCommitKind::Merge).unwrap();
+        assert_eq!(merge, r#""merge""#);
+        let parsed: MergeMessage = serde_json::from_str(r#"{"title":"t","body":""}"#).unwrap();
+        assert_eq!(parsed, mm("t", ""));
     }
 }

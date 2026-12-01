@@ -3,12 +3,15 @@ import { bumpNavVersion } from "@/features/sessions/navVersion";
 import { isWatchingAgentSurface } from "@/features/sessions/watching";
 import {
   type AgentKind,
+  appendTranscriptNote,
   appendTranscriptText,
   appendTranscriptTool,
   type ContextPack,
   cancelAgentSession,
   ensureTranscriptText,
   extractContextPack,
+  noticeEffect,
+  type ReviewEvent,
   runAgentSession,
   type TranscriptSegment,
 } from "@/lib/ai/agent";
@@ -26,6 +29,7 @@ import { norm } from "@/lib/repo-key";
 import { loadSettings } from "@/lib/settings/api";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { invoke } from "@/lib/tauri/invoke";
+import { toastError } from "@/lib/toast";
 import { loadPersistedResearch, savePersistedResearch } from "./persistence";
 
 /** Where a saved Research report is written, relative to the repo root: the app's committed
@@ -103,8 +107,8 @@ export interface ResearchRun {
   model: string;
   effort: string;
   depth: ResearchDepth;
-  /** The conversation's stable uuid: `--session-id` on turn 1, `--resume` after;
-   *  also the cancel key. */
+  /** The conversation's stable uuid: `--session-id` on turn 1, `--resume` after.
+   *  Every turn cancels by its own run id (its `TurnToken`), never this. */
   sessionId: string;
   /** The CLI's native resume id captured on turn 1; unset until then. */
   nativeSessionId: string | null;
@@ -120,10 +124,13 @@ export interface ResearchRun {
   currentPrompt?: string;
   generating: boolean;
   /** True while a "Turn into a Plan" handoff is running its one-shot distill turn
-   *  (resumes the conversation to synthesize a plan brief). Transient UI state only:
-   *  deliberately NOT persisted (see persistence.ts `toPersisted`), so a reload can
-   *  never resurrect a stuck flag on a run whose distill was interrupted. */
+   *  (resumes the conversation to synthesize a plan brief), and still true while a
+   *  stopped distill settles. Transient UI state only: deliberately NOT persisted (see
+   *  persistence.ts `toPersisted`), so a reload can never resurrect a stuck flag. */
   distilling?: boolean;
+  /** True from a Stop on the running distill until that distill's command settles,
+   *  when the raw report is handed off. Transient like `distilling`, never persisted. */
+  distillStopping?: boolean;
   /** The user stopped this run mid-turn (Stop). Idle but restartable; tells the
    *  canvas to offer Restart instead of treating partial output as a report. */
   stopped: boolean;
@@ -142,6 +149,17 @@ export interface ResearchRun {
   /** Repo-relative path of the saved report file once saved (null = unsaved). */
   reportPath: string | null;
   error: string | null;
+}
+
+/** Where a run's "Turn into a Plan" distill stands; "stopping" is a Stop waiting for
+ *  the distill's command to settle. The canvas and the sidebar both read this. */
+export type DistillPhase = "idle" | "distilling" | "stopping";
+
+export function distillPhase(
+  run: Pick<ResearchRun, "distilling" | "distillStopping">,
+): DistillPhase {
+  if (!run.distilling) return "idle";
+  return run.distillStopping ? "stopping" : "distilling";
 }
 
 interface ResearchState {
@@ -165,7 +183,8 @@ interface ResearchState {
   start: (args: ResearchGenerateArgs) => string;
   /** Send a free-form follow-up — resumes the conversation so the agent digs deeper. `depth`
    *  is the persona for this turn (switchable mid-session; a change re-injects it inline) and
-   *  `model` applies from this turn on. No-op if the run is missing, mid-turn, or blank. */
+   *  `model` applies from this turn on. No-op if the run is missing, mid-turn, distilling
+   *  (stopping included), or blank. */
   sendFollowUp: (
     id: string,
     message: string,
@@ -254,6 +273,55 @@ export function researchRunContextPack(run: ResearchRun): ContextPack {
   ]);
 }
 
+/** A turn's ownership token: its identity is the ownership check, its `runId` the
+ *  turn's own `agent_session` cancel id (backend cancel ids are single-use). */
+interface TurnToken {
+  readonly runId: string;
+}
+const newTurnToken = (): TurnToken => ({ runId: crypto.randomUUID() });
+
+/** A distill's own cancel id; kept apart from `TurnToken` so a distill never takes a
+ *  stopped turn's ownership. `cancelled` marks a Stop or Dismiss, so the distill hands
+ *  off raw even when its command still returns a terminal event. */
+interface DistillToken {
+  readonly runId: string;
+  cancelled: boolean;
+}
+
+/** A run's unsent follow-up: its text and any persona or model picked for it. */
+export interface ResearchFollowUpDraft {
+  text: string;
+  depth?: ResearchDepth;
+  model?: string;
+}
+
+/** Run id to its unsent follow-up. Outside the view so a draft outlives the composer's
+ *  unmount (the Plan handoff navigates away); never persisted, so a reload starts
+ *  empty. An empty text keeps the entry, since its picks may still be pending. */
+const followUpDrafts = new Map<string, ResearchFollowUpDraft>();
+
+/** The run's unsent follow-up, if it has one. */
+export const researchFollowUpDraft = (
+  runId: string,
+): ResearchFollowUpDraft | undefined => followUpDrafts.get(runId);
+
+/** Merges `patch` into the run's unsent follow-up. */
+export function setResearchFollowUpDraft(
+  runId: string,
+  patch: Partial<ResearchFollowUpDraft>,
+) {
+  followUpDrafts.set(runId, {
+    text: "",
+    ...followUpDrafts.get(runId),
+    ...patch,
+  });
+}
+
+/** Drops the run's unsent follow-up (sent, or the run dismissed). */
+export function clearResearchFollowUpDraft(runId: string) {
+  followUpDrafts.delete(runId);
+}
+
 /**
  * Read-only research surface: each run is a resumable web-enabled agent conversation (the
  * `agent_session` backend with `readOnly: true` + `web: true` — no worktree, runs in the live
@@ -263,6 +331,13 @@ export const useResearchStore = create<ResearchState>((set, get) => {
   /** The in-flight `hydrate()` attempt, so concurrent callers share one disk read
    *  (see `hydrate`). Lives in the factory closure, which runs exactly once. */
   let hydrating: Promise<void> | null = null;
+  /** Run id to the token of the turn that owns it, set when the turn is requested; only
+   *  the owner may start a process or write to the run. The token also carries the
+   *  turn's own cancel id. */
+  const turnOwners = new Map<string, TurnToken>();
+  /** Run id to its running distill's token (the distill's cancel id); never read by
+   *  turn code. */
+  const distillOwners = new Map<string, DistillToken>();
 
   /** Patch one run by id — touches only that run, so concurrent runs streaming
    *  at once never clobber each other. */
@@ -270,15 +345,19 @@ export const useResearchStore = create<ResearchState>((set, get) => {
     set({ runs: get().runs.map((r) => (r.id === id ? { ...r, ...p } : r)) });
 
   /** Stream one turn of run `id` (a web-enabled read-only session turn), then
-   *  parse the result into a report. `resume` continues the conversation. */
+   *  parse the result into a report. `resume` continues the conversation. A first
+   *  turn passes the token it minted at its request; other turns mint theirs here. */
   const runTurn = async (
     id: string,
     system: string,
     userPrompt: string,
     resume: boolean,
+    owner?: TurnToken,
   ) => {
     const run0 = get().runs.find((r) => r.id === id);
     if (!run0) return;
+    const token = owner ?? newTurnToken();
+    turnOwners.set(id, token);
     patch(id, {
       generating: true,
       text: "",
@@ -293,15 +372,32 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       stopped: false,
       error: null,
     });
-    // True once this turn's result is stale: the user stopped it (`stopped`), or a
-    // restart issued a fresh session id. Either way its (killed/partial) output must
-    // not overwrite the run — guards every terminal patch below.
+    // True once this turn's output must stop: a cancel stopped it, or a restart, a
+    // removal or a newer turn of the same run took the run from it.
     const superseded = () => {
       const cur = get().runs.find((r) => r.id === id);
-      return !cur || cur.sessionId !== run0.sessionId || cur.stopped;
+      return (
+        turnOwners.get(id) !== token ||
+        !cur ||
+        cur.sessionId !== run0.sessionId ||
+        cur.stopped
+      );
+    };
+    // A turn a newer turn, a restart or a removal replaced writes nothing at all. A
+    // cancelled turn keeps its token until a newer turn takes the run, so it may still
+    // arm and record its conversation id.
+    const replaced = () => {
+      const cur = get().runs.find((r) => r.id === id);
+      return (
+        turnOwners.get(id) !== token || !cur || cur.sessionId !== run0.sessionId
+      );
     };
     let finalText = "";
     let errored = false;
+    // Set by a reset/re-key notice: this run's next `nativeSession` replaces the
+    // stored id. Run-local on purpose: a failed reset turn must not leave it armed
+    // for the next run, and another run's notice must never arm this one.
+    let replaceArmed = false;
     // Announce a finished run (success OR failure), but stay quiet when the user is looking
     // at this run (focused + Agent tab + selected); another tab still gets it.
     const notifyDone = (failed: boolean) => {
@@ -339,6 +435,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         // Read-only: runs in the live repo, never a worktree, and can't write.
         worktreePath: run0.repoPath,
         sessionId: run0.sessionId,
+        runId: token.runId,
         resume,
         readOnly: true,
         // The web-enabled read-only profile — adds WebSearch/WebFetch, still no writes.
@@ -346,10 +443,24 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         isolation: "worktree",
         nativeSessionId: run0.nativeSessionId,
         onEvent: (ev) => {
+          if (replaced()) return;
           if (ev.kind === "nativeSession") {
+            // Capture once (turn 1, or the turn after a reset/re-key notice).
             const cur = get().runs.find((r) => r.id === id);
-            if (cur && !cur.nativeSessionId)
+            if (cur && (replaceArmed || !cur.nativeSessionId)) {
+              replaceArmed = false;
               patch(id, { nativeSessionId: ev.id });
+            }
+          } else if (ev.kind === "notice") {
+            const effect = noticeEffect(ev);
+            if (effect.replaceNativeSession) replaceArmed = true;
+            const cur = get().runs.find((r) => r.id === id);
+            if (effect.note && cur && !superseded())
+              patch(id, {
+                segments: appendTranscriptNote(cur.segments ?? [], effect.note),
+              });
+          } else if (superseded()) {
+            return;
           } else if (ev.kind === "delta") {
             finalText += ev.text;
             const cur = get().runs.find((r) => r.id === id);
@@ -373,7 +484,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
           } else if (ev.kind === "done") {
             // Prefer the terminal event's authoritative full text — except on an
             // errored Done, whose text is the failure reason and must not fold
-            // into the transcript (visible on the superseded path).
+            // into the transcript.
             if (!ev.isError && ev.text.length > finalText.length)
               finalText = ev.text;
             if (ev.costUsd != null) patch(id, { costUsd: ev.costUsd });
@@ -386,27 +497,22 @@ export const useResearchStore = create<ResearchState>((set, get) => {
             });
             if (ev.isError) {
               errored = true;
-              // Don't paint an error onto a run the user just stopped (or a turn a
-              // restart superseded) — a killed process may emit one on the way out.
-              if (!superseded())
-                patch(id, {
-                  // The terminal event's OWN text — never the delta accumulation,
-                  // whose narration could pass the error-shape net as the "reason".
-                  error: terminalErrorMessage(
-                    ev.text,
-                    "The research agent reported an error.",
-                  ),
-                });
+              patch(id, {
+                // The terminal event's OWN text — never the delta accumulation,
+                // whose narration could pass the error-shape net as the "reason".
+                error: terminalErrorMessage(
+                  ev.text,
+                  "The research agent reported an error.",
+                ),
+              });
             }
           } else if (ev.kind === "error") {
             errored = true;
             // Keep what a killed run wrote — a whole-message agent (codex) delivers it
             // only here, so adopt it when nothing streamed and fold it in exactly as the
             // done branch does. `errored` returns before `extractResearchReport` below,
-            // so a truncated report can still never become the saved report. Superseded-
-            // guarded like the error patch: a stopped or restarted run's dying event
-            // must not write into the transcript that replaced it.
-            if (!superseded() && ev.partialText?.trim() && !finalText) {
+            // so a truncated report can still never become the saved report.
+            if (ev.partialText?.trim() && !finalText) {
               finalText = ev.partialText;
               const cur = get().runs.find((r) => r.id === id);
               patch(id, {
@@ -414,7 +520,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
                 segments: ensureTranscriptText(cur?.segments ?? [], finalText),
               });
             }
-            if (!superseded()) patch(id, { error: ev.message });
+            patch(id, { error: ev.message });
           }
         },
       });
@@ -450,10 +556,18 @@ export const useResearchStore = create<ResearchState>((set, get) => {
    *  then stream it. */
   const runFirstTurn = async (id: string, args: ResearchGenerateArgs) => {
     const { repoPath, topic, depth } = args;
+    // Own the run before the awaited reads: whatever lands during them (Stop, Restart,
+    // Dismiss, a newer turn) must find this turn's token, re-checked below.
+    const token = newTurnToken();
+    turnOwners.set(id, token);
     const [repoInstructions, settings] = await Promise.all([
       readRepoInstructions(repoPath).catch(() => null),
       loadSettings().catch(() => null),
     ]);
+    // A setup that never started a process has no conversation id to record, so a Stop
+    // during the reads starts nothing, unlike a started turn's Stop.
+    const cur = get().runs.find((r) => r.id === id);
+    if (turnOwners.get(id) !== token || !cur || cur.stopped) return;
     const { system, prompt } = buildResearchPrompt({
       depth,
       topic,
@@ -461,7 +575,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
       repoInstructions,
       globalInstructions: settings?.globalInstructions ?? "",
     });
-    await runTurn(id, system, prompt, false);
+    await runTurn(id, system, prompt, false, token);
   };
 
   return {
@@ -602,26 +716,33 @@ export const useResearchStore = create<ResearchState>((set, get) => {
         run0.agent !== "claude"
       )
         return null;
-      patch(id, { distilling: true });
-      // Stale once the run is gone, its session was replaced (restart), it was
-      // stopped, or the distill flag was cleared (cancel) — mirrors runTurn's guard.
+      const token: DistillToken = {
+        runId: crypto.randomUUID(),
+        cancelled: false,
+      };
+      distillOwners.set(id, token);
+      patch(id, { distilling: true, distillStopping: false });
+      const owns = () => distillOwners.get(id) === token;
+      // Stale once this distill lost its token (Dismiss), was stopped (the cancelled
+      // mark), or the run is gone, restarted or stopped — mirrors runTurn's guard.
       const superseded = () => {
         const cur = get().runs.find((r) => r.id === id);
         return (
+          !owns() ||
+          token.cancelled ||
           !cur ||
           cur.sessionId !== run0.sessionId ||
-          cur.stopped ||
-          !cur.distilling
+          cur.stopped
         );
       };
       let finalText = "";
       let errored = false;
-      // Captured in `finally` BEFORE `distilling` is cleared: superseded() reads
-      // `cur.distilling`, so evaluating it after the clear would discard every successful
-      // distill (the raw fallback would mask it).
+      let result: ReviewEvent | null = null;
+      // Captured in `finally` BEFORE the token is released: superseded() reads
+      // ownership, so evaluating it after the release would discard every distill.
       let wasSuperseded = true;
       try {
-        await runAgentSession({
+        result = await runAgentSession({
           binPath: null,
           agent: run0.agent,
           model: run0.model,
@@ -631,6 +752,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
           userPrompt: buildResearchDistillPrompt(),
           worktreePath: run0.repoPath,
           sessionId: run0.sessionId,
+          runId: token.runId,
           resume: true,
           // Fork the resumed conversation to a throwaway session: the distill reads
           // the full research context but never appends to the original transcript,
@@ -650,8 +772,11 @@ export const useResearchStore = create<ResearchState>((set, get) => {
               // synthesized report — the terminal event's text is the authoritative answer.
               // Adopt it whenever present (deltas only for a degenerate empty terminal event).
               if (ev.text.trim()) finalText = ev.text;
-              // The distill IS the latest turn, so its cost is the run's latest cost.
-              if (ev.costUsd != null) patch(id, { costUsd: ev.costUsd });
+              // The distill IS the latest turn, so its cost is the run's latest cost; a
+              // distill stopped before this event has its cost dropped, like a stopped
+              // turn's.
+              if (ev.costUsd != null && !superseded())
+                patch(id, { costUsd: ev.costUsd });
               if (ev.isError) errored = true;
             } else if (ev.kind === "error") {
               // A killed distill's `partialText` is deliberately dropped: the errored
@@ -661,14 +786,21 @@ export const useResearchStore = create<ResearchState>((set, get) => {
           },
         });
       } catch {
-        // A killed/failed process (incl. cancel) — fall through to the null return.
+        // A failed invoke rejects (a cancel resolves null instead) — fall through to
+        // the null return.
         errored = true;
       } finally {
-        // Capture the verdict BEFORE clearing the flag (clearing it makes superseded() true).
+        // Capture the verdict BEFORE the owner releases its token (releasing it makes
+        // superseded() true); only the owner clears the flags.
         wasSuperseded = superseded();
-        if (!wasSuperseded) patch(id, { distilling: false });
+        if (owns()) {
+          distillOwners.delete(id);
+          if (get().runs.some((r) => r.id === id))
+            patch(id, { distilling: false, distillStopping: false });
+        }
       }
-      if (wasSuperseded || errored) return null;
+      // A null return is a cancel (from here or elsewhere): hand off raw.
+      if (wasSuperseded || errored || result === null) return null;
       // Defensively strip a leading fence / pre-heading narration (cleanReportText
       // returns the text unchanged when there's no heading — the brief has no H1).
       const brief = cleanReportText(finalText);
@@ -677,16 +809,31 @@ export const useResearchStore = create<ResearchState>((set, get) => {
 
     cancel: (id) => {
       const run = get().runs.find((r) => r.id === id);
-      // Cancel covers both a streaming turn and a running distill. Killing the
-      // session makes the in-flight runAgentSession error → distillPlanBrief
-      // resolves null → the handoff proceeds with the raw fallback.
+      // Cancel covers both a streaming turn and a running distill. A stopped distill
+      // keeps the run busy (`distillStopping`, normally under a second) until its
+      // command settles, however long that takes, then the handoff goes ahead with
+      // the raw report; a cancel IPC that fails gives the Stop back.
       if (run?.distilling) {
-        void cancelAgentSession(run.sessionId);
-        patch(id, { distilling: false });
+        const d = distillOwners.get(id);
+        if (!d) {
+          // A stuck flag no distill can settle: clear it.
+          patch(id, { distilling: false, distillStopping: false });
+          return;
+        }
+        d.cancelled = true;
+        if (!run.distillStopping) patch(id, { distillStopping: true });
+        cancelAgentSession(d.runId).catch((e) => {
+          // A Stop that never reached the backend gives the Stop back.
+          if (distillOwners.get(id) !== d) return;
+          d.cancelled = false;
+          patch(id, { distillStopping: false });
+          toastError(e);
+        });
         return;
       }
       if (!run?.generating) return;
-      void cancelAgentSession(run.sessionId);
+      const runId = turnOwners.get(id)?.runId;
+      if (runId) void cancelAgentSession(runId);
       // Settle to a clear stopped state right away; the in-flight turn sees
       // `stopped` when its killed process returns and bails without overwriting.
       patch(id, { generating: false, status: "", stopped: true });
@@ -695,6 +842,7 @@ export const useResearchStore = create<ResearchState>((set, get) => {
     restart: (id) => {
       const run = get().runs.find((r) => r.id === id);
       if (!run || run.generating || run.distilling) return;
+      turnOwners.delete(id);
       // Fresh conversation (the stopped one was killed): a new session id so a still-resolving
       // old turn is detected as stale and bails, then re-run turn 1 from the original topic +
       // persona (a mid-session persona switch doesn't carry into a restart).
@@ -720,7 +868,17 @@ export const useResearchStore = create<ResearchState>((set, get) => {
 
     remove: (id) => {
       const run = get().runs.find((r) => r.id === id);
-      if (run?.generating) void cancelAgentSession(run.sessionId);
+      const runId = turnOwners.get(id)?.runId;
+      if (run?.generating && runId) void cancelAgentSession(runId);
+      // Dismiss stops a distill too, distilling or stopping.
+      const d = distillOwners.get(id);
+      if (d) {
+        d.cancelled = true;
+        void cancelAgentSession(d.runId);
+      }
+      turnOwners.delete(id);
+      distillOwners.delete(id);
+      clearResearchFollowUpDraft(id);
       set({
         runs: get().runs.filter((r) => r.id !== id),
         activeResearchId:

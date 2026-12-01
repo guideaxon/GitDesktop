@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { useMutation } from "@/lib/started-mutation";
 import { COLD_START_NO_GH } from "@/lib/test-mode";
@@ -9,14 +9,26 @@ import type {
   ForgeStatus,
 } from "../types";
 import { MY_WORK_PAGES_KEY, MY_WORK_SOURCES_KEY } from "./forge-repos";
+import { outsideShiftChase } from "./projects";
 
-export function useGhAccounts() {
-  return useQuery({
+/** Shared by the hook and imperative reads (the checkout route's cache read and
+ *  its prefetch). gh is a local spawn, so the read runs whatever
+ *  `navigator.onLine` says rather than parking offline. */
+export function ghAccountsOptions() {
+  return queryOptions({
     queryKey: ["gh-accounts"] as const,
-    queryFn: api.ghAccounts,
+    queryFn: () => api.ghAccounts(),
     staleTime: 60_000,
     retry: false,
+    networkMode: "always",
+    // query-core defaults this off under "always"; a reconnect inside the
+    // staleTime still re-reads a sign-in status read while offline.
+    refetchOnReconnect: "always",
   });
+}
+
+export function useGhAccounts() {
+  return useQuery(ghAccountsOptions());
 }
 
 export function useSwitchAccount() {
@@ -26,10 +38,13 @@ export function useSwitchAccount() {
       api.ghSwitchAccount(args.host, args.login),
     // Local gh-config write — never park it offline.
     networkMode: "always",
-    // Deliberately app-wide (no key filter): the active account changes every
-    // gh-derived answer, and switches are rare enough that the collateral refetch
-    // beats the narrow-invalidation policy used elsewhere.
-    onSettled: () => queryClient.invalidateQueries(),
+    // Deliberately app-wide (no key filter beyond a board lens a date-shift chase
+    // holds): the active account changes every gh-derived answer, and switches are
+    // rare enough that the collateral refetch beats the narrow-invalidation policy.
+    // A changed login still resets that lens: the account-change reset
+    // (account-change.ts) is its own route and does not read the hold.
+    onSettled: () =>
+      queryClient.invalidateQueries({ predicate: outsideShiftChase }),
   });
 }
 
@@ -353,8 +368,9 @@ const FORGE_PROBE_REASONS: Record<ForgeProbe, (action: string) => string> = {
 };
 
 /** The held-control reason for a {@link forgeProbeState} answer. `action`
- *  completes "you can't … right now" and must stay provider-neutral: with no
- *  status, the provider is unknown. A caller checks this ahead of its setup and
+ *  completes "you can't … right now". With no status the provider is unknown, so
+ *  a provider's noun in `action` comes from the shown provider (`shownProvider`),
+ *  never from the status. A caller checks this ahead of its setup and
  *  connect arms, which would misdirect here. */
 export function forgeProbeReason(probe: ForgeProbe, action: string): string {
   return FORGE_PROBE_REASONS[probe](action);

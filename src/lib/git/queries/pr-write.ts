@@ -4,11 +4,17 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useCallback } from "react";
+import { createdNumberOf } from "@/lib/attachments/references";
 import { useMutation } from "@/lib/started-mutation";
 import { toastError } from "@/lib/toast";
 import * as api from "../api";
-import type { RemoteLens } from "../types";
-import { repoKeys } from "./core";
+import type { AttachmentRefs, PrDetails, RemoteLens } from "../types";
+import { invalidateRepoAfterWrite, repoKeys } from "./core";
+import {
+  type EditSaveArgs,
+  patchEditSave,
+  rollbackEditSave,
+} from "./edit-save-patch";
 import { useMutationCacheSnapshot, useRepoMutation } from "./internal";
 import { prChecksRecheck } from "./pr-actions";
 import {
@@ -17,20 +23,20 @@ import {
   pendingMutationEntries,
   prWriteKey,
 } from "./pr-writes";
+import { prDetailsOptions } from "./prs";
 import { recheckRunsAfterPush } from "./push-writes";
 
+type EditPrArgs = EditSaveArgs & {
+  /** Retarget the PR onto this base branch. Omit to leave the base alone —
+   *  a no-op retarget is still a forge write, and GitHub rejects one on a
+   *  stacked PR. */
+  base?: string;
+};
+
 export function useEditPr(repo: string, lens: RemoteLens) {
-  return useRepoMutation(
-    repo,
-    (args: {
-      number: number;
-      title: string;
-      body: string;
-      /** Retarget the PR onto this base branch. Omit to leave the base alone —
-       *  a no-op retarget is still a forge write, and GitHub rejects one on a
-       *  stacked PR. */
-      base?: string;
-    }) =>
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (args: EditPrArgs) =>
       api.forgePrEdit(
         repo,
         args.number,
@@ -38,8 +44,20 @@ export function useEditPr(repo: string, lens: RemoteLens) {
         args.body,
         lens,
         args.base,
+        args.attachments,
       ),
-  );
+    // The base is never patched: the item's re-read settles it.
+    onMutate: (args: EditPrArgs) =>
+      patchEditSave<PrDetails>(
+        queryClient,
+        prDetailsOptions(repo, args.number, lens).queryKey,
+        args,
+      ),
+    // No toast: the Edit dialog's catch arm reports every failed save.
+    onError: (e, _args, patch) =>
+      rollbackEditSave<PrDetails>(queryClient, patch, e),
+    onSettled: () => void invalidateRepoAfterWrite(queryClient, repo),
+  });
 }
 
 /** Stack a chain of open PRs (bottom→top) into a new stack. Takes the default
@@ -183,6 +201,8 @@ export function useCreatePr(repo: string) {
        *  its parent ("upstream" — GitHub fork only; the backend composes
        *  `owner:head` and rejects reviewers/labels/assignees on that path). */
       lens?: RemoteLens;
+      /** Staged images the body references, in first-occurrence order. */
+      attachments?: AttachmentRefs;
     }) =>
       api.forgePrCreate(
         repo,
@@ -195,6 +215,7 @@ export function useCreatePr(repo: string) {
         args.labels,
         args.assignees,
         args.lens ?? "origin",
+        args.attachments,
       ),
     {
       // Pinned: the call and its invalidation close over `repo`, and the dialog
@@ -203,13 +224,16 @@ export function useCreatePr(repo: string) {
       // already frozen in the vars.
       identity: ["create-pr", repo],
       // The new PR's number comes back from the forge; its lens is the one it
-      // opened against.
-      onSuccess: (pr, args) =>
+      // opened against. A number that couldn't be read names no PR, so the
+      // numberless form re-reads the lens's details and CI badges instead.
+      onSuccess: (pr, args) => {
+        const number = createdNumberOf(pr);
         recheckRunsAfterPush(
           queryClient,
           repo,
-          prChecksRecheck(repo, args.lens ?? "origin", pr.number),
-        ),
+          prChecksRecheck(repo, args.lens ?? "origin", number ?? undefined),
+        );
+      },
     },
   );
 }

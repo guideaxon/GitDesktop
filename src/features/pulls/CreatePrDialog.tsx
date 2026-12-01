@@ -20,6 +20,7 @@ import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -32,30 +33,61 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { LABELS_PICKER_COPY } from "@/features/conversations/LabelsPopover";
-import { emptyPickerCopy } from "@/features/conversations/remote-section-state";
+import {
+  emptyPickerCopy,
+  failedSinceLastSuccess,
+} from "@/features/conversations/remote-section-state";
 import { LabelChip } from "@/features/conversations/Thread";
 import {
   CREATE_PENDING_GENERATE_REASON,
   useFinishAndSurface,
 } from "@/features/conversations/useAiStream";
 import { AssigneesPopover } from "@/features/issues/IssueMetaPickers";
+import { keptLocalPrReason } from "@/features/repository/keep-local-copy";
 import { refuseWhilePublishing } from "@/features/repository/PublishPendingBanner";
 import { REVIEWER_NOTES_MARKER } from "@/lib/ai/notes-context";
 import { track } from "@/lib/analytics";
+import {
+  createdWarning,
+  type SkippedFollowup,
+} from "@/lib/attachments/comment-post";
+import { toastCreatedWarning } from "@/lib/attachments/created-warning";
+import {
+  ATTACHING_REASON,
+  createdNumberOf,
+  failedAttachmentsOf,
+  followupErrorOf,
+  uploadingReason,
+} from "@/lib/attachments/references";
+import {
+  beginAttachmentPost,
+  draftKeyFor,
+  endDraftAttachments,
+  settleAttachmentPost,
+} from "@/lib/attachments/store";
+import { useAttachmentSupport } from "@/lib/attachments/use-attachment-support";
+import {
+  useAttachmentOwner,
+  useDraftAttachments,
+} from "@/lib/attachments/use-draft-attachments";
 import { triggerAutomations } from "@/lib/automations/runner";
-import { presentError } from "@/lib/error-summary";
+import { mayHaveLanded, presentError } from "@/lib/error-summary";
 import { required, useAppForm } from "@/lib/form";
 import * as api from "@/lib/git/api";
+import { useForgeGhHost } from "@/lib/git/host";
 import {
   forgeFeatureReady,
-  useAddRemote,
   useBranchAhead,
+  useBranches,
   useCreatePr,
   useDefaultBranch,
   useForgeStatus,
   usePrsForBranch,
+  useRemoteBranches,
+  useRemotes,
   useRepoLabels,
   useRepoStatus,
+  useRepoWriteAccess,
 } from "@/lib/git/queries";
 import {
   type ForgeUserRef,
@@ -63,16 +95,22 @@ import {
   providerLabel,
   type RemoteLens,
 } from "@/lib/git/types";
-import { SUBMIT_HINT } from "@/lib/hotkeys/binding";
+import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
+import { fromOtherModal } from "@/lib/hotkeys/open-modal";
 import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
 import { useJiraLink } from "@/lib/jira/queries";
-import { notifyPrCreateFailed } from "@/lib/notifications/pr-create-failed";
+import {
+  notifyPrCreateFailed,
+  prCreateFailedSentence,
+} from "@/lib/notifications/pr-create-failed";
 import {
   ACT_PENDING_REASON,
   AI_DRAFT_PENDING_REASON,
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { withCrossNameGuidance } from "@/lib/pulls/cross-name-create";
+import { prRefForNoun } from "@/lib/pulls/pr-state";
 import {
   applyRepoLens,
   useLensGate,
@@ -110,7 +148,22 @@ import {
 import { useRetained } from "@/lib/use-retained";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
+import { AddUpstreamOfferCard, useAddUpstreamOffer } from "./AddUpstreamOffer";
 import { LinkedIssuesField } from "./LinkedIssuesField";
+import {
+  BRANCH_PLACEHOLDER,
+  COUNT_FAILED_COPY,
+  COUNTING_COPY,
+  defaultBaseFor,
+  defaultPrPair,
+  forgeStatusArm,
+  forgeUnchosenSide,
+  PARENT_FETCHING_COPY,
+  PARENT_RETRYING_REASON,
+  parentReadFailedCopy,
+  UNCHOSEN_COPY,
+  unchosenSide,
+} from "./pr-branch-defaults";
 import {
   type AiLabelProposal,
   applyAiProposal,
@@ -123,6 +176,7 @@ import {
 } from "./pr-label-selection";
 import { ReviewerNotesField } from "./ReviewerNotesField";
 import { ReviewersPopover } from "./ReviewersPopover";
+import { useLandStrandedFocus } from "./use-land-stranded-focus";
 import { useBranchPickerOptions } from "./useBranchPickerOptions";
 import { useGeneratePrDescription } from "./useGeneratePrDescription";
 import {
@@ -158,7 +212,7 @@ const LANE_HINT: {
   creating: (lane) =>
     `A ${lane.noun} for this branch is already being created.`,
   created: (lane) =>
-    `A ${lane.noun} for this branch was just created — #${lane.number}.`,
+    `A ${lane.noun} for this branch was just created — ${prRefForNoun(lane.noun, lane.number)}.`,
 };
 
 function laneHintFor(lane: PrCreate): string {
@@ -169,11 +223,11 @@ function laneHintFor(lane: PrCreate): string {
 
 /** The open PR a create into `base` would duplicate. The probe already keys on the
  *  head, so only the base and the lens rule remain: the origin path skips
- *  cross-repository rows for the same reason ComparePanel does — an origin-pinned
- *  probe can only reach them via a contributor's same-named fork branch — while on
- *  the upstream lens your own fork→parent duplicate IS cross-repository (that arm
- *  reports the flag false for every row today, so the qualifier guards the future). */
-function duplicateOf(
+ *  cross-repository rows, which an origin-pinned probe reaches only through a
+ *  contributor's same-named fork branch, while on the upstream lens your own
+ *  fork→parent duplicate IS cross-repository (that arm reports the flag false
+ *  for every row today, so the qualifier guards the future). */
+export function duplicateOf(
   prs: PrInfo[] | undefined,
   base: string,
   lens: RemoteLens,
@@ -184,20 +238,44 @@ function duplicateOf(
   );
 }
 
+/** Which panel hosts a dialog instance; both can be mounted at once. */
+export type CreatePrHost = "compare" | "pull-requests";
+
+/** An opener's fixed target and base, applied on every open (a kept draft
+ *  included, which keeps only its other fields). */
+export interface CreatePrPreset {
+  /** Seeds the "Create in" picker; inert while the lens gate is off. */
+  target: RemoteLens;
+  /** The BARE branch name seeded as the base. */
+  base: string;
+  /** The full remote-tracking ref the base's reads use, only while the dialog
+   *  is on `target` with `base` selected; leaving either restores that
+   *  target's own ref. */
+  baseRef?: string;
+}
+
 export function CreatePrDialog({
   repoPath,
   defaultBase,
   defaultHead,
+  preset,
   open,
   onOpenChange,
+  host,
 }: {
   repoPath: string;
   /** Seeds the base ("into") branch; defaults to the repo's default branch. */
   defaultBase?: string;
-  /** Seeds the head ("merge") branch; defaults to the current branch. */
+  /** Seeds the head ("merge") branch; defaults to the current branch,
+   *  unchosen on a detached HEAD, and on the own repository's default branch
+   *  when no base is handed in either. */
   defaultHead?: string;
+  preset?: CreatePrPreset;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** A new mount ends the staged images an earlier instance of this same host
+   *  left behind (its draft text went with it), never the other host's. */
+  host: CreatePrHost;
 }) {
   const status = useRepoStatus(repoPath);
   const defaultBranch = useDefaultBranch(repoPath);
@@ -210,54 +288,49 @@ export function CreatePrDialog({
   // ("origin"); hidden entirely otherwise. Default = parent, matching what gh's
   // implicit auto-resolution used to pick for the common contribution flow.
   const lensGate = useLensGate(repoPath);
+  // The gate a running create captured, null while none runs. The dialog shows
+  // it in place of the live gate, so an upstream added or removed meanwhile
+  // can't show a target the request isn't using. Only in the create's own repo:
+  // the mount outlives a repo switch, and another repo shows its own gate.
+  const [submittedGate, setSubmittedGate] = useState<{
+    repo: string;
+    gate: boolean;
+  } | null>(null);
+  const shownGate =
+    submittedGate?.repo === repoPath ? submittedGate.gate : lensGate;
   const [target, setTarget] = useState<RemoteLens>("upstream");
   // Resolved slugs label the two target buttons and the success toast; only
   // fetched while the picker is shown.
-  const forkSlug = useRemoteSlug(repoPath, "origin", lensGate && open);
-  const upstreamSlug = useRemoteSlug(repoPath, "upstream", lensGate && open);
-  const targetIsParent = lensGate && target === "upstream";
+  const forkSlug = useRemoteSlug(repoPath, "origin", shownGate && open);
+  const upstreamSlug = useRemoteSlug(repoPath, "upstream", shownGate && open);
+  const targetIsParent = shownGate && target === "upstream";
   // The effective lens for this create — always "origin" when the gate is off.
   const createLens: RemoteLens = targetIsParent ? "upstream" : "origin";
   const targetSlug = targetIsParent ? upstreamSlug : forkSlug;
+  // A preset's remote-tracking base, while the dialog is on the preset's target
+  // and that target is the EFFECTIVE one: offered there even when no local
+  // branch has its name, and kept by the reconcile. Selected, its ref drives the
+  // base's reads (`activeBaseRef`). It holds until the gate's reads settle,
+  // success or failure; a gate settled off drops it, so the fork reconcile
+  // reseeds and the base's reads never describe a target the create won't use.
+  // It reads the preset the dialog last APPLIED, not the prop: a reopen over
+  // this mount's running create skips the opener's preset, which must not
+  // retract the submitted base then or after that create fails.
+  const remotes = useRemotes(repoPath);
+  const gateAnswered = !forge.isPending && !remotes.isPending;
+  const [appliedPreset, setAppliedPreset] = useState(preset);
+  const presetBase =
+    appliedPreset?.baseRef !== undefined &&
+    target === appliedPreset.target &&
+    (createLens === appliedPreset.target || !gateAnswered)
+      ? { name: appliedPreset.base, ref: appliedPreset.baseRef }
+      : null;
 
-  // Fork without an `upstream` remote (plain `git clone`): the lens gate is off and
-  // the pinned origin path would silently open the PR on the fork. When the persisted
-  // fork provenance says this GitHub repo IS a fork with a known parent, offer to add
-  // the remote so the parent-target path returns.
+  // Fork without an `upstream` remote (plain `git clone`): offer to add it, so the
+  // parent-target path returns — the "Create in" picker then appears (default
+  // Parent, unless a preset names the target).
   const settings = useSettings();
-  const isGithub = forge.data?.provider === "github";
-  const forkRecord = settings.data?.recentRepos.find(
-    (r) => r.path === repoPath,
-  );
-  const forkParent = forkRecord?.forkParent ?? null;
-  // Only when: GitHub, the lens gate is OFF (no upstream remote), settings have
-  // loaded (no flash), the repo is a fork, AND the parent slug is known. A fork
-  // whose parent is unreadable renders nothing rather than a broken hint.
-  const canOfferUpstream =
-    isGithub &&
-    !lensGate &&
-    settings.isSuccess &&
-    forkRecord?.isFork === true &&
-    forkParent !== null;
-  const addRemote = useAddRemote(repoPath);
-  // Awaited rather than per-call callbacks: this dialog can close (Esc, ✕,
-  // backdrop) mid-write, and react-query drops those once the observer has no
-  // listeners. On success the broad invalidation refreshes remotes →
-  // `useLensGate` flips true → the "Create in" picker appears (default Parent).
-  async function addUpstreamRemote() {
-    if (!forkParent) return;
-    // Derive the host — on GitHub Enterprise `isGithub` still holds, and a
-    // hardcoded github.com would add a wrong-host remote that fails later.
-    const ghHost = forge.data?.host || "github.com";
-    try {
-      await addRemote.mutateAsync({
-        name: "upstream",
-        url: `https://${ghHost}/${forkParent}.git`,
-      });
-    } catch (e) {
-      toastError(e);
-    }
-  }
+  const upstreamOffer = useAddUpstreamOffer(repoPath);
 
   // Create-TIME reviewers stay Bitbucket-only: `forge_pr_create` rejects a reviewer
   // list for GitHub/GitLab. The `mrReviewers` capability covers all three but only
@@ -312,6 +385,8 @@ export function CreatePrDialog({
   const reviewersGroupId = useId();
   const assigneesGroupId = useId();
   const titleId = useId();
+  // Per instance: two hosts mount this dialog, each holding its own form.
+  const attachDraftKey = draftKeyFor("pr-create", useId());
   // Labels come from whichever repo the PR targets (parent's own labels when
   // creating upstream). The picker is hidden on the parent path anyway, but the
   // AI-description prompt still reads this list, so keep it lens-correct.
@@ -348,18 +423,23 @@ export function CreatePrDialog({
   // Counts drafts, not opens: bumped only where the seed actually resets the
   // form, so a reopen that skips the seed keeps the number its submit captured.
   const seedGenRef = useRef(0);
+  // Mirrors the failed-create latch this mount set for its own draft: set with
+  // it, cleared wherever this mount spends it. A reopen keeps that draft.
+  const createFailedRef = useRef(false);
 
   const currentName = status.data?.branch?.name ?? null;
+  // The picker's own list read (one shared query): the create catch asks it
+  // whether the head is checked out.
+  const branches = useBranches(repoPath);
   // Branch options with per-branch worktree chips; drops the app-internal
   // `gd/session/*` branches (submitting one would even PUSH it) and archived
   // branches, the same rules as BranchSwitcher. `keep` retains the seeded
   // defaults even if archived, so the head/base defaults stay selectable.
-  const { names, items, annotations } = useBranchPickerOptions(repoPath, open, [
-    currentName,
-    defaultHead,
-    defaultBase,
-    defaultBranch.data,
-  ]);
+  const { names, items, annotations, keptLocal } = useBranchPickerOptions(
+    repoPath,
+    open,
+    [currentName, defaultHead, defaultBase, defaultBranch.data],
+  );
 
   // Base options for the parent target: fetch `upstream` (like
   // useUpdateFromUpstream), then read the local upstream refs and the parent's
@@ -403,9 +483,32 @@ export function CreatePrDialog({
   const parentFetchError = parentBranches.data?.fetchError ?? null;
   const parentBase = parentBranches.data?.defaultBase || parentNames[0] || "";
 
-  const baseItems = targetIsParent ? parentItems : items;
-  const baseAnnotations = targetIsParent ? undefined : annotations;
+  const targetItems = targetIsParent ? parentItems : items;
+  const baseItems = presetBase
+    ? { ...targetItems, [presetBase.name]: presetBase.name }
+    : targetItems;
+  // The preset's row reads the remote ref, so a same-named local branch's
+  // worktree or archived chip there would describe a different branch.
+  const baseAnnotations = (() => {
+    if (targetIsParent) return undefined;
+    if (presetBase === null) return annotations;
+    const { [presetBase.name]: _local, ...rest } = annotations;
+    return rest;
+  })();
   const baseLoading = targetIsParent && parentBranches.isPending;
+  // A refetch puts a dataless errored read back to pending (error null), and
+  // the failed state holds through it, Retry's or not. Not while its automatic
+  // retry is paused on a hidden window: that reads as loading, Retry leaves.
+  const parentReadFailed =
+    targetIsParent &&
+    parentBranches.data === undefined &&
+    failedSinceLastSuccess(parentBranches);
+  const parentReadSummary = parentBranches.error
+    ? presentError(parentBranches.error).summary
+    : "";
+  const parentReadLine = parentBranches.isFetching
+    ? PARENT_FETCHING_COPY
+    : parentReadFailedCopy(parentReadSummary);
 
   const form = useAppForm({
     defaultValues: {
@@ -429,6 +532,7 @@ export function CreatePrDialog({
           : undefined,
     },
     onSubmit: async ({ value }) => {
+      setSubmittedGate({ repo: repoPath, gate: lensGate });
       // The push and create would park offline; the button holds on the same
       // verdict, and this refuses a submit that lands before it repaints.
       if (refuseWhileOffline()) return;
@@ -466,7 +570,7 @@ export function CreatePrDialog({
             : duplicateOf(recheck.data, value.base, createLens);
         if (duplicate) {
           toast.error(
-            `A ${prNoun} for this branch already exists — #${duplicate.number}.`,
+            `A ${prNoun} for this branch already exists — ${prRefForNoun(prNoun, duplicate.number)}.`,
             {
               description: duplicate.url,
               action: { label: "View", onClick: () => openUrl(duplicate.url) },
@@ -512,43 +616,77 @@ export function CreatePrDialog({
           canJiraMention && jiraChips.length > 0
             ? composeBodyWithJiraRefs(value.body, jiraChips)
             : composeBodyWithRefs(value.body, linkedIssues);
-        const { number, url } = await createPr.mutateAsync({
-          base: value.base,
-          // Head stays a bare LOCAL branch name either way: the backend pushes it
-          // to origin and composes the `owner:branch` head ref itself on the
-          // upstream path. Org-owned forks aren't supported by `gh pr create`
-          // ("Using an organization as the <user> is currently not supported",
-          // cli/cli#10093) — we don't pre-gate; gh's own error surfaces via
-          // toastError below.
-          head: value.head,
-          title: value.title.trim(),
-          body: finalBody,
-          draft: value.draft,
-          // Targets the fork ("origin") or its parent ("upstream"); the parent path
-          // rejects reviewers/labels/assignees backend-side, so those keys are
-          // omitted there.
-          lens: createLens,
-          // Bitbucket-only; omit the key otherwise (GitHub/GitLab byte-identical).
-          // An empty selection also omits it, preserving server-side default reviewers.
-          ...(canPickReviewers && reviewers.length > 0
-            ? { reviewers: reviewers.map((r) => r.id) }
-            : {}),
-          // GitHub/GitLab only; omit the key (and for empty selections) so the
-          // backend leaves create behavior untouched. The displayed chips, not
-          // the raw selection: a name the target doesn't carry fails the
-          // forge's whole post-create label edit.
-          ...(canPickLabels && selectedChips.length > 0
-            ? { labels: selectedChips.map((l) => l.name) }
-            : {}),
-          ...(canPickAssignees && assignees.length > 0
-            ? { assignees: assignees.map((a) => a.id) }
-            : {}),
-        });
+        // Begun after every early return, so a refusal leaves the chips as they were.
+        const ticket = beginAttachmentPost(attachDraftKey, finalBody, false);
+        let createdRef: Awaited<ReturnType<typeof createPr.mutateAsync>>;
+        try {
+          createdRef = await createPr.mutateAsync({
+            base: value.base,
+            // Head stays a bare LOCAL branch name either way: the backend pushes it
+            // to origin and composes the `owner:branch` head ref itself on the
+            // upstream path. Org-owned forks aren't supported by `gh pr create`
+            // ("Using an organization as the <user> is currently not supported",
+            // cli/cli#10093) — we don't pre-gate; gh's own error surfaces via
+            // toastError below.
+            head: value.head,
+            title: value.title.trim(),
+            body: finalBody,
+            draft: value.draft,
+            // Targets the fork ("origin") or its parent ("upstream"); the parent path
+            // rejects reviewers/labels/assignees backend-side, so those keys are
+            // omitted there.
+            lens: createLens,
+            // Bitbucket-only; omit the key otherwise (GitHub/GitLab byte-identical).
+            // An empty selection also omits it, preserving server-side default reviewers.
+            ...(canPickReviewers && reviewers.length > 0
+              ? { reviewers: reviewers.map((r) => r.id) }
+              : {}),
+            // GitHub/GitLab only; omit the key (and for empty selections) so the
+            // backend leaves create behavior untouched. The displayed chips, not
+            // the raw selection: a name the target doesn't carry fails the
+            // forge's whole post-create label edit.
+            ...(canPickLabels && selectedChips.length > 0
+              ? { labels: selectedChips.map((l) => l.name) }
+              : {}),
+            ...(canPickAssignees && assignees.length > 0
+              ? { assignees: assignees.map((a) => a.id) }
+              : {}),
+            ...(ticket ? { attachments: ticket.refs } : {}),
+          });
+        } catch (e) {
+          // Rust keeps every staged file on any Err, so the chips still hold.
+          if (ticket)
+            settleAttachmentPost(ticket, { posted: false, failed: [] });
+          throw e;
+        }
+        const { url } = createdRef;
+        // Null when the PR exists but its number couldn't be read: nothing below
+        // may print, link, watch for or comment on PR 0.
+        const number = createdNumberOf(createdRef);
+        const failedImages = failedAttachmentsOf(createdRef);
+        // The PR exists, so a failed labels/assignees step only warns.
+        const followupError = followupErrorOf(createdRef);
+        // Failed images can't follow the PR: the toast names the one image, or
+        // counts several, and the whole session goes with the draft. Without a
+        // ticket a reseed may already own the key, so only this submit's draft ends.
+        if (ticket)
+          settleAttachmentPost(ticket, {
+            posted: true,
+            failed: failedImages,
+            discardFailed: true,
+          });
+        else if (
+          draftRepoRef.current === repoPath &&
+          seedGenRef.current === submitGen
+        )
+          endDraftAttachments(attachDraftKey);
         outcome = "success";
-        created = { number, url };
-        // Flip here, arm in the `finally`: the lane outlives the forge's answer,
-        // so the strip needs the number now, while the steps below still run.
-        markPrCreated(repoPath, value.head, { number, url });
+        if (number !== null) {
+          created = { number, url };
+          // Flip here, arm in the `finally`: the lane outlives the forge's answer,
+          // so the strip needs the number now, while the steps below still run.
+          markPrCreated(repoPath, value.head, { number, url });
+        }
         const notes = value.notes.trim();
         track({
           name: "pull_request_created",
@@ -561,7 +699,8 @@ export function CreatePrDialog({
         // Reviewer notes are an AI-only surface (the field renders only when AI
         // is enabled), so the whole post + consume is gated on `aiEnabled` —
         // Hide-AI must post nothing and consume no deposit (no behavior change).
-        if (aiEnabled) {
+        // Without a number there is no PR to post on, so the notes stay deposited.
+        if (aiEnabled && number !== null) {
           // Post the author's reviewer notes as the FIRST comment, BEFORE the review
           // fires — the automated review reads the conversation, so ordering is the
           // whole point. `asBot: false` (the user's own content). Its own try/catch:
@@ -619,10 +758,36 @@ export function CreatePrDialog({
         const where = targetSlug
           ? ` in ${targetSlug}`
           : landedIn(repoPath).away;
-        toast.success(`Opened ${prNoun} #${number}${where}`, {
-          description: url,
-          action: { label: "View", onClick: () => openUrl(url) },
+        const view = url
+          ? { label: "View", url, onClick: () => openUrl(url) }
+          : undefined;
+        // Typed notes a missing number left unposted, named in the warning.
+        const skipped: SkippedFollowup[] =
+          aiEnabled && number === null && notes ? ["reviewer-notes"] : [];
+        const warning = createdWarning("pr", failedImages, followupError, {
+          skipped,
+          noun: prNoun,
         });
+        if (warning !== null)
+          toastCreatedWarning({
+            kind: "pr",
+            title: warning,
+            followupError,
+            // The warning's title has no `where`, so a settle elsewhere names
+            // the origin repo here.
+            description:
+              [originNoteFor(repoPath), url].filter(Boolean).join(" · ") ||
+              undefined,
+            view,
+          });
+        else
+          toast.success(
+            `Opened ${prNoun}${number === null ? "" : ` ${prRefForNoun(prNoun, number)}`}${where}`,
+            {
+              description: url || undefined,
+              action: view && { label: view.label, onClick: view.onClick },
+            },
+          );
         // Close only: under <Activity>, setRepoTab/selectPr here would defer the close and
         // unmount until the panel is next shown (hoist navigation to RepositoryView, like
         // CreateLocalPrDialog). `open` is one host state across repos, so stillHere() and
@@ -636,7 +801,7 @@ export function CreatePrDialog({
         // pr-open directly, and an EXTERNAL ready flip rides the catch-up poller's
         // 14-day window. Don't "fix" this by dropping the gate.
         const reviewDraftPrs = settings.data?.reviewDraftPrs ?? false;
-        if (!value.draft || reviewDraftPrs) {
+        if (number !== null && (!value.draft || reviewDraftPrs)) {
           triggerAutomations({
             kind: "pr-open",
             repoPath,
@@ -653,30 +818,46 @@ export function CreatePrDialog({
         }
       } catch (e) {
         // Name the branch when the CREATE is what failed: two creates can be
-        // stacked, and a bare forge error doesn't say which one died. A throw
-        // from a step after the PR exists keeps the bare toast — that PR was
-        // created, whatever followed it. Unconditional, guard or no guard: the
+        // stacked, and a bare forge error doesn't say which one died. No note when
+        // the write may have landed (the error says to check), nor for a throw
+        // from a step after the PR exists — that PR was created, whatever
+        // followed it. Unconditional, guard or no guard: the
         // failure happened, so a landing in another repo names the one it
         // belongs to rather than going unsaid.
         const awayRepo = landedIn(repoPath).live
           ? null
           : repoNameFromPath(repoPath);
+        // A renamed copy's refusal names the control this head's routing
+        // offers. Every toast form and the notification carry this one sentence.
+        const guided = withCrossNameGuidance(e, {
+          head: status.data?.branch,
+          branches: branches.data,
+          remoteNames: remotes.data,
+        });
         if (outcome === "error") {
-          toastErrorWithNote(
-            e,
-            awayRepo
-              ? `In ${awayRepo}, the ${prNoun} for ${value.head} wasn't created.`
-              : `The ${prNoun} for ${value.head} wasn't created.`,
-          );
+          if (mayHaveLanded(guided)) {
+            if (awayRepo) toastErrorWithNote(guided, `In ${awayRepo}`);
+            else toastError(guided);
+          } else {
+            // A failed push says so; the notification's title is the same
+            // sentence.
+            const sentence = prCreateFailedSentence(prNoun, value.head, guided);
+            toastErrorWithNote(
+              guided,
+              awayRepo
+                ? `In ${awayRepo}, ${sentence.charAt(0).toLowerCase()}${sentence.slice(1)}.`
+                : `${sentence}.`,
+            );
+          }
           // The toast fades in seconds; this outlives it for a user who moved on.
           notifyPrCreateFailed({
             repoPath,
             head: value.head,
             noun: prNoun,
-            error: e,
+            error: guided,
           });
-        } else if (awayRepo) toastErrorWithNote(e, `In ${awayRepo}`);
-        else toastError(e);
+        } else if (awayRepo) toastErrorWithNote(guided, `In ${awayRepo}`);
+        else toastError(guided);
       } finally {
         // The lane is also the duplicate-create admission guard, so the watcher
         // arms only once this flow's last step is done — armed at the forge's
@@ -693,6 +874,7 @@ export function CreatePrDialog({
           const draftAlive =
             draftRepoRef.current === repoPath &&
             form.state.values.head === value.head;
+          if (draftAlive) createFailedRef.current = true;
           settlePrCreate(
             repoPath,
             value.head,
@@ -706,6 +888,10 @@ export function CreatePrDialog({
             number: created.number,
             startedAt: claimedAt,
           });
+        } else if (created === null) {
+          // Created without a readable number: no row can ever match a hand-off,
+          // so the lane frees now ("success" also clears a stale failed latch).
+          settlePrCreate(repoPath, value.head, "success");
         }
       }
     },
@@ -720,8 +906,19 @@ export function CreatePrDialog({
   // initial focus, which defers to a focus already inside the popup. A close
   // drops a pending focus the input never took.
   const titleFocusPending = useRef(false);
+  // An unchosen picker takes the open's focus instead, by the same pending
+  // route: its wrapper's ref callback consumes the mark once, so a later
+  // re-attach (an `<Activity>` show) never pulls focus back to it.
+  const pickerFocusPending = useRef<"head" | "base" | null>(null);
+  const pickerNodes = useRef<Record<"head" | "base", HTMLDivElement | null>>({
+    head: null,
+    base: null,
+  });
   useEffect(() => {
-    if (!open) titleFocusPending.current = false;
+    if (!open) {
+      titleFocusPending.current = false;
+      pickerFocusPending.current = null;
+    }
   }, [open]);
   const focusTitleIfEmpty = () => {
     const input =
@@ -734,16 +931,51 @@ export function CreatePrDialog({
     titleFocusPending.current = false;
     node.querySelector("input")?.focus();
   };
+  const pickerTrigger = (node: HTMLDivElement | null) =>
+    node?.querySelector<HTMLElement>('[role="combobox"]') ?? null;
+  const focusPicker = (side: "head" | "base") => {
+    const trigger = pickerTrigger(pickerNodes.current[side]);
+    pickerFocusPending.current = trigger === null ? side : null;
+    trigger?.focus();
+  };
+  const attachPicker = (side: "head" | "base", node: HTMLDivElement | null) => {
+    pickerNodes.current[side] = node;
+    if (node === null || pickerFocusPending.current !== side) return;
+    pickerFocusPending.current = null;
+    pickerTrigger(node)?.focus();
+  };
+  const retryParentRead = () => {
+    if (parentBranches.isFetching) return;
+    void parentBranches.refetch();
+  };
+  const attachHeadPicker = (node: HTMLDivElement | null) =>
+    attachPicker("head", node);
+  const attachBasePicker = (node: HTMLDivElement | null) =>
+    attachPicker("base", node);
 
-  // Seed branches each time the dialog opens: head = current branch, base =
-  // the default branch (or, when you're already on it, the first other branch).
+  // Seed branches each time the dialog opens from `defaultPrPair`: a side it
+  // can't name stays unchosen and focused, except a Base the parent fills.
   // keepDefaultValues: otherwise the per-render options sync clobbers the
   // seeded values back to empty on an untouched form.
   const seedOnOpen = useEffectEvent(() => {
-    const h = defaultHead ?? currentName ?? names[0] ?? "";
+    // The target as it is now; nothing refills Merge if it turns parent later.
+    const parentTarget =
+      lensGate && (preset?.target ?? "upstream") === "upstream";
+    const seeded = defaultPrPair({
+      handedHead: defaultHead,
+      handedBase: preset?.base ?? defaultBase,
+      current: currentName,
+      defaultBranch: defaultBranch.data,
+      parentTarget,
+    });
+    const h = seeded.head;
     // What the form is holding, which is what the retire below is keyed on. On
     // a fresh mount the form holds its defaults, so this is just `h`.
     const retained = form.state.values.head || h;
+    const spendFailedLatch = (repo: string) => {
+      createFailedRef.current = false;
+      return consumeLastFailed(repo, retained);
+    };
     // A generation still streaming — or one that settled while the dialog was
     // closed — and a create still RUNNING in the background, or one that failed
     // while closed, all leave everything the user typed in form state, and this
@@ -764,8 +996,23 @@ export function CreatePrDialog({
         surface.shouldSkipSeed(generating) ||
         (draftRepoRef.current === repoPath &&
           (prCreatePhase(repoPath, retained) === "creating" ||
-            consumeLastFailed(repoPath, retained)))
+            spendFailedLatch(repoPath)))
       ) {
+        // A kept draft still takes the opener's target and base, which its
+        // label promised, as a fresh open seeds them; everything else stays the
+        // draft's. This mount's own running create keeps its pair: its identity
+        // controls are frozen. An opener with neither a preset nor a default
+        // base (the pull requests list) leaves the draft's pair alone.
+        if (!form.state.isSubmitting) {
+          setAppliedPreset(preset);
+          if (preset) {
+            setTarget(preset.target);
+            form.setFieldValue("base", preset.base);
+          } else if (defaultBase !== undefined) {
+            setTarget("upstream");
+            form.setFieldValue("base", defaultBase);
+          }
+        }
         focusTitleIfEmpty();
         return;
       }
@@ -776,7 +1023,7 @@ export function CreatePrDialog({
     // Compare tab's mount keeps its own waiting latch, which holds while its
     // head differs from this one; on a shared head the two are one key and this
     // spends it, as they always have.
-    consumeLastFailed(draftRepoRef.current ?? repoPath, retained);
+    spendFailedLatch(draftRepoRef.current ?? repoPath);
     seededRef.current = true;
     draftRepoRef.current = repoPath;
     seedGenRef.current += 1;
@@ -793,21 +1040,20 @@ export function CreatePrDialog({
     resetLinkedIssues([]);
     // Same for the Jira mention cluster (Bitbucket + linked project).
     resetJiraChips([]);
-    // Reset the target to the default (parent) every open, so a prior fork/parent
-    // choice doesn't leak into the next PR.
-    setTarget("upstream");
-    const fallbackBase =
-      defaultBranch.data && defaultBranch.data !== h
-        ? defaultBranch.data
-        : (names.find((n) => n !== h) ?? "");
+    // Reset the target to the default (parent, or the preset's) every open, so a
+    // prior fork/parent choice doesn't leak into the next PR.
+    setAppliedPreset(preset);
+    setTarget(preset?.target ?? "upstream");
+    endDraftAttachments(attachDraftKey);
     form.reset(
       {
         head: h,
         // Seed the LOCAL (fork) base first; the base-reconcile effect below
         // swaps in the parent's default branch when the parent target is active
         // (and its branches have loaded). A ComparePanel-seeded `defaultBase` is
-        // a local branch, so it only applies to the fork target.
-        base: defaultBase ?? fallbackBase,
+        // a local branch, so it only applies to the fork target; a preset's base
+        // is already its own target's.
+        base: seeded.base,
         title: "",
         body: "",
         // Seed each open from the setting so the draft default reflects the current
@@ -819,9 +1065,33 @@ export function CreatePrDialog({
       },
       { keepDefaultValues: true },
     );
-    focusTitleIfEmpty();
+    // On the parent target an empty Base is the reconcile's transient, filled
+    // once the parent's branches load, so only Merge takes focus there.
+    const side = unchosenSide(seeded.head, seeded.base);
+    if (side === "head" || (side === "base" && !parentTarget))
+      focusPicker(side);
+    else focusTitleIfEmpty();
   });
   useSeedOnOpen(open, seedOnOpen);
+
+  // A close whose draft the next open's seed will reset ends its staged images
+  // now. Each draft that seed keeps holds them: a generation running (it latches
+  // when it settles), a create in flight, or this mount's failed create. Edge
+  // only, so an `<Activity>` re-show's replay ends nothing.
+  const wasOpenRef = useRef(open);
+  const endDiscardedAttachments = useEffectEvent(() => {
+    if (generating || form.state.isSubmitting || createFailedRef.current)
+      return;
+    const head = form.state.values.head;
+    const repo = draftRepoRef.current ?? repoPath;
+    if (head !== "" && prCreatePhase(repo, head) === "creating") return;
+    endDraftAttachments(attachDraftKey);
+  });
+  useEffect(() => {
+    const closed = wasOpenRef.current && !open;
+    wasOpenRef.current = open;
+    if (closed) endDiscardedAttachments();
+  }, [open]);
 
   // Live head/base drive the "N commits" hint, AI generation, and submit gate.
   const head = useSelector(form.store, (s) => s.values.head);
@@ -831,6 +1101,42 @@ export function CreatePrDialog({
   const notes = useSelector(form.store, (s) => s.values.notes);
   const isSubmitting = useSelector(form.store, (s) => s.isSubmitting);
   const shownSubmitting = useRetained(isSubmitting, open);
+  const attachOwner = useAttachmentOwner("pr-create", true, host);
+  const createAccess = useRepoWriteAccess(repoPath, createLens, open);
+  const descHostedImages = hostedImagesFor(repoPath, useForgeGhHost(repoPath));
+  const attachGate = useAttachmentSupport({
+    forge: forge.data,
+    access: createAccess.data,
+    enabled: open,
+  });
+  const draftAttachments = useDraftAttachments({
+    draftKey: attachDraftKey,
+    owner: attachOwner,
+    gateReason: attachGate,
+    holdReason: null,
+    writeDraft: (_key, update) =>
+      form.setFieldValue("body", (prev) => update(prev)),
+  });
+  // Generate rewrites the body and a running create already sent it, so both
+  // hold Attach and chip Remove. The posting arm also covers a reopen over a
+  // create still uploading, where a stage would be dropped silently.
+  const descAttachments = draftAttachments.withHold(
+    (() => {
+      switch (true) {
+        case generating:
+          return AI_DRAFT_PENDING_REASON;
+        case draftAttachments.posting > 0:
+          return uploadingReason(draftAttachments.posting, "creating");
+        case shownSubmitting:
+          return ACT_PENDING_REASON;
+        default:
+          return null;
+      }
+    })(),
+  );
+  // Released with the retained flag: a successful create closes the dialog
+  // before form-core clears isSubmitting, and the fade keeps the submitted pair.
+  if (!shownSubmitting && submittedGate !== null) setSubmittedGate(null);
   // Why the identity controls freeze: they pick what the create targets, and the
   // push plus the forge call can run for minutes, so the picker reads as dead
   // without a reason. Null when idle, which is what re-enables the controls.
@@ -853,40 +1159,43 @@ export function CreatePrDialog({
   const laneHint = lane && !isSubmitting ? laneHintFor(lane) : null;
   const shownLaneHint = useRetained(laneHint, open);
 
-  // Fork-side fallback base, mirroring the seed logic (default branch, else first
-  // non-head) — reused when reconciling back from the parent target.
-  const forkFallbackBase = useEffectEvent(() => {
-    const h = form.state.values.head;
-    return defaultBranch.data && defaultBranch.data !== h
-      ? defaultBranch.data
-      : (names.find((n) => n !== h) ?? "");
-  });
+  // Fork-side base when reconciling back from the parent target: the seed's
+  // rule, so an unknown default leaves Base unchosen.
+  const forkFallbackBase = useEffectEvent(() =>
+    defaultBaseFor(form.state.values.head, defaultBranch.data),
+  );
+  // The preset's ref, exactly while its base is selected on its target.
+  const activeBaseRef =
+    presetBase !== null && base === presetBase.name ? presetBase.ref : null;
   // Reconcile the base when the target changes (or the parent's branches arrive):
   // re-seed ONLY when the current base isn't a valid option for the active target, so
   // a user-picked base survives a target toggle where it still fits — this never
-  // fights the user's own edit.
+  // fights the user's own edit. Held while submitting: the create already sent
+  // its base, which stays on screen until the submit settles.
   useEffect(() => {
-    if (!open) return;
+    if (!open || isSubmitting) return;
     if (targetIsParent) {
       // Wait for the parent refs before touching the base — otherwise we'd clear
       // it to "" mid-fetch and lose the seed.
       if (parentBranches.isPending) return;
-      if (!base || !parentNames.includes(base)) {
+      if (!base || (!parentNames.includes(base) && activeBaseRef === null)) {
         form.setFieldValue("base", parentBase);
       }
-    } else if (base && !names.includes(base)) {
+    } else if (base && !names.includes(base) && activeBaseRef === null) {
       // Back on the fork target: re-seed only when the current value (e.g. a
       // parent branch that isn't a local one) no longer fits.
       form.setFieldValue("base", defaultBase ?? forkFallbackBase());
     }
   }, [
     open,
+    isSubmitting,
     targetIsParent,
     parentBranches.isPending,
     parentBase,
     base,
     parentNames,
     names,
+    activeBaseRef,
     defaultBase,
     form,
   ]);
@@ -896,21 +1205,55 @@ export function CreatePrDialog({
   // the parent's branch; on the fork target both pickers offer only local branches.
   // While the parent fetch is in flight `base` is still the fork-seeded local name
   // and the upstream ref may not exist yet → yield null so the compare query stays
-  // idle rather than erroring.
-  const compareBaseRef = (() => {
+  // idle rather than erroring. A selected preset base reads its own ref instead.
+  // This is the base's IDENTITY ref, the one "same branch" compares.
+  const identityBaseRef = (() => {
     if (!base || (targetIsParent && parentBranches.isPending)) return null;
+    if (activeBaseRef !== null) return activeBaseRef;
     return targetIsParent
       ? `refs/remotes/upstream/${base}`
       : `refs/heads/${base}`;
   })();
   const compareHeadRef = head ? `refs/heads/${head}` : null;
-  const comparison = useBranchAhead(repoPath, compareBaseRef, compareHeadRef);
-  const ahead = comparison.data ?? [];
   // Full refs on both sides: a head equal to the parent's base name is still a
   // distinct ref (local branch vs. upstream's), so only identical refs are "same".
   const sameBranch =
-    compareBaseRef !== null && compareBaseRef === compareHeadRef;
+    identityBaseRef !== null && identityBaseRef === compareHeadRef;
+  // The ref the count, the commit list and the AI diff read. On the own target
+  // with no preset ref it is origin's copy of the base when the local
+  // remote-branch read lists one, since the forge opens the pull request
+  // against that; the local branch once the read answered without it or
+  // failed, and undecided (null) until then so nothing is counted against a
+  // guessed ref before the read answers.
+  const remoteBranches = useRemoteBranches(repoPath, open);
+  const countBaseRef = (() => {
+    if (identityBaseRef === null) return null;
+    if (activeBaseRef !== null || targetIsParent) return identityBaseRef;
+    if (remoteBranches.data) {
+      return remoteBranches.data.some(
+        (b) => b.remote === "origin" && b.name === base,
+      )
+        ? `refs/remotes/origin/${base}`
+        : identityBaseRef;
+    }
+    return remoteBranches.isError ? identityBaseRef : null;
+  })();
+  // Null on the same branch explicitly: the hook's own `base !== compare` gate
+  // no longer catches it once the count reads origin's ref.
+  const comparison = useBranchAhead(
+    repoPath,
+    sameBranch ? null : countBaseRef,
+    compareHeadRef,
+  );
+  const ahead = comparison.data ?? [];
   const nothingToMerge = sameBranch || ahead.length === 0;
+  // Status line only: the ref read or the count for this exact pair has no
+  // answer yet. Create stays held plainly through it by `nothingToMerge`.
+  const counting =
+    compareHeadRef !== null &&
+    identityBaseRef !== null &&
+    !sameBranch &&
+    (countBaseRef === null || comparison.isPending);
 
   // Duplicate probe: an open PR from this head against the chosen target already
   // exists. Probe with the target's lens ("upstream" composes owner:branch
@@ -929,27 +1272,62 @@ export function CreatePrDialog({
   // first result never holds submit, and the handler re-checks the head once
   // before claiming the lane when freshness has lapsed. The gate itself stays
   // zero-latency.
+  // Creating the PR pushes its head, which Keep local refuses; a local pull
+  // request (no push) stays the way out, so the head stays pickable.
+  const headKeptLocal = keptLocal.has(head);
+  // The side the user still has to choose, Merge first.
+  const unchosen = forgeUnchosenSide({
+    head,
+    base,
+    baseLoading,
+    readFailed: parentReadFailed,
+    targetIsParent,
+    parentBase,
+  });
+  // Holds Create and Generate apart from the count: an empty side has no pair,
+  // whatever the cache holds for the half-empty key.
+  const sideEmpty = head === "" || base === "";
+  // Nothing to pick from; a Base that survived the reconcile (a preset's ref)
+  // stays shown and usable.
+  const baseUnreadable = parentReadFailed && base === "";
   const submitBlocked =
+    headKeptLocal ||
+    unchosen !== null ||
+    sideEmpty ||
     generating ||
     nothingToMerge ||
     baseLoading ||
     isSubmitting ||
     creatingElsewhere ||
     Boolean(existingPr) ||
-    !!offlineHold;
+    !!offlineHold ||
+    draftAttachments.attaching;
   const shownSubmitBlocked = useRetained(submitBlocked, open);
-  // The running draft, the running create, and offline carry a reason, ranked
-  // running-first, so a flip between them never drops focus. The lane hint, the
-  // duplicate notice, nothing-to-merge and the base-branch load stay plain
-  // disables: each explains itself in the dialog.
+  // Holds no reason sentence outranks: each explains itself in the dialog.
+  const plainHold =
+    nothingToMerge || baseLoading || creatingElsewhere || Boolean(existingPr);
+  // A kept-local head, an unchosen side, the running draft, the running
+  // create, an image still attaching, and offline carry a reason, ranked in
+  // that order, so a flip between them never drops focus. The attaching reason
+  // shows only while no plain disable (the lane hint, the duplicate notice,
+  // nothing-to-merge, the base-branch load) is on, so its settle never takes
+  // the reason from a still-held button.
   const offlineSubmit = useDisabledReason({
     disabled: shownSubmitBlocked,
     reason: (() => {
       switch (true) {
+        case headKeptLocal:
+          return keptLocalPrReason(head);
+        case baseUnreadable:
+          return parentReadLine;
+        case unchosen !== null:
+          return UNCHOSEN_COPY[unchosen];
         case generating:
           return AI_DRAFT_PENDING_REASON;
         case shownSubmitting:
           return ACT_PENDING_REASON;
+        case draftAttachments.attaching && !plainHold:
+          return ATTACHING_REASON;
         default:
           return offlineHold;
       }
@@ -957,6 +1335,65 @@ export function CreatePrDialog({
     title: SUBMIT_HINT,
     describedBy: shownLaneHint ? creatingHintId : undefined,
   });
+  // The one line under the pickers, decided once: the render reads it, and so
+  // does which element carries Create's reason id.
+  const statusArm = forgeStatusArm({
+    parentReadFailed,
+    baseLoading,
+    fetchError: Boolean(parentFetchError),
+    unchosen,
+    sideEmpty,
+    sameBranch,
+    counting,
+    // A failed refresh over a loaded count keeps the count.
+    countFailed: comparison.isLoadingError,
+  });
+  // The unchosen line is Create's description while it is both the shown arm
+  // and the reason; the footer's copy then stays out, so it is announced once.
+  const unchosenAnnounced =
+    statusArm === "unchosen" &&
+    unchosen !== null &&
+    offlineSubmit.blockedReason === UNCHOSEN_COPY[unchosen];
+  // The same carrier for the failed parent read's line.
+  const readFailedAnnounced =
+    statusArm === "parentReadFailed" &&
+    offlineSubmit.blockedReason === parentReadLine;
+  // Generate's hold. The shared states reuse Create's sentences in Create's
+  // relative order; a running create comes first, with Generate's own
+  // sentence. Nothing to merge and an empty side the parent is about to fill
+  // stay plain disables the status line explains.
+  const generateHeld =
+    unchosen !== null || sideEmpty || nothingToMerge || shownSubmitting;
+  const generateReason = (() => {
+    switch (true) {
+      case shownSubmitting:
+        return CREATE_PENDING_GENERATE_REASON;
+      case baseUnreadable:
+        return parentReadLine;
+      case unchosen !== null:
+        return UNCHOSEN_COPY[unchosen];
+      default:
+        return undefined;
+    }
+  })();
+  // Any focused control that goes natively disabled hands focus to Title (the
+  // hook). The one body landing is a removed Retry: it leaves focus on body at
+  // this commit (Base UI moves it to the popup in a later microtask), so only
+  // on the failed line leaving, still on the parent with no create running,
+  // does Title take it; focus the user moved elsewhere stays there.
+  useLandStrandedFocus(titleId);
+  const landReadRecovered = useEffectEvent(() => {
+    if (!open || !targetIsParent || form.state.isSubmitting) return;
+    const active = document.activeElement;
+    if (active !== null && active !== document.body) return;
+    document.getElementById(titleId)?.focus();
+  });
+  const readFailedBefore = useRef(parentReadFailed);
+  useLayoutEffect(() => {
+    const left = readFailedBefore.current && !parentReadFailed;
+    readFailedBefore.current = parentReadFailed;
+    if (left) landReadRecovered();
+  }, [parentReadFailed]);
 
   // Linked-issue chip cluster — extraction seeding, AI union, candidate ranking and
   // the chip mutations live in the shared hook. Gated on a usable tracker AND the
@@ -1082,6 +1519,13 @@ export function CreatePrDialog({
         targetAcceptsLabels: runAcceptsLabels,
         stillCurrent: () => sameLabelTarget(runTarget, labelTargetRef.current),
       },
+      // Diffs the remote-tracking base the count reads (a preset's, origin's
+      // copy, or the parent's); the prompt still names the bare base.
+      {
+        baseDiffRef: countBaseRef?.startsWith("refs/remotes/")
+          ? countBaseRef
+          : undefined,
+      },
     ).then(
       (final) => {
         if (final) {
@@ -1106,7 +1550,13 @@ export function CreatePrDialog({
   // create holds it like the button: the draft it would revise has been sent.
   // The held look is retained through the close fade, so this gate adds `open`.
   const generateChord = useGenerateChord({
-    enabled: open && !generating && !nothingToMerge && !isSubmitting,
+    enabled:
+      open &&
+      !generating &&
+      unchosen === null &&
+      !sideEmpty &&
+      !nothingToMerge &&
+      !isSubmitting,
     run: aiEnabled ? runGenerate : undefined,
   });
   const generateHint = generateChord.hint;
@@ -1115,28 +1565,26 @@ export function CreatePrDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         className="flex max-h-[85vh] flex-col sm:max-w-2xl"
-        // mod+enter submits from anywhere in the dialog. Captured on DialogContent
-        // (the Popup), not the <form>: the X close button renders as a SIBLING of
-        // the form inside the Popup, so a chord pressed with focus on X would bypass
-        // a form-level handler and reach the global mod+enter action. ALWAYS swallow
-        // the chord here; submit only under the same gates as the SubmitButton
-        // (handleSubmit then enforces the field validators). The held look is
-        // retained through the close fade, so the live gates add `open`.
+        // mod+enter submits from anywhere in the dialog, the X close included:
+        // it's captured on DialogContent (the Popup), since the X renders as a
+        // sibling of the <form>. A nested modal's keys (the attachment
+        // lightbox), which React bubbles here across portals, are ignored.
+        // Submit only under the SubmitButton's gates (handleSubmit then enforces
+        // the field validators); the held look is retained through the close
+        // fade, so the live gates add `open`.
         onKeyDown={(e) => {
-          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          if (fromOtherModal(e.target, e.currentTarget)) return;
+          if (eventToBinding(e) === "mod+enter") {
             e.preventDefault();
             if (open && !submitBlocked) form.handleSubmit();
+            else if (open) draftAttachments.noteSubmitHeld();
             return;
           }
-          // The generate chord runs this dialog's own Generate while it's open.
-          // While that Generate exists the chord is swallowed whenever it may
-          // fire, enabled or not (the hook mirrors the global listener's own
-          // guards), so no commit message is written behind the dialog. With
-          // Hide-AI on there's no Generate here at all and the chord falls
-          // through instead — harmless, because the same flag leaves
-          // CommitBox's global handler DISABLED (the listener only ever runs an
-          // enabled one), and off the Changes tab CommitBox is unmounted and
-          // registers nothing.
+          // The generate chord runs this dialog's own Generate while it's open,
+          // swallowed whenever it may fire, enabled or not. With Hide-AI on
+          // there's no Generate here and the chord falls through to the
+          // listener, where the page-level generate-commit-message can't
+          // answer under an open dialog.
           generateChord.onKeyDown(e);
         }}
       >
@@ -1144,8 +1592,8 @@ export function CreatePrDialog({
           className="flex min-h-0 min-w-0 flex-col gap-4"
           onSubmit={(e) => {
             e.preventDefault();
-            if (!open || submitBlocked) return;
-            form.handleSubmit();
+            if (open && !submitBlocked) form.handleSubmit();
+            else if (open) draftAttachments.noteSubmitHeld();
           }}
         >
           <DialogHeader>
@@ -1162,7 +1610,7 @@ export function CreatePrDialog({
           <div className={cn(DIALOG_SCROLL, "min-h-0 flex-1 space-y-4")}>
             {/* Fork PR-create: choose the repo the PR opens against. Hidden unless
                 this is a GitHub fork with an upstream remote. Default = parent. */}
-            {lensGate && (
+            {shownGate && (
               <div className="space-y-1.5">
                 <Label id={createInGroupId}>Create in</Label>
                 <div
@@ -1208,36 +1656,21 @@ export function CreatePrDialog({
             )}
 
             {/* Fork without an `upstream` remote: offer to add it. Mutually exclusive
-                with the picker above (`canOfferUpstream` requires the gate OFF). */}
-            {canOfferUpstream && (
-              <div className="space-y-1.5 rounded-none bg-muted/40 p-2.5 ring-1 ring-foreground/10">
-                <p className="text-xs text-muted-foreground">
-                  This repository is a fork of{" "}
-                  <span className="font-mono text-foreground/80">
-                    {forkParent}
-                  </span>
-                  . Add an upstream remote to open pull requests against{" "}
-                  <span className="font-mono text-foreground/80">
-                    {forkParent}
-                  </span>
-                  .
-                </p>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  disabled={addRemote.isPending}
-                  onClick={() => void addUpstreamRemote()}
-                >
-                  {addRemote.isPending
-                    ? "Adding upstream remote…"
-                    : "Add upstream remote"}
-                </Button>
-              </div>
-            )}
+                with the picker above (`canOffer` requires the live gate OFF, the
+                picker the shown one ON). */}
+            {!shownGate &&
+              upstreamOffer.canOffer &&
+              upstreamOffer.forkParent !== null && (
+                <AddUpstreamOfferCard
+                  forkParent={upstreamOffer.forkParent}
+                  pending={upstreamOffer.pending}
+                  heldReason={identityLockReason}
+                  onAdd={() => void upstreamOffer.addUpstream()}
+                />
+              )}
 
             <div className="flex items-end gap-2">
-              <div className="min-w-0 flex-initial">
+              <div className="min-w-0 flex-initial" ref={attachHeadPicker}>
                 <form.AppField name="head">
                   {(field) => (
                     <field.SelectField
@@ -1247,6 +1680,7 @@ export function CreatePrDialog({
                       // Frozen while a submit runs — see the "Create in" picker.
                       disabled={shownSubmitting}
                       sizeToContent
+                      placeholder={BRANCH_PLACEHOLDER}
                     />
                   )}
                 </form.AppField>
@@ -1254,44 +1688,135 @@ export function CreatePrDialog({
               <span className="shrink-0 pb-2 text-xs text-muted-foreground">
                 into
               </span>
-              <div className="min-w-0 flex-initial">
+              <div className="min-w-0 flex-initial" ref={attachBasePicker}>
                 <form.AppField name="base">
                   {(field) => (
                     <field.SelectField
                       label="Base"
-                      items={baseLoading ? {} : baseItems}
+                      items={baseLoading || baseUnreadable ? {} : baseItems}
                       annotations={baseAnnotations}
-                      disabled={baseLoading}
+                      disabled={baseLoading || baseUnreadable}
                       sizeToContent
+                      placeholder={
+                        baseLoading || baseUnreadable
+                          ? undefined
+                          : BRANCH_PLACEHOLDER
+                      }
                     />
                   )}
                 </form.AppField>
               </div>
             </div>
+            {/* The select field has no warning slot, so the reason renders here
+                and is the submit's description; the footer's sr-only copy then
+                stays out, so the sentence is announced once. */}
+            {headKeptLocal && (
+              <p id={offlineSubmit.reasonId} className="text-xs text-warning">
+                {keptLocalPrReason(head)}
+              </p>
+            )}
             <div className="space-y-0.5">
               <p className="font-mono text-xs wrap-break-word text-foreground/80">
                 {head || "…"} <span className="text-muted-foreground">→</span>{" "}
                 {targetIsParent && base ? `upstream/${base}` : base || "…"}
               </p>
-              {baseLoading ? (
-                <p className="text-xs text-muted-foreground">
-                  Fetching upstream branches…
-                </p>
-              ) : parentFetchError ? (
-                // Fetch failed but local upstream refs (if any) still populate the
-                // picker — surface the error inline, keep the control usable.
-                <p className="text-xs text-warning">
-                  Couldn't fetch upstream: {parentFetchError}
-                </p>
-              ) : sameBranch ? (
-                <p className="text-xs text-warning">
-                  Pick two different branches.
-                </p>
-              ) : (
-                <p className="text-xs text-muted-foreground">
-                  {ahead.length} commit{ahead.length === 1 ? "" : "s"} to merge.
-                </p>
-              )}
+              {(() => {
+                switch (statusArm) {
+                  case "parentReadFailed":
+                  case "baseLoading": {
+                    // One tree for both arms, so the status region is already
+                    // mounted when the read's failure reaches it and only its
+                    // text changes; the count lines stay out of it. A refetch
+                    // holds Retry with a reason, so focus stays on it.
+                    const failed = statusArm === "parentReadFailed";
+                    return (
+                      <div className="flex items-center gap-2">
+                        <div role="status">
+                          <p
+                            id={
+                              readFailedAnnounced
+                                ? offlineSubmit.reasonId
+                                : undefined
+                            }
+                            className={cn(
+                              "text-xs",
+                              failed && !parentBranches.isFetching
+                                ? "text-warning"
+                                : "text-muted-foreground",
+                            )}
+                          >
+                            {failed ? parentReadLine : PARENT_FETCHING_COPY}
+                          </p>
+                        </div>
+                        {failed ? (
+                          <DisabledReasonButton
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            disabled={parentBranches.isFetching}
+                            reason={
+                              parentBranches.isFetching
+                                ? PARENT_RETRYING_REASON
+                                : null
+                            }
+                            onClick={retryParentRead}
+                          >
+                            Retry
+                          </DisabledReasonButton>
+                        ) : null}
+                      </div>
+                    );
+                  }
+                  case "fetchError":
+                    // Fetch failed but local upstream refs (if any) still
+                    // populate the picker: surface the error inline, keep the
+                    // control usable.
+                    return (
+                      <p className="text-xs text-warning">
+                        Couldn't fetch upstream: {parentFetchError}
+                      </p>
+                    );
+                  case "unchosen":
+                    // A prompt, not a problem: the count line's muted tone.
+                    return (
+                      <p
+                        id={
+                          unchosenAnnounced ? offlineSubmit.reasonId : undefined
+                        }
+                        className="text-xs text-muted-foreground"
+                      >
+                        {unchosen && UNCHOSEN_COPY[unchosen]}
+                      </p>
+                    );
+                  case "sameBranch":
+                    return (
+                      <p className="text-xs text-warning">
+                        Pick two different branches.
+                      </p>
+                    );
+                  case "counting":
+                    // Never "0 commits" before a count answered zero.
+                    return (
+                      <p className="text-xs text-muted-foreground">
+                        {COUNTING_COPY}
+                      </p>
+                    );
+                  case "countFailed":
+                    // Status only: `nothingToMerge` holds Create and Generate.
+                    return (
+                      <p className="text-xs text-muted-foreground">
+                        {COUNT_FAILED_COPY}
+                      </p>
+                    );
+                  default:
+                    return (
+                      <p className="text-xs text-muted-foreground">
+                        {ahead.length} commit{ahead.length === 1 ? "" : "s"} to
+                        merge.
+                      </p>
+                    );
+                }
+              })()}
               {targetIsParent && (
                 <p className="text-xs text-muted-foreground">
                   Labels and assignees can be added on{" "}
@@ -1312,7 +1837,7 @@ export function CreatePrDialog({
                 title={existingPr.title}
               >
                 <ArrowSquareOutIcon data-icon="inline-start" />
-                View {prNoun} #{existingPr.number}
+                View {prNoun} {prRefForNoun(prNoun, existingPr.number)}
                 {existingPr.isDraft ? " (draft)" : ""}
               </Button>
             )}
@@ -1464,6 +1989,8 @@ export function CreatePrDialog({
                 <field.MarkdownField
                   label="Description"
                   placeholder="Describe what changed and why"
+                  attachments={descAttachments}
+                  hostedImages={descHostedImages}
                   rows={7}
                   textareaClassName="ph-no-capture max-h-72 min-h-24 resize-y font-mono"
                   actions={
@@ -1478,23 +2005,17 @@ export function CreatePrDialog({
                         Cancel
                       </Button>
                     ) : (
-                      // Nothing to merge stays a plain disable; a running create
-                      // says why.
                       <DisabledReasonButton
                         type="button"
                         variant="outline"
                         size="xs"
-                        disabled={nothingToMerge || shownSubmitting}
-                        reason={
-                          shownSubmitting
-                            ? CREATE_PENDING_GENERATE_REASON
-                            : undefined
-                        }
+                        disabled={generateHeld}
+                        reason={generateReason}
                         onClick={runGenerate}
                         // The chord is only offered while it would do something —
                         // a disabled Generate's shortcut is dead too.
                         title={
-                          !nothingToMerge && !shownSubmitting
+                          !generateHeld
                             ? `Generate the title and description with AI${generateHint}`
                             : "Generate the title and description with AI"
                         }
@@ -1543,6 +2064,7 @@ export function CreatePrDialog({
                     repoPath={repoPath}
                     head={head || null}
                     field={field}
+                    hostedImages={descHostedImages}
                   />
                 )}
               </form.AppField>
@@ -1595,7 +2117,10 @@ export function CreatePrDialog({
                     >
                       {draft ? "Create draft" : `Create ${prNoun}`}
                     </form.SubmitButton>
-                    {offlineSubmit.blockedReason ? (
+                    {offlineSubmit.blockedReason &&
+                    !headKeptLocal &&
+                    !unchosenAnnounced &&
+                    !readFailedAnnounced ? (
                       <span id={offlineSubmit.reasonId} className="sr-only">
                         {offlineSubmit.blockedReason}
                       </span>

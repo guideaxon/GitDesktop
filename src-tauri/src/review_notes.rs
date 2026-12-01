@@ -26,8 +26,8 @@
 //!
 //! We resolve it here with the SAME `dirs::data_dir()` the Tauri path layer uses, joined with
 //! the identifier (reusing [`crate::local_prs::APP_IDENTIFIER`]) — so the two processes always
-//! agree on the file. A `GD_REVIEW_NOTES_DIR` override and a `cfg(test)` temp dir precede that
-//! resolution; see [`resolve_store_base`].
+//! agree on the file. A `cfg(test)` temp dir, then a `GD_REVIEW_NOTES_DIR` override, precede
+//! that resolution; see [`resolve_store_base`].
 //!
 //! ## Shape
 //!
@@ -74,22 +74,29 @@ fn notes_lock() -> &'static Mutex<()> {
     NOTES_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Pure resolution of the store's base directory, in precedence order (mirroring
+/// The `cfg!(test)` fallback dir's name. It must not start with `gd-review-`: the app's
+/// startup sweep (`git::compare::sweep_review_husks_in`) removes empty temp dirs so named.
+const TEST_FALLBACK_NAME: &str = "gd-reviewnotes-test";
+
+/// Resolution of the store's base directory, in precedence order (mirroring
 /// [`crate::oplog::resolve_store_base`]):
-/// 1. a non-empty `GD_REVIEW_NOTES_DIR` override — the escape hatch for headless/test
+/// 1. under `cfg!(test)`, a temp subdir whatever the env says, so no in-crate test can
+///    write the user's real store or an exported folder (the rename migration runs for
+///    real under `cargo test`);
+/// 2. a non-empty `GD_REVIEW_NOTES_DIR` override — the escape hatch for headless
 ///    callers. Unlike the oplog (Rust-only), this store has a GUI reader/writer that
 ///    does NOT honor the override, so an override splits the Rust side from the GUI's
 ///    copy entirely;
-/// 2. under `cfg!(test)`, a temp subdir, so no in-crate test can write the user's real
-///    store (the rename migration runs for real under `cargo test`);
 /// 3. otherwise the real app-data dir (`dirs::data_dir()/<identifier>`), mirroring
 ///    `tauri-plugin-store` v2's `BaseDirectory::AppData` — see the module contract.
 ///
-/// No filesystem side effects — `atomic_write` creates the parent at write time.
+/// Creates nothing (`atomic_write` creates the parent at write time); the test arm's
+/// first call per process resets its own temp folder and, outside nextest's
+/// process-per-test mode, sweeps stale ones ([`crate::oplog::test_fallback_dir`]).
 fn resolve_store_base(gd_review_notes_dir: Option<&str>, is_test: bool) -> AppResult<PathBuf> {
     match gd_review_notes_dir {
+        _ if is_test => Ok(crate::oplog::test_fallback_dir(TEST_FALLBACK_NAME)),
         Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir)),
-        _ if is_test => Ok(std::env::temp_dir().join("gd-review-notes-test")),
         _ => {
             let data = dirs::data_dir().ok_or_else(|| {
                 AppError::Command("could not resolve the app-data directory".to_string())
@@ -101,11 +108,12 @@ fn resolve_store_base(gd_review_notes_dir: Option<&str>, is_test: bool) -> AppRe
 
 /// Absolute path of the `review-notes.json` the frontend store writes —
 /// `<store base>/review-notes.json`; see [`resolve_store_base`] for how the base is chosen.
+/// Only non-test builds read the `GD_REVIEW_NOTES_DIR` override.
 pub(crate) fn store_path() -> AppResult<PathBuf> {
-    let base = resolve_store_base(
-        std::env::var("GD_REVIEW_NOTES_DIR").ok().as_deref(),
-        cfg!(test),
-    )?;
+    if cfg!(test) {
+        return Ok(resolve_store_base(None, true)?.join(STORE_FILE));
+    }
+    let base = resolve_store_base(std::env::var("GD_REVIEW_NOTES_DIR").ok().as_deref(), false)?;
     Ok(base.join(STORE_FILE))
 }
 
@@ -323,12 +331,12 @@ mod tests {
     use serde_json::json;
 
     // These tests exercise the pure store logic (read/mutate/write over a Value map)
-    // against a temp file, bypassing `store_path()` so they never touch the real
-    // app-data store. `set` wraps this same logic + the fixed path.
+    // against an explicit temp file of their own, bypassing `store_path()`. `set` wraps
+    // this same logic + the resolved path.
 
     fn tmp_store() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::Builder::new()
-            .prefix("gd-review-notes-test-")
+            .prefix("gd-reviewnotes-test-")
             .tempdir()
             .expect("create temp dir");
         let path = dir.path().join("store.json");
@@ -337,56 +345,64 @@ mod tests {
 
     #[test]
     fn store_path_avoids_the_real_store_under_test() {
-        // This runs in a cfg(test) build, so `store_path` takes arm 2 (temp subdir)
-        // UNLESS a GD_REVIEW_NOTES_DIR override is present in the environment. Branch on
-        // the var rather than mutating process env (which would race parallel tests).
+        // This runs in a cfg(test) build, so `store_path` takes arm 1 (temp subdir); no
+        // env var can redirect it.
         let path = store_path().unwrap();
         assert!(path.ends_with(STORE_FILE), "path: {}", path.display());
-        match std::env::var("GD_REVIEW_NOTES_DIR").ok().filter(|d| !d.is_empty()) {
-            Some(dir) => {
-                // Override wins even under test: path is under the override dir.
-                assert!(
-                    path.starts_with(&dir),
-                    "override path {path:?} should be under {dir}"
-                );
-            }
-            None => {
-                // The real store must NOT be reachable from an in-crate test.
-                assert!(
-                    path.starts_with(std::env::temp_dir()),
-                    "test store {path:?} should be under the temp dir"
-                );
-                assert!(
-                    !path.components().any(|c| c.as_os_str() == APP_IDENTIFIER),
-                    "test store {path:?} must not contain the real app-data segment {APP_IDENTIFIER}"
-                );
-            }
-        }
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "test store {path:?} should be under the temp dir"
+        );
+        assert!(
+            !path.components().any(|c| c.as_os_str() == APP_IDENTIFIER),
+            "test store {path:?} must not contain the real app-data segment {APP_IDENTIFIER}"
+        );
     }
 
     #[test]
-    fn store_path_honors_gd_review_notes_dir_override() {
+    fn store_path_returns_the_test_store_before_reading_the_override() {
+        crate::oplog::tests::assert_store_path_reads_env_last(include_str!("review_notes.rs"));
+    }
+
+    #[test]
+    fn store_base_arm_order() {
         // Drive the pure resolver directly — deterministic + parallel-safe (no
         // process-env mutation).
-        // 1. An explicit override wins regardless of the test flag.
-        let over = resolve_store_base(Some("C:/tmp/x"), true).unwrap();
-        assert_eq!(over, PathBuf::from("C:/tmp/x"));
+        // 1. The test arm outranks an override; outside tests the override wins.
+        assert_eq!(
+            resolve_store_base(Some("C:/tmp/x"), true).unwrap(),
+            crate::oplog::test_fallback_dir("gd-reviewnotes-test")
+        );
         let over_nontest = resolve_store_base(Some("C:/tmp/x"), false).unwrap();
         assert_eq!(over_nontest, PathBuf::from("C:/tmp/x"));
         // An empty override is ignored (falls through to the next arm).
         assert_eq!(
             resolve_store_base(Some(""), true).unwrap(),
-            std::env::temp_dir().join("gd-review-notes-test")
+            crate::oplog::test_fallback_dir("gd-reviewnotes-test")
+        );
+        assert_eq!(
+            resolve_store_base(Some(""), false).unwrap(),
+            dirs::data_dir().unwrap().join(APP_IDENTIFIER)
         );
         // 2. No override + test → the temp subdir.
         assert_eq!(
             resolve_store_base(None, true).unwrap(),
-            std::env::temp_dir().join("gd-review-notes-test")
+            crate::oplog::test_fallback_dir("gd-reviewnotes-test")
         );
         // 3. No override + non-test → the real app-data dir, so the production path
         //    stays …/com.thebguy.gitdesktop/review-notes.json, unchanged by the seam.
         let real = resolve_store_base(None, false).unwrap();
         assert_eq!(real, dirs::data_dir().unwrap().join(APP_IDENTIFIER));
+    }
+
+    /// The app's startup sweep (`git::compare::sweep_review_husks_in`) removes empty temp
+    /// dirs whose names start with `gd-review-`, so a fallback dir in that family could
+    /// vanish between its creation and first write. The check lowercases first to also
+    /// stay clear of `is_review_worktree_temp_path`, the case-insensitive variant.
+    #[test]
+    fn test_fallback_name_is_outside_the_review_husk_family() {
+        let name = TEST_FALLBACK_NAME.to_ascii_lowercase();
+        assert!(!name.starts_with("gd-review-"), "{name}");
     }
 
     #[test]
@@ -519,7 +535,10 @@ mod tests {
 
         let back = read_store(&path).unwrap();
         assert!(back[repo].get("feature").is_none(), "{back:?}");
-        assert_eq!(back[repo]["feature-renamed"]["body"], "look at the migration");
+        assert_eq!(
+            back[repo]["feature-renamed"]["body"],
+            "look at the migration"
+        );
         // The sibling branch is untouched.
         assert_eq!(back[repo]["other"]["body"], "note B");
     }
@@ -562,7 +581,10 @@ mod tests {
         rename_at(&path, repo, "feature", "taken").unwrap();
 
         let back = read_store(&path).unwrap();
-        assert!(back.get(repo).is_none(), "repo key should be gone: {back:?}");
+        assert!(
+            back.get(repo).is_none(),
+            "repo key should be gone: {back:?}"
+        );
         assert!(back.is_empty());
     }
 

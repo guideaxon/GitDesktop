@@ -10,13 +10,55 @@ import {
 } from "@/lib/branch-rules/queries";
 import { headBranchPin } from "@/lib/git/api";
 import { coAuthorTrailers } from "@/lib/git/co-authors";
-import { repoKeys, useCommit, useRepoStatus } from "@/lib/git/queries";
+import {
+  pendingRemoteRenamesNow,
+  refuseWhilePinnedBranchPushes,
+  repoKeys,
+  useCommit,
+  useRepoStatus,
+} from "@/lib/git/queries";
 import type { AmendRace, ChangeKind, FileEntry } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useAiConfigured, useAiEnabled } from "@/lib/settings/queries";
 import { commitDraftKey, useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { useGenerateCommitMessage } from "./useGenerateCommitMessage";
+
+/** Points the live commit fields at `branchName`'s saved draft. While a remote
+ *  rename of the shown branch runs, the status poll reports HEAD under the new
+ *  name before the rename settles: the old name's draft moves with it then (the
+ *  settle's own move finds nothing left to carry), unless a draft is saved under
+ *  the new name, which stays until the settle (the act can still fail). Exported
+ *  for the rename tests. */
+export function useBranchCommitDraft(
+  repoPath: string,
+  branchName: string | null,
+) {
+  const queryClient = useQueryClient();
+  const loadCommitDraft = useUiStore((s) => s.loadCommitDraft);
+  const migrateCommitDraft = useUiStore((s) => s.migrateCommitDraft);
+  useEffect(() => {
+    if (!branchName) return;
+    // Read at run time: the other commit surface may have moved it already.
+    const { activeDraftKey: active, commitDrafts } = useUiStore.getState();
+    const newKey = commitDraftKey(repoPath, branchName);
+    const renaming = pendingRemoteRenamesNow(queryClient, repoPath).find(
+      (p) => {
+        const oldKey = commitDraftKey(repoPath, p.oldName);
+        return (
+          p.newName === branchName &&
+          commitDrafts[newKey] === undefined &&
+          // The fields show the old name's draft, or another key's (a
+          // repository round trip) while the old name's draft is saved.
+          (active === oldKey ||
+            (active !== newKey && commitDrafts[oldKey] !== undefined))
+        );
+      },
+    );
+    if (renaming) migrateCommitDraft(repoPath, renaming.oldName, branchName);
+    loadCommitDraft(newKey);
+  }, [repoPath, branchName, queryClient, loadCommitDraft, migrateCommitDraft]);
+}
 
 /** Why an amend holds, for the surfaces' banner: the commit moved, then the branch;
  *  `"none"` while it can run, or when not amending. */
@@ -48,25 +90,32 @@ function racedAmendMessage(
  * draft rather than local state, so the two stay in sync by construction and a
  * generation streams into whichever is on screen.
  *
- * Both surfaces register the `commit` / `generate-commit-message` actions while
- * `active`: the dispatcher runs the newest ENABLED handler, and with one store
- * behind them either registration does the same thing.
+ * The inline box registers the `commit` / `generate-commit-message` actions while
+ * `active`. The dialog (`inDialog`) registers its open-state pair inside its
+ * own content, where the modal scope makes them its own; here it keeps both
+ * registered at page level, `commit` enabled only for the closed-state fallback
+ * and `generate-commit-message` never, so the chords stay consumed on every
+ * tab.
  */
 export function useCommitSubmit(
   repoPath: string,
   {
     active = true,
     commitHotkeyFallback = false,
+    inDialog = false,
     onCommitted,
   }: {
-    /** Whether this surface's hotkey registrations are live. The dialog passes
-     *  its open state so a closed-but-mounted instance registers nothing
-     *  enabled; the inline box is live for as long as it's mounted. */
+    /** Whether this surface is on screen: the inline box for as long as it's
+     *  mounted, the dialog while open. For the dialog it only decides the
+     *  closed-state fallback below. */
     active?: boolean;
     /** Keeps the `commit` chord alone live while this surface is closed, for
      *  the state where NO commit surface is mounted to hold it. Commit-only by
      *  design: a generation streams into a field, so it needs one on screen. */
     commitHotkeyFallback?: boolean;
+    /** The dialog's instance: its open-state registrations live in its content
+     *  (a page-level entry is inert under the dialog's own modal). */
+    inDialog?: boolean;
     /** Runs when a commit lands — the dialog closes itself on it. */
     onCommitted?: () => void;
   } = {},
@@ -86,7 +135,6 @@ export function useCommitSubmit(
   const clearAmending = useUiStore((s) => s.clearAmending);
   const restoreCommitDraft = useUiStore((s) => s.restoreCommitDraft);
   const activeDraftKey = useUiStore((s) => s.activeDraftKey);
-  const loadCommitDraft = useUiStore((s) => s.loadCommitDraft);
   const commitAiGenerated = useUiStore((s) => s.commitAiGenerated);
   const { generate, cancel, generating } = useGenerateCommitMessage(repoPath);
   const aiEnabled = useAiEnabled();
@@ -132,9 +180,7 @@ export function useCommitSubmit(
   // message instead of clearing it. Idempotent (loadCommitDraft no-ops on the
   // active key), so the two surfaces running it together costs nothing — and the
   // dialog's copy keeps the key current while the box is Activity-hidden.
-  useEffect(() => {
-    if (branchName) loadCommitDraft(commitDraftKey(repoPath, branchName));
-  }, [repoPath, branchName, loadCommitDraft]);
+  useBranchCommitDraft(repoPath, branchName);
   // A "require pull request" rule locks the branch against direct commits.
   const locked = branchName
     ? requiresPullRequest(rulesConfig, branchName)
@@ -185,15 +231,18 @@ export function useCommitSubmit(
   // The commit hotkey (Ctrl+Enter by default) fires through the global
   // dispatcher even from the title/body fields — modifier combos are
   // allowed in text fields — so rebinding it in Settings works everywhere.
+  const commitSurfaceLive = inDialog
+    ? !active && commitHotkeyFallback
+    : active || commitHotkeyFallback;
   useHotkeyAction(
     "commit",
     doCommit,
-    (active || commitHotkeyFallback) && canCommit && !generating,
+    commitSurfaceLive && canCommit && !generating,
   );
   useHotkeyAction(
     "generate-commit-message",
     generate,
-    active && canGenerate && !generating,
+    !inDialog && active && canGenerate && !generating,
   );
 
   // Held, HEAD moved or switched without the user choosing to stop, so only amend
@@ -229,6 +278,17 @@ export function useCommitSubmit(
     const expectedHead = amendingHash;
     const expectedBranch = amendingBranch;
     const fileCount = stagedCount;
+    // An amend rewrites the branch's tip, so it waits for a push of that branch;
+    // refused, the draft and amend mode stay. A plain commit only adds one.
+    if (
+      wasAmending &&
+      refuseWhilePinnedBranchPushes(
+        queryClient,
+        repoPath,
+        amendingBranch ?? (shownHead != null ? headBranchPin(shownHead) : null),
+      )
+    )
+      return;
     // Clear optimistically so the fields empty the instant you commit (GitHub
     // Desktop feel) instead of snapping empty once the commit resolves. Also
     // flips canCommit false, which blocks an accidental double-submit.

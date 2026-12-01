@@ -21,6 +21,7 @@ import {
   useGlRepoSettings,
   useUpdateGlRepoSettings,
 } from "@/lib/git/queries";
+import { isSessionBranchName } from "@/lib/git/ref-name";
 import type {
   Branch,
   GitLabRepoSettings,
@@ -49,6 +50,7 @@ import {
   OFFLINE_WRITE_REASON,
   RemoteFormSection,
 } from "./parts";
+import { settingsDirty } from "./settings-dirty";
 import { GITLAB_TOPIC_RULES, TopicsField } from "./TopicsField";
 import { useGenerateRepoDescription } from "./useGenerateRepoDescription";
 
@@ -239,7 +241,7 @@ function GitLabGeneralForm({
     runGenerate,
   );
 
-  const dirty = JSON.stringify(form) !== JSON.stringify(base);
+  const dirty = settingsDirty(form, base);
   // Every hold carries a reason, so Save keeps focus through a save, including
   // the moment the saved settings read back and the form settles clean.
   const saveHeldReason = (() => {
@@ -273,7 +275,7 @@ function GitLabGeneralForm({
   // agent-session branches (`gd/session/*`) — they're app-internal.
   const branchNames = branches
     .map((b) => b.name)
-    .filter((n) => !n.startsWith("gd/session/"));
+    .filter((n) => !isSessionBranchName(n));
   const branchOptions =
     form.defaultBranch && !branchNames.includes(form.defaultBranch)
       ? [form.defaultBranch, ...branchNames]

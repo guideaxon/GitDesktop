@@ -1,2 +1,2 @@
-- Switching a diff between **Unified** and **Split** keeps the line you were
-  reading at the top of the pane.
+- Switching between **Unified** and **Split** right after scrolling keeps the
+  line you scrolled to at the top of a diff.

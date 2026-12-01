@@ -7,6 +7,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useCallback } from "react";
+import { createdNumberOf } from "@/lib/attachments/references";
 import { shouldRetryQuery } from "@/lib/forge-backoff";
 import {
   filterPlaceholderRows,
@@ -17,10 +18,13 @@ import { isAppError } from "@/lib/tauri/invoke";
 import { toastError } from "@/lib/toast";
 import * as api from "../api";
 import type {
+  AttachmentRefs,
+  ForgeUserList,
   ForgeUserRef,
   GitLabTimeStats,
   IssueDetails,
   IssueInfo,
+  IssueListPage,
   IssueReactions,
   IssueRelation,
   IssueType,
@@ -28,12 +32,17 @@ import type {
   RemoteLens,
   RemoteListFilter,
 } from "../types";
-import { remoteListFilterKey } from "../types";
+import { listPageRows, remoteListFilterKey } from "../types";
 import {
   invalidateRepoAfterWrite,
   keepPreviousDataForKeyAxes,
   repoKeys,
 } from "./core";
+import {
+  type EditSaveArgs,
+  patchEditSave,
+  rollbackEditSave,
+} from "./edit-save-patch";
 import {
   invalidateProjectBoards,
   useMutationCacheSnapshot,
@@ -250,6 +259,55 @@ export function useIssueList(
   });
 }
 
+/** `useIssueList` read through `forge_issue_list_page`, so the page carries its
+ *  horizon flag (`IssueListPage.capped`) beside the rows. The Issues panel's
+ *  read; same options and the same reasons as `useIssueList`'s. */
+export function useIssueListPage(
+  repo: string,
+  enabled: boolean,
+  state: api.IssueStateFilter,
+  limit: number | undefined,
+  lens: RemoteLens,
+  filter: RemoteListFilter | null = null,
+) {
+  return useQuery({
+    // Indices 0-6 are `useIssueList`'s key, so every prefix and positional reader
+    // of the family covers these pages. The trailing marker keeps the two payload
+    // shapes in separate entries when a caller's arguments coincide.
+    queryKey: [
+      ...repoKeys.issueList(repo),
+      lens,
+      state,
+      limit ?? null,
+      remoteListFilterKey(filter),
+      "page",
+    ] as const,
+    queryFn: () => api.forgeIssueListPage(repo, state, limit, lens, filter),
+    enabled,
+    staleTime: 30_000,
+    retry: (failureCount, err) =>
+      !(
+        isAppError(err) &&
+        (err.kind === "issuesDisabled" || err.kind === "invalidArgument")
+      ) && shouldRetryQuery(failureCount, err),
+    // `useIssueList`'s placeholder rule over the page's rows. The kept page's
+    // `capped` rides along; the panel never reads it from a placeholder.
+    placeholderData: (prev, prevQuery) => {
+      const page = keepPreviousDataForKeyAxes(repo, [[3, lens]])(
+        prev,
+        prevQuery,
+      );
+      if (!page) return undefined;
+      const rows = filterPlaceholderRows(
+        page.rows,
+        state,
+        prevQuery?.queryKey[4],
+      );
+      return rows && (rows === page.rows ? page : { ...page, rows });
+    },
+  });
+}
+
 export const issueDetailsOptions = (
   repo: string,
   number: number,
@@ -309,12 +367,12 @@ function insertCreatedIssue(
   lens: RemoteLens,
   row: IssueInfo,
 ) {
-  const pages = queryClient.getQueriesData<IssueInfo[]>({
+  const pages = queryClient.getQueriesData<IssueInfo[] | IssueListPage>({
     // `useIssueList`'s key, axis for axis: 3 = lens, 4 = state, 5 = limit,
-    // 6 = the filter key. Lens is pinned because a fork numbers its issues
-    // independently of its parent; state because "closed" is the only other
-    // spelling and a new issue is never that; limit stays free so every page
-    // size on screen is written.
+    // 6 = the filter key (`useIssueListPage` appends its marker at 7). Lens is
+    // pinned because a fork numbers its issues independently of its parent;
+    // state because "closed" is the only other spelling and a new issue is
+    // never that; limit stays free so every page size on screen is written.
     predicate: (q) =>
       q.queryKey[0] === "repo" &&
       q.queryKey[1] === repo &&
@@ -323,7 +381,8 @@ function insertCreatedIssue(
       q.queryKey[4] === "open" &&
       q.queryKey[6] === remoteListFilterKey(null),
   });
-  for (const [key, rows] of pages) {
+  for (const [key, page] of pages) {
+    const rows = listPageRows(page);
     // A refetch can land the real row first; a second copy would collide on the
     // number-keyed React key rather than merely duplicating.
     if (!rows || rows.some((r) => r.number === row.number)) continue;
@@ -332,11 +391,14 @@ function insertCreatedIssue(
     // what the refetch returns anyway, keeping "Load more" (a `length === limit`
     // test) from blinking off while the page is momentarily one row over.
     const limit = key[5];
-    const next = [row, ...rows];
-    queryClient.setQueryData<IssueInfo[]>(
-      key,
-      typeof limit === "number" ? next.slice(0, limit) : next,
-    );
+    const prepended = [row, ...rows];
+    const next =
+      typeof limit === "number" ? prepended.slice(0, limit) : prepended;
+    // Written back in the page's own shape; a struct keeps its `capped`.
+    const written: IssueInfo[] | IssueListPage = Array.isArray(page)
+      ? next
+      : { ...(page as IssueListPage), rows: next };
+    queryClient.setQueryData(key, written);
   }
 }
 
@@ -351,6 +413,7 @@ export function useCreateIssue(repo: string, lens: RemoteLens) {
       assignees: string[];
       milestone: number | null;
       type: string | null;
+      attachments?: AttachmentRefs;
     }) =>
       api.forgeIssueCreate(
         repo,
@@ -361,6 +424,7 @@ export function useCreateIssue(repo: string, lens: RemoteLens) {
         args.milestone,
         args.type,
         lens,
+        args.attachments,
       ),
     {
       // Both the create call and the insert below close over `repo`/`lens`, and the
@@ -371,10 +435,14 @@ export function useCreateIssue(repo: string, lens: RemoteLens) {
       // Runs before the invalidation fires, so the insert is what paints and the
       // refetch reconciles it. `author` stays null rather than guessing a login —
       // the row type allows it and every list consumer reads it optionally.
+      // A number that couldn't be read names no row: the invalidation still
+      // brings the created issue in.
       onSuccess: (ref, args) => {
+        const number = createdNumberOf(ref);
+        if (number === null) return;
         const now = new Date().toISOString();
         insertCreatedIssue(queryClient, repo, lens, {
-          number: ref.number,
+          number,
           url: ref.url,
           title: args.title,
           state: "OPEN",
@@ -388,17 +456,38 @@ export function useCreateIssue(repo: string, lens: RemoteLens) {
   );
 }
 
+// Module-level so `select` keeps one identity across renders.
+const userListUsers = (list: ForgeUserList) => list.users;
+
+// One factory for both observers of the key: per-call options don't inherit across
+// observers, so the key, fetcher and staleTime must be spelled once.
+const assignableUsersOptions = (repo: string, lens: RemoteLens) =>
+  queryOptions({
+    queryKey: ["repo", repo, "assignable-users", lens] as const,
+    queryFn: () => api.forgeAssignableUsers(repo, lens),
+    staleTime: 5 * 60_000,
+  });
+
+/** The users as an array, for consumers that never show the ceiling. */
 export function useAssignableUsers(
   repo: string,
   enabled: boolean,
   lens: RemoteLens,
 ) {
   return useQuery({
-    queryKey: ["repo", repo, "assignable-users", lens] as const,
-    queryFn: () => api.forgeAssignableUsers(repo, lens),
+    ...assignableUsersOptions(repo, lens),
     enabled,
-    staleTime: 5 * 60_000,
+    select: userListUsers,
   });
+}
+
+/** The whole list, ceiling flag included, for the pickers. */
+export function useAssignableUserList(
+  repo: string,
+  enabled: boolean,
+  lens: RemoteLens,
+) {
+  return useQuery({ ...assignableUsersOptions(repo, lens), enabled });
 }
 
 export function useMilestones(
@@ -809,6 +898,19 @@ function patchIssueListState(
       return next === page ? undefined : next;
     },
   );
+  // `useIssueListPage` caches `IssueListPage` structs under the same prefix,
+  // which the write above passes over whole; this one re-files their rows.
+  queryClient.setQueriesData<IssueListPage>(
+    {
+      queryKey: repoKeys.issueList(repo),
+      predicate: (q) => q.queryKey[3] === lens && q.queryKey[7] === "page",
+    },
+    (page) => {
+      if (!page) return undefined;
+      const rows = patchRowState(page.rows, number, state);
+      return !rows || rows === page.rows ? undefined : { ...page, rows };
+    },
+  );
 }
 
 /** What a close or reopen re-files on success, fixed when the write starts. */
@@ -820,7 +922,7 @@ type IssueRefile = {
 };
 
 /**
- * An issue-lifecycle write (close/reopen/edit/pin/lock/transfer/delete) that reconciles
+ * An issue-lifecycle write (close/reopen/pin/lock/transfer/delete) that reconciles
  * NARROWLY instead of whole-repo: the one issue's detail subtree (prefix-matched, so its
  * reactions/relations/dependencies/development sub-queries refresh too) plus every
  * issue-list state variant (row fields change, and transfer/delete change list
@@ -835,8 +937,8 @@ function useIssueLifecycleMutation<TArgs, TData>(
   mutationFn: (args: TArgs) => Promise<TData>,
   numberOf: (args: TArgs) => number,
   /** Whether this write changes what a Projects BOARD card draws. Declared per
-   *  call site, not assumed for the helper: close/reopen/edit/transfer/delete all
-   *  change a card's state glyph, title, or presence, while pin and lock/unlock
+   *  call site, not assumed for the helper: close/reopen/transfer/delete all
+   *  change a card's state glyph or presence, while pin and lock/unlock
    *  change nothing a card shows. */
   boardCards = false,
   /** Files the write under {@link issueWriteKey} for a menu that reads its
@@ -1084,15 +1186,39 @@ export function useReopenIssue(repo: string, lens: RemoteLens) {
 }
 
 export function useEditIssue(repo: string, lens: RemoteLens) {
-  return useIssueLifecycleMutation(
-    repo,
-    lens,
-    (args: { number: number; title: string; body: string }) =>
-      api.forgeIssueEdit(repo, args.number, args.title, args.body, lens),
-    (args) => args.number,
-    // The title is the card.
-    true,
-  );
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (args: EditSaveArgs) =>
+      api.forgeIssueEdit(
+        repo,
+        args.number,
+        args.title,
+        args.body,
+        lens,
+        args.attachments,
+      ),
+    onMutate: (args: EditSaveArgs) =>
+      patchEditSave<IssueDetails>(
+        queryClient,
+        issueDetailsOptions(repo, args.number, lens).queryKey,
+        args,
+      ),
+    // No toast: the Edit dialog's catch arm reports every failed save.
+    onError: (e, _args, patch) =>
+      rollbackEditSave<IssueDetails>(queryClient, patch, e),
+    // The title is the card, so boards refresh with the lens's lists and the item.
+    onSettled: (_d, _e, args) => {
+      invalidateProjectBoards(queryClient, repo);
+      return void Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: [...repoKeys.issueList(repo), lens],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: issueDetailsOptions(repo, args.number, lens).queryKey,
+        }),
+      ]);
+    },
+  });
 }
 
 export function useTransferIssue(repo: string, lens: RemoteLens) {

@@ -1,33 +1,32 @@
 import { ClockIcon } from "@phosphor-icons/react";
-import { type ComponentProps, useMemo, useState } from "react";
+import { type ComponentProps, type Ref, useMemo, useState } from "react";
 import { DetailRail, DetailRailRow } from "@/components/detail-rail";
 import { DiffStat } from "@/components/diff-stat";
-import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Spinner } from "@/components/ui/spinner";
+import type { FileListFilter } from "@/components/use-file-list-filter";
+import { refreshFailed } from "@/features/conversations/remote-section-state";
 import type { MentionSource } from "@/features/conversations/useMentionCandidates";
+import {
+  type DiffContentSource,
+  useLatchedFor,
+} from "@/features/diff/content-source";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import {
   DiffContent,
   type DiffLineAnchor,
   type LineWidget,
 } from "@/features/diff/DiffSurfaceLazy";
+import {
+  OpenEditorsContext,
+  useOpenEditorsHost,
+} from "@/features/diff/editor-keep";
 import {
   FileSlots,
   keyedPaneView,
@@ -38,9 +37,14 @@ import {
   useSlotRetained,
   useSlotWidget,
 } from "@/features/diff/file-slot";
+import {
+  type ForgeWhitespaceRevs,
+  useForgeWhitespaceDiff,
+} from "@/features/diff/use-forge-whitespace-diff";
 import { FileRowActions } from "@/features/history/FileRowActions";
 import { TimeTrackingControls } from "@/features/issues/RemoteIssueViewParts";
-import { sectionIsBinary } from "@/lib/git/diff-split";
+import type { PrContentRevs } from "@/lib/git/api";
+import { sectionIsBinary, sectionOldPath } from "@/lib/git/diff-split";
 import {
   type PendingThreadWrites,
   useAddMrSpentTime,
@@ -54,7 +58,6 @@ import type {
   ReviewThreadOut,
 } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
-import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import type { ReviewDraft } from "@/lib/pulls/review-drafts";
 import { cn } from "@/lib/utils";
 import { DraftCommentCard } from "./PendingReviewBar";
@@ -62,12 +65,36 @@ import { ReviewThreadCard, type SuggestionApply } from "./ReviewThreads";
 
 type PrFile = { path: string; additions: number; deletions: number };
 
+/** A pull request's whole-file reads: its revs, and where they're read from. */
+interface PrFileContent {
+  revs: PrContentRevs;
+  source: DiffContentSource;
+}
+
 /** The handlers/gates the in-diff {@link ReviewThreadCard}s need — a subset of
  *  the Conversation block's, passed straight through from the view. */
 interface DiffThreadWiring {
   onQuote?: (body: string) => void;
   onReply?: (threadId: string, body: string) => Promise<void>;
   onResolve?: (threadId: string, resolved: boolean) => Promise<void>;
+  /** Present when the viewer may edit their own thread comments; saves the new
+   *  body. Wired to a Thread's edit control only for a comment the viewer wrote;
+   *  resolves whether the edit saved, as Thread's `onSaveEdit` does. */
+  onEditComment?: (
+    commentId: string,
+    body: string,
+  ) => boolean | Promise<boolean>;
+  /** Present when the viewer may delete their own thread comments; opens the
+   *  delete confirmation. Wired only for a comment the viewer wrote. */
+  onDeleteComment?: (commentId: string) => void;
+  /** The caller's temporary hold over an ALREADY-OPEN comment editor: Save
+   *  holds silently. Set it whenever a stale arm withholds `onEditComment`,
+   *  or the open editor reads that absence as a lost permission. Threaded
+   *  straight through to every card's Thread. */
+  editHeld?: boolean;
+  /** Why the viewer's own comments can't be edited (null = they can): holds the
+   *  Edit row and an open editor's Save with this reason. */
+  editHeldReason?: string | null;
   /** Replies and resolves in flight per thread, from the mutation cache. */
   pendingWrites?: PendingThreadWrites;
   /** The forge the threads came from — disambiguates bare-fence Apply scope for
@@ -91,11 +118,15 @@ interface DiffThreadWiring {
  * expanded state (unresolved default-open, resolved default-closed) so each
  * card collapses independently, mirroring the Conversation block's defaults.
  */
-function DiffThreadAnchor({
+export function DiffThreadAnchor({
   threads,
   onQuote,
   onReply,
   onResolve,
+  onEditComment,
+  onDeleteComment,
+  editHeld,
+  editHeldReason,
   pendingWrites,
   provider,
   apply,
@@ -103,42 +134,99 @@ function DiffThreadAnchor({
   mentions,
 }: { threads: ReviewThreadOut[] } & DiffThreadWiring) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const isExpanded = (t: ReviewThreadOut) => expanded[t.id] ?? !t.isResolved;
+  // A thread resolved elsewhere stays open while it draws an open Reply or
+  // comment edit, so the editor and its text survive (a remount of the rows
+  // and a hide of the tab included); it takes the resolved default once that
+  // editor closes. Both read the editors the card draws: a Reply only while
+  // replies are wired, an edit only on a comment the thread still lists. A
+  // Reply stays in the open set while replies are withdrawn, so their return
+  // re-expands the thread with the Reply and its text, on purpose.
+  const holds = (t: ReviewThreadOut, has: (id: string) => boolean) =>
+    (onReply !== undefined && has(`reply:${t.id}`)) ||
+    t.comments.some((c) => has(`edit:${c.id}`));
+  const fold = (t: ReviewThreadOut, has: (id: string) => boolean) =>
+    expanded[t.id] ?? (!t.isResolved || holds(t, has));
+  const editors = useOpenEditorsHost(
+    threads.flatMap((t) => [
+      ...(onReply === undefined ? [] : [`reply:${t.id}`]),
+      ...t.comments.map((c) => `edit:${c.id}`),
+    ]),
+    // Only the Reply and edit ids are this anchor's to prune; another
+    // editor's id under its provider passes through.
+    (id, has) =>
+      !/^(?:reply|edit):/.test(id) ||
+      threads.some(
+        (t) =>
+          id === `reply:${t.id}` ||
+          (fold(t, has) && t.comments.some((c) => id === `edit:${c.id}`)),
+      ),
+  );
+  const isExpanded = (t: ReviewThreadOut) => fold(t, editors.has);
   return (
-    <div className="flex flex-col gap-2">
-      {threads.map((t) => (
-        <ReviewThreadCard
-          key={t.id}
-          thread={t}
-          compact
-          expanded={isExpanded(t)}
-          onToggleExpand={() =>
-            setExpanded((prev) => ({
-              ...prev,
-              [t.id]: !(prev[t.id] ?? !t.isResolved),
-            }))
-          }
-          onQuote={onQuote}
-          onReply={onReply}
-          onResolve={onResolve}
-          pendingWrites={pendingWrites}
-          provider={provider}
-          apply={apply}
-          fileDiffLookup={fileDiffLookup}
-          mentions={mentions}
-        />
-      ))}
-    </div>
+    <OpenEditorsContext value={editors}>
+      <div className="flex flex-col gap-2">
+        {threads.map((t) => (
+          <ReviewThreadCard
+            key={t.id}
+            thread={t}
+            compact
+            expanded={isExpanded(t)}
+            onToggleExpand={() =>
+              setExpanded((prev) => ({
+                ...prev,
+                [t.id]: !(
+                  prev[t.id] ??
+                  (!t.isResolved || holds(t, editors.has))
+                ),
+              }))
+            }
+            onQuote={onQuote}
+            onReply={onReply}
+            onResolve={onResolve}
+            onEditComment={onEditComment}
+            onDeleteComment={onDeleteComment}
+            editHeld={editHeld}
+            editHeldReason={editHeldReason}
+            pendingWrites={pendingWrites}
+            provider={provider}
+            apply={apply}
+            fileDiffLookup={fileDiffLookup}
+            mentions={mentions}
+          />
+        ))}
+      </div>
+    </OpenEditorsContext>
+  );
+}
+
+/** The diff read's failure with nothing to draw, with its Retry: the cold
+ *  verdict hold's failed reason points here, whichever file is open. */
+export function PrDiffFailedNotice({
+  onRetry,
+  retryRef,
+}: {
+  onRetry: () => void;
+  retryRef?: Ref<HTMLButtonElement>;
+}) {
+  return (
+    <DiffPlaceholder
+      message="Could not load this diff"
+      action={
+        <Button ref={retryRef} size="xs" variant="outline" onClick={onRetry}>
+          Retry
+        </Button>
+      }
+    />
   );
 }
 
 /** The "Files" sub-tab: a file list down the left, the selected file's diff on
- *  the right. Presentational — the parent owns the selection + diff query.
+ *  the right. Presentational — the parent owns the selection + diff query
+ *  and the file filter.
  *  Review threads anchored to the selected file render under their exact line. */
 export function PrFilesPane({
-  files,
+  filter,
   binaryPaths,
-  effectivePath,
   onSelectPath,
   fileDiff,
   isPending,
@@ -146,7 +234,12 @@ export function PrFilesPane({
   isPaused,
   isFetching,
   onRetry,
+  failed = false,
+  failedRetryRef,
   dataIsPlaceholder,
+  contentRevs,
+  revsUnavailable = false,
+  revsPaused = false,
   threads,
   drafts,
   repoPath,
@@ -156,6 +249,10 @@ export function PrFilesPane({
   onQuote,
   onReply,
   onResolve,
+  onEditComment,
+  onDeleteComment,
+  editHeld,
+  editHeldReason,
   pendingWrites,
   provider,
   apply,
@@ -163,11 +260,10 @@ export function PrFilesPane({
   mentions,
   blameRev,
 }: {
-  files: PrFile[];
+  filter: FileListFilter<PrFile>;
   /** Rows to show as binary (`binaryRowPaths`: 0/0 forge counts over a marker
    *  section); absent/empty = no rows flagged. */
   binaryPaths?: ReadonlySet<string>;
-  effectivePath: string | null;
   onSelectPath: (path: string) => void;
   fileDiff: ComponentProps<typeof DiffContent>["data"];
   isPending: boolean;
@@ -176,7 +272,21 @@ export function PrFilesPane({
   /** The diff read has a fetch in flight; over `isError` it hasn't settled. */
   isFetching: boolean;
   onRetry?: () => void;
+  /** The diff read failed with nothing drawable: the pane shows that failure
+   *  and its Retry in place of any file slot, so there is one Retry for it. */
+  failed?: boolean;
+  /** The Files tab's one Retry owner (focus handoff across its placements). */
+  failedRetryRef?: Ref<HTMLButtonElement>;
   dataIsPlaceholder?: boolean;
+  /** The pull request's merge base and head, for expand context and image
+   *  previews. Absent while unknown or while the diff is another record's. */
+  contentRevs?: PrContentRevs;
+  /** The revs read for the shown head settled in error with no answer, or the
+   *  settled details name no head to read. */
+  revsUnavailable?: boolean;
+  /** The revs read is parked offline with no answer of its own; a parked
+   *  refetch over a kept answer is not this. */
+  revsPaused?: boolean;
   /** All PR review threads; the pane anchors those on the selected file. */
   threads?: ReviewThreadOut[];
   /** Pending-review drafts; those on the selected file render as anchored cards
@@ -201,11 +311,45 @@ export function PrFilesPane({
   );
   const previewRev =
     repoPath && blameRev && headPresent.data === true ? blameRev : undefined;
+  // Whole-file reads come from this clone when it holds both commits, else
+  // from the forge by sha; a presence read with no answer gives none. The
+  // first answer holds for the pair: forge reads by sha stay valid after a
+  // fetch, so a later answer never re-keys them.
+  const pairPresent = useObjectsPresent(
+    repoPath ?? null,
+    contentRevs ? [contentRevs.oldSha, contentRevs.newSha] : [],
+  );
+  const answered = ((): DiffContentSource | undefined => {
+    if (pairPresent.data === undefined || lens === undefined) return undefined;
+    return pairPresent.data ? "local" : { lens };
+  })();
+  const source = useLatchedFor(
+    contentRevs && lens !== undefined
+      ? `${repoPath ?? ""}\0${lens}\0${contentRevs.oldSha}\0${contentRevs.newSha}`
+      : null,
+    answered,
+  );
+  const content: PrFileContent | undefined =
+    contentRevs && source !== undefined
+      ? { revs: contentRevs, source }
+      : undefined;
+  // Neither read will answer for this pair until something re-reads it; one
+  // still fetching or retrying, or failing over an answer it kept, is not this.
+  const pairUnavailable =
+    revsUnavailable ||
+    (contentRevs !== undefined &&
+      pairPresent.isError &&
+      !pairPresent.isFetching &&
+      pairPresent.data === undefined);
+  // Rows still showing another pull request's files pick nothing.
+  const pickRow = (path: string) => {
+    if (filter.rail.settled) onSelectPath(path);
+  };
   // Arrow keys walk the file list, mirroring the app's other diff lists.
   const onFilesKeyDown = listKeyboardNav({
-    items: files,
-    activeIndex: files.findIndex((f) => f.path === effectivePath),
-    onActivate: (file) => onSelectPath(file.path),
+    items: filter.visible,
+    activeIndex: filter.activeIndex,
+    onActivate: (file) => pickRow(file.path),
     rowKey: (file) => file.path,
     rowAttr: "data-path",
   });
@@ -213,24 +357,26 @@ export function PrFilesPane({
   // The file's diff swaps through the pane's two-slot hold, within this pull
   // request; another one re-targets the shown slot in place.
   const diffEntity = `${lens ?? ""}#${number ?? ""}`;
-  const diffTarget = effectivePath
-    ? keyedPaneView(repoPath ?? "", diffEntity, effectivePath, effectivePath)
+  const openPath = filter.openPath;
+  const diffTarget = openPath
+    ? keyedPaneView(repoPath ?? "", diffEntity, openPath, openPath)
     : placeholderPaneView(diffEntity);
   const diffSlots = useFileSlots(diffTarget);
+  const failedShown = failed && onRetry !== undefined;
 
-  const fileRows = files.map((file) => (
+  const fileRows = filter.visible.map((file) => (
     <button
       type="button"
       key={file.path}
       data-path={file.path}
-      aria-current={effectivePath === file.path || undefined}
+      aria-current={openPath === file.path || undefined}
       className={cn(
         "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
-        effectivePath === file.path
+        openPath === file.path
           ? "bg-accent text-accent-foreground"
           : "hover:bg-muted/60",
       )}
-      onClick={() => onSelectPath(file.path)}
+      onClick={() => pickRow(file.path)}
     >
       <PathText path={file.path} className="flex-1 font-mono" />
       {/* Plain DiffStat, not DiffStatSlot: the binary flag arrives after the diff
@@ -246,7 +392,7 @@ export function PrFilesPane({
 
   return (
     <DetailRailRow>
-      <DetailRail ariaLabel="Changed files">
+      <DetailRail ariaLabel="Changed files" filter={filter.rail}>
         {/* overflow-hidden contains the list's natural height (vendored Root is
             `relative`-only) so a long file list can't leak a window scrollbar. */}
         <ScrollArea className="min-h-0 flex-1 overflow-hidden">
@@ -264,46 +410,57 @@ export function PrFilesPane({
         </ScrollArea>
       </DetailRail>
       <main className="min-w-0 flex-1">
-        <FileSlots
-          slots={diffSlots}
-          target={diffTarget}
-          busy={diffSlots.holding || diffSlots.read.loading}
-        >
-          {(view) =>
-            view.kind === "file" ? (
-              <PrFileDiffSlot
-                path={view.file}
-                entity={view.entity}
-                fileDiff={fileDiff}
-                isPending={isPending}
-                isError={isError}
-                isPaused={isPaused}
-                isFetching={isFetching}
-                onRetry={onRetry}
-                dataIsPlaceholder={dataIsPlaceholder}
-                threads={threads}
-                drafts={drafts}
-                repoPath={repoPath}
-                lens={lens}
-                number={number}
-                previewRev={previewRev}
-                anchorCommit={blameRev ?? null}
-                lineWidget={lineWidget}
-                onQuote={onQuote}
-                onReply={onReply}
-                onResolve={onResolve}
-                pendingWrites={pendingWrites}
-                provider={provider}
-                apply={apply}
-                fileDiffLookup={fileDiffLookup}
-                mentions={mentions}
-                reportRead={diffSlots.reportRead}
-              />
-            ) : (
-              <DiffPlaceholder message="Select a file to see its changes" />
-            )
-          }
-        </FileSlots>
+        {failedShown ? (
+          <PrDiffFailedNotice onRetry={onRetry} retryRef={failedRetryRef} />
+        ) : (
+          <FileSlots
+            slots={diffSlots}
+            target={diffTarget}
+            busy={diffSlots.holding || diffSlots.read.loading}
+          >
+            {(view) =>
+              view.kind === "file" ? (
+                <PrFileDiffSlot
+                  path={view.file}
+                  entity={view.entity}
+                  fileDiff={fileDiff}
+                  isPending={isPending}
+                  isError={isError}
+                  isPaused={isPaused}
+                  isFetching={isFetching}
+                  onRetry={onRetry}
+                  dataIsPlaceholder={dataIsPlaceholder}
+                  content={content}
+                  pairUnavailable={pairUnavailable}
+                  pairPaused={revsPaused}
+                  threads={threads}
+                  drafts={drafts}
+                  repoPath={repoPath}
+                  lens={lens}
+                  number={number}
+                  previewRev={previewRev}
+                  anchorCommit={blameRev ?? null}
+                  lineWidget={lineWidget}
+                  onQuote={onQuote}
+                  onReply={onReply}
+                  onResolve={onResolve}
+                  onEditComment={onEditComment}
+                  onDeleteComment={onDeleteComment}
+                  editHeld={editHeld}
+                  editHeldReason={editHeldReason}
+                  pendingWrites={pendingWrites}
+                  provider={provider}
+                  apply={apply}
+                  fileDiffLookup={fileDiffLookup}
+                  mentions={mentions}
+                  reportRead={diffSlots.reportRead}
+                />
+              ) : (
+                <DiffPlaceholder message="Select a file to see its changes" />
+              )
+            }
+          </FileSlots>
+        )}
       </main>
     </DetailRailRow>
   );
@@ -322,6 +479,9 @@ function PrFileDiffSlot({
   isFetching,
   onRetry,
   dataIsPlaceholder,
+  content,
+  pairUnavailable,
+  pairPaused,
   threads,
   drafts,
   repoPath,
@@ -333,6 +493,10 @@ function PrFileDiffSlot({
   onQuote,
   onReply,
   onResolve,
+  onEditComment,
+  onDeleteComment,
+  editHeld,
+  editHeldReason,
   pendingWrites,
   provider,
   apply,
@@ -351,6 +515,12 @@ function PrFileDiffSlot({
   isFetching: boolean;
   onRetry?: () => void;
   dataIsPlaceholder?: boolean;
+  /** The pull request's whole-file reads; absent = a hunk-only diff. */
+  content?: PrFileContent;
+  /** No whole-file reads will come for the current pair (a settled failure). */
+  pairUnavailable: boolean;
+  /** The read naming the current pair is parked offline with no answer. */
+  pairPaused: boolean;
   threads?: ReviewThreadOut[];
   drafts?: ReviewDraft[];
   repoPath?: string;
@@ -363,11 +533,6 @@ function PrFileDiffSlot({
   lineWidget?: LineWidget;
   reportRead: (read: SlotRead) => void;
 } & DiffThreadWiring) {
-  useSlotRead(reportRead, {
-    isPlaceholderData: dataIsPlaceholder ?? false,
-    isPending,
-    isPaused,
-  });
   // The parent builds the diff of its selected file; a held slot's file is
   // another section of the same in-memory patch, or failing a lookup, the diff
   // it showed for this file of this pull request. A slot with no diff of its
@@ -383,7 +548,7 @@ function PrFileDiffSlot({
     fileDiff !== undefined && own === undefined
       ? fileDiffLookup?.(path)
       : undefined;
-  const data =
+  const resolved =
     own ??
     (section !== undefined
       ? {
@@ -393,248 +558,274 @@ function PrFileDiffSlot({
           isTruncated: false,
         }
       : shown);
-
-  // Anchors for THIS slot's file only: threads (with a known line, not outdated)
-  // AND pending-review drafts on this path. Multiple items on the same side+line
-  // collapse into ONE stacked anchor (the diff library keeps a single render per
-  // side+line — last write wins — so threads + a draft here must share it).
-  const lineAnchors = useMemo<DiffLineAnchor[]>(() => {
-    const threadsBySideLine = new Map<string, ReviewThreadOut[]>();
-    for (const t of threads ?? []) {
-      if (t.path !== path || t.line <= 0 || t.isOutdated) continue;
-      const side = t.side === "old" ? "old" : "new";
-      const key = `${side}:${t.line}`;
-      const bucket = threadsBySideLine.get(key);
-      if (bucket) bucket.push(t);
-      else threadsBySideLine.set(key, [t]);
-    }
-    const draftsBySideLine = new Map<string, ReviewDraft[]>();
-    // Drafts only render when the store owner keys (repoPath/lens/number) are present.
-    if (repoPath !== undefined && lens !== undefined && number !== undefined) {
-      for (const d of drafts ?? []) {
-        if (d.path !== path || d.line <= 0) continue;
-        const key = `${d.side}:${d.line}`;
-        const bucket = draftsBySideLine.get(key);
-        if (bucket) bucket.push(d);
-        else draftsBySideLine.set(key, [d]);
-      }
-    }
-    const keys = new Set([
-      ...threadsBySideLine.keys(),
-      ...draftsBySideLine.keys(),
-    ]);
-    return [...keys].map((key) => {
-      const [side, line] = key.split(":");
-      const threadGroup = threadsBySideLine.get(key) ?? [];
-      const draftGroup = draftsBySideLine.get(key) ?? [];
+  // A renamed or copied file's old side is read at its source path, whichever
+  // branch above supplied the diff.
+  const oldPath =
+    resolved === undefined ? undefined : sectionOldPath(resolved.text);
+  const data =
+    resolved === undefined || oldPath === undefined
+      ? resolved
+      : { ...resolved, oldPath };
+  // Under Hide whitespace the slot draws a proven `-w` view of this file, or
+  // the forge section under a note; anchors and composers keep the section.
+  const [diffRoot, setDiffRoot] = useState<HTMLElement | null>(null);
+  const revs = ((): ForgeWhitespaceRevs => {
+    if (content)
       return {
-        side: side as "old" | "new",
-        line: Number(line),
-        render: () => (
-          <div className="flex flex-col gap-2">
-            {threadGroup.length > 0 && (
-              <DiffThreadAnchor
-                threads={threadGroup}
-                onQuote={onQuote}
-                onReply={onReply}
-                onResolve={onResolve}
-                pendingWrites={pendingWrites}
-                provider={provider}
-                apply={apply}
-                fileDiffLookup={fileDiffLookup}
-                mentions={mentions}
-              />
-            )}
-            {repoPath !== undefined &&
-              lens !== undefined &&
-              number !== undefined &&
-              draftGroup.map((d) => (
-                <DraftCommentCard
-                  key={d.id}
-                  repoPath={repoPath}
-                  lens={lens}
-                  number={number}
-                  draft={d}
-                />
-              ))}
-          </div>
-        ),
+        state: "ready",
+        oldRev: content.revs.oldSha,
+        newRev: content.revs.newSha,
+        source: content.source,
       };
-    });
-  }, [
+    if (pairUnavailable) return { state: "none" };
+    if (pairPaused) return { state: "paused" };
+    return { state: "pending" };
+  })();
+  const view = useForgeWhitespaceDiff({
+    plain: data,
+    placeholder: dataIsPlaceholder ?? false,
+    repo: repoPath,
+    entity,
     path,
-    threads,
-    drafts,
-    repoPath,
-    lens,
-    number,
-    onQuote,
-    onReply,
-    onResolve,
-    pendingWrites,
-    provider,
-    apply,
-    fileDiffLookup,
-    mentions,
-  ]);
+    revs,
+    root: diffRoot,
+  });
+  // A placeholder patch without this file (one only a newer head carries)
+  // leaves it waiting on the read, offline while that is parked, until the
+  // read fails: never an empty diff.
+  const awaiting =
+    data === undefined &&
+    (dataIsPlaceholder ?? false) &&
+    !refreshFailed({ isError, isPaused: isPaused ?? false, isFetching });
+  const pending = isPending || awaiting || view.pending;
+  useSlotRead(reportRead, {
+    isPlaceholderData: dataIsPlaceholder ?? false,
+    isPending: pending,
+    isPaused,
+  });
+
+  // Placements for THIS slot's file only: threads (with a known line, not
+  // outdated) AND pending-review drafts on this path, as data. An older head's
+  // placeholder keeps the placements of this slot's last own paint, and only
+  // while it paints that same text of this pull request and path: a thread can
+  // land before the patch of the head it names.
+  const livePlacements = JSON.stringify(
+    prPlacements(
+      path,
+      threads,
+      repoPath !== undefined && lens !== undefined && number !== undefined
+        ? drafts
+        : undefined,
+    ),
+  );
+  const text = data?.text;
+  const [lastOwn, setLastOwn] = useState<{
+    entity: string;
+    path: string;
+    text: string;
+    placements: string;
+  } | null>(null);
+  if (
+    !dataIsPlaceholder &&
+    text !== undefined &&
+    (lastOwn?.entity !== entity ||
+      lastOwn.path !== path ||
+      lastOwn.text !== text ||
+      lastOwn.placements !== livePlacements)
+  )
+    setLastOwn({ entity, path, text, placements: livePlacements });
+  const placements = !dataIsPlaceholder
+    ? livePlacements
+    : lastOwn !== null &&
+        lastOwn.entity === entity &&
+        lastOwn.path === path &&
+        lastOwn.text === text
+      ? lastOwn.placements
+      : "[]";
+  // Keyed on the placements' value, so a re-render that moves no placement
+  // hands the diff the same list.
+  const lineAnchors = useMemo<DiffLineAnchor[]>(
+    () =>
+      (JSON.parse(placements) as PrPlacement[]).map((p) => ({
+        side: p.side,
+        line: p.line,
+        ids: p.ids,
+        items: [
+          ...p.threadIds.map((id) => `${THREAD_ITEM}${id}`),
+          ...p.draftIds.map((id) => `${DRAFT_ITEM}${id}`),
+        ],
+      })),
+    [placements],
+  );
+  // Read by the diff on every render, held rows included: items resolve by id
+  // against the slot's CURRENT threads (all of them, so a thread that went
+  // outdated under an open editor keeps its held row) and drafts.
+  const owner =
+    repoPath !== undefined && lens !== undefined && number !== undefined
+      ? { repoPath, lens, number }
+      : undefined;
+  // By id, the first of a repeated id.
+  const threadById = new Map<string, ReviewThreadOut>();
+  for (const t of threads ?? [])
+    if (!threadById.has(t.id)) threadById.set(t.id, t);
+  const draftById = new Map<string, ReviewDraft>();
+  for (const d of drafts ?? [])
+    if (!draftById.has(d.id)) draftById.set(d.id, d);
+  const renderAnchor = (anchor: DiffLineAnchor) => {
+    const rowThreads = anchor.items.flatMap((k) =>
+      k.startsWith(THREAD_ITEM)
+        ? (threadById.get(k.slice(THREAD_ITEM.length)) ?? [])
+        : [],
+    );
+    const rowDrafts =
+      owner === undefined
+        ? []
+        : anchor.items.flatMap((k) =>
+            k.startsWith(DRAFT_ITEM)
+              ? (draftById.get(k.slice(DRAFT_ITEM.length)) ?? [])
+              : [],
+          );
+    if (rowThreads.length === 0 && rowDrafts.length === 0) return null;
+    return (
+      <PrAnchorBody
+        threads={rowThreads}
+        drafts={rowDrafts}
+        owner={owner}
+        onQuote={onQuote}
+        onReply={onReply}
+        onResolve={onResolve}
+        onEditComment={onEditComment}
+        onDeleteComment={onDeleteComment}
+        editHeld={editHeld}
+        editHeldReason={editHeldReason}
+        pendingWrites={pendingWrites}
+        provider={provider}
+        apply={apply}
+        fileDiffLookup={fileDiffLookup}
+        mentions={mentions}
+      />
+    );
+  };
 
   const widget = useSlotWidget(lineWidget);
   return (
-    <DiffContent
-      filePath={path}
-      data={data}
-      isPending={isPending}
-      isError={isError}
-      isPaused={isPaused}
-      isFetching={isFetching}
-      onRetry={onRetry}
-      dataIsPlaceholder={dataIsPlaceholder}
-      repoPath={repoPath}
-      previewRev={previewRev}
-      anchorCommit={anchorCommit}
-      lineAnchors={lineAnchors}
-      lineWidget={widget}
-    />
+    <div ref={setDiffRoot} className="contents">
+      <DiffContent
+        filePath={path}
+        data={view.data}
+        isPending={pending}
+        isError={isError}
+        isPaused={isPaused}
+        isFetching={isFetching}
+        onRetry={onRetry}
+        dataIsPlaceholder={dataIsPlaceholder}
+        repoPath={repoPath}
+        previewRev={previewRev}
+        contentRevs={
+          content
+            ? { oldRev: content.revs.oldSha, newRev: content.revs.newSha }
+            : undefined
+        }
+        imageRevs={
+          content
+            ? { old: content.revs.oldSha, new: content.revs.newSha }
+            : undefined
+        }
+        // From the first paint, so the diff records it as on screen.
+        forgePatch={{
+          source: content?.source ?? null,
+          scope: entity,
+          ...(pairUnavailable && { pairUnavailable }),
+        }}
+        whitespaceControl
+        whitespaceNote={view.note}
+        typechangeAnchors
+        anchorCommit={anchorCommit}
+        lineAnchors={lineAnchors}
+        renderAnchor={renderAnchor}
+        lineWidget={widget}
+      />
+    </div>
   );
 }
 
-/** Merge-confirm dialog. Presentational — the parent keeps the merge mutation
- *  (so its `busy` flag stays accurate) and passes `pending` + `onConfirm`. */
-export function MergePrDialog({
-  open,
-  onClose,
-  number,
-  host,
-  prNoun,
-  headRefName,
-  baseRefName,
-  strategyLabel,
-  deleteBranch,
-  onDeleteBranchChange,
-  headIsDefault,
-  deletionBlocked,
-  pending,
-  heldReason,
-  onConfirm,
-  auto = false,
-  stackNotice,
-  confirmLabel,
+/** One anchor row's items, by id: `ids` are the editor keep ids. */
+interface PrPlacement {
+  side: "old" | "new";
+  line: number;
+  threadIds: string[];
+  draftIds: string[];
+  ids: string[];
+}
+
+/** Multiple items on the same side+line collapse into ONE placement (the diff
+ *  library keeps a single render per side+line, last write wins). `drafts` is
+ *  absent while the draft store's owner keys are. */
+function prPlacements(
+  path: string,
+  threads: ReviewThreadOut[] | undefined,
+  drafts: ReviewDraft[] | undefined,
+): PrPlacement[] {
+  const bySideLine = new Map<string, PrPlacement>();
+  const at = (side: "old" | "new", line: number) => {
+    const key = `${side}:${line}`;
+    let p = bySideLine.get(key);
+    if (p === undefined) {
+      p = { side, line, threadIds: [], draftIds: [], ids: [] };
+      bySideLine.set(key, p);
+    }
+    return p;
+  };
+  for (const t of threads ?? []) {
+    if (t.path !== path || t.line <= 0 || t.isOutdated) continue;
+    const p = at(t.side === "old" ? "old" : "new", t.line);
+    p.threadIds.push(t.id);
+    p.ids.push(`reply:${t.id}`, ...t.comments.map((c) => `edit:${c.id}`));
+  }
+  const draftIds: { p: PrPlacement; id: string }[] = [];
+  for (const d of drafts ?? []) {
+    if (d.path !== path || d.line <= 0) continue;
+    draftIds.push({ p: at(d.side, d.line), id: d.id });
+  }
+  // Drafts follow every thread id in a row, as the editor keep lists them.
+  for (const { p, id } of draftIds) {
+    p.draftIds.push(id);
+    p.ids.push(`draft:${id}`);
+  }
+  return [...bySideLine.values()];
+}
+
+/** Item-id prefixes in a Files anchor's `items`. */
+const THREAD_ITEM = "thread:";
+const DRAFT_ITEM = "draft:";
+
+/** An anchor row's cards, from items already resolved against the slot's
+ *  current threads and drafts. `owner` is the draft store's key, absent while
+ *  any part of it is. */
+function PrAnchorBody({
+  threads,
+  drafts,
+  owner,
+  ...wiring
 }: {
-  open: boolean;
-  onClose: () => void;
-  number: number;
-  /** Provider name ("GitHub" / "GitLab" / "Bitbucket") — where the merge happens. */
-  host: string;
-  /** "pull request" / "merge request". */
-  prNoun: string;
-  headRefName: string;
-  baseRefName: string;
-  strategyLabel: string;
-  deleteBranch: boolean;
-  onDeleteBranchChange: (v: boolean) => void;
-  /** Head is the repo's default branch — every forge refuses to delete it, so
-   *  the delete-branch option is hidden entirely. */
-  headIsDefault: boolean;
-  /** A branch rule blocks deleting the head — the option shows but is disabled. */
-  deletionBlocked: boolean;
-  pending: boolean;
-  /** Holds the confirm with this reason (offline) while the dialog stays open. */
-  heldReason?: string;
-  onConfirm: () => void;
-  /** Arms merge-when-pipeline-succeeds instead of merging now (GitLab-only) —
-   *  reframes the copy + confirm button; the delete-branch checkbox rides the arm. */
-  auto?: boolean;
-  /** Extra scope this merge takes with it, shown above the options. Absent =
-   *  nothing extra to disclose: unstacked, a host whose stacked merges don't
-   *  cascade, or nothing still open below. Present is usually a cascading stack,
-   *  but can also be a hedge — that stack membership couldn't be confirmed. */
-  stackNotice?: string;
-  /** Overrides the confirm button's label so a stacked merge can name how many
-   *  PRs it lands. Absent = the strategy label, unchanged. */
-  confirmLabel?: string;
-}) {
+  threads: ReviewThreadOut[];
+  drafts: ReviewDraft[];
+  owner?: { repoPath: string; lens: RemoteLens; number: number };
+} & DiffThreadWiring) {
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(o) => {
-        if (!o) onClose();
-      }}
-    >
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle className="pr-8">
-            {auto ? "Auto-merge" : "Merge"} {prNoun} #{number}?
-          </DialogTitle>
-          <DialogDescription>
-            {auto ? (
-              <>
-                {strategyLabel} when the pipeline passes — merges{" "}
-                <span className="font-mono break-all">{headRefName}</span> into{" "}
-                <span className="font-mono break-all">{baseRefName}</span> on{" "}
-                {host} once the running pipeline succeeds. This cannot be easily
-                undone once it merges.
-              </>
-            ) : (
-              <>
-                {strategyLabel} — merges{" "}
-                <span className="font-mono break-all">{headRefName}</span> into{" "}
-                <span className="font-mono break-all">{baseRefName}</span> on{" "}
-                {host}. This cannot be easily undone.
-              </>
-            )}
-          </DialogDescription>
-        </DialogHeader>
-        {/* A stacked merge lands more than the PR on screen — say so above the
-            options, never only on the confirm button. */}
-        {stackNotice && <p className="text-xs text-warning">{stackNotice}</p>}
-        {/* Deleting the head after merge is offered only when it's actually
-            possible: never for the default branch (hidden — the forge refuses),
-            and disabled with a reason when a branch rule blocks its deletion. */}
-        {!headIsDefault && (
-          <label
-            className={cn(
-              "flex items-start gap-2 text-xs text-muted-foreground",
-              deletionBlocked
-                ? "cursor-not-allowed opacity-70"
-                : "cursor-pointer",
-            )}
-          >
-            <Checkbox
-              checked={deleteBranch && !deletionBlocked}
-              disabled={deletionBlocked}
-              onCheckedChange={(checked) =>
-                onDeleteBranchChange(checked === true)
-              }
-            />
-            <span className="min-w-0">
-              Delete <span className="font-mono break-all">{headRefName}</span>{" "}
-              on the remote after merging
-              {deletionBlocked && (
-                <span className="text-warning">
-                  {" "}
-                  — protected by a branch rule
-                </span>
-              )}
-            </span>
-          </label>
-        )}
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
-            Cancel
-          </Button>
-          {/* The running write outranks the hold, and having its own reason keeps
-              the button aria-disabled through either flip. */}
-          <DisabledReasonButton
-            disabled={pending || heldReason !== undefined}
-            reason={pending ? ACT_PENDING_REASON : heldReason}
-            onClick={onConfirm}
-          >
-            {pending && <Spinner data-icon="inline-start" />}
-            {auto ? "Enable auto-merge" : (confirmLabel ?? strategyLabel)}
-          </DisabledReasonButton>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <div className="flex flex-col gap-2">
+      {threads.length > 0 && <DiffThreadAnchor threads={threads} {...wiring} />}
+      {owner !== undefined &&
+        drafts.map((d) => (
+          <DraftCommentCard
+            key={d.id}
+            repoPath={owner.repoPath}
+            lens={owner.lens}
+            number={owner.number}
+            draft={d}
+          />
+        ))}
+    </div>
   );
 }
 

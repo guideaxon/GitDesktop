@@ -8,7 +8,7 @@
  *  explicit retrack (the mismatch menu's publish item). Drives ROUTING and the
  *  publish confirm's gate; success toasts claim outcomes through pushOutcome /
  *  pushSuccessCopy, never this flag alone. KEEP IN STEP with the backend's
- *  publish arm (`build_push_args`, git/remote.rs) and the twin predicate
+ *  publish arm (`build_push_args`, git/remote/push.rs) and the twin predicate
  *  branchPushLabel inlines (push-writes.ts). */
 export function willPublish(b: {
   upstream: string | null;
@@ -41,13 +41,10 @@ export function remoteHasBranch(
   return list?.some((r) => r.remote === remote && r.name === branch);
 }
 
-// The create decision is out of reach by design for: narrow or remapped fetch
-// refspecs and a git without the %(push) atoms (no destination git resolves), a
-// push remote with its own push refspecs or a mirror one (git's bare push runs
-// as configured, and git refuses an explicit refspec to a mirror), several
-// pushurls (the first is named; the push goes to all), force pushes (their own
-// confirm), and presence, which is remote-tracking refs as of the last fetch. It
-// claims a create only from facts git reports, with no network read.
+// The push-destination contract and its out-of-contract classes live on
+// `resolve_push_target` (git/remote/push.rs). This file claims a create only from
+// facts git reports (remote-tracking refs as of the last fetch), with no network
+// read.
 
 /** The bare-push create decision. A resolved destination that the remote is
  *  not known to have → true (ask); known present → false; an UNRESOLVED
@@ -311,6 +308,56 @@ export function destinationSlug(
   return url !== null && forgeShapedUrl(url) ? slugOf(url) : null;
 }
 
+/** The lowercased host of a forge-shaped URL (see {@link forgeShapedUrl}),
+ *  without user or port; a bracketed IPv6 literal keeps its brackets, as Rust
+ *  `remote_host` spells it. Null for anything it can't read. */
+export function forgeUrlHost(url: string): string | null {
+  const u = url.trim();
+  if (!forgeShapedUrl(u)) return null;
+  // An http(s) authority ends at the first `/`, `?` or `#`, an ssh one at `/`,
+  // an scp one at the first `:`, as Rust `split_remote_url` cuts them; the user
+  // part ends at the last `@`. An scp `@[` before the first `/` reads null here.
+  const scheme = /^(?:https?:\/\/([^/?#]*)|ssh:\/\/([^/]*))/i.exec(u);
+  if (!scheme && u.split("/")[0].includes("@[")) return null;
+  const span = scheme ? (scheme[1] ?? scheme[2]) : u.slice(0, u.indexOf(":"));
+  const authority = span.slice(span.lastIndexOf("@") + 1);
+  const host = authority.startsWith("[")
+    ? /^\[[^\]/]+\]/.exec(authority)?.[0]
+    : authority.split(":")[0];
+  return host ? host.toLowerCase() : null;
+}
+
+/** Whether publishing `branch` to the remote behind `pushUrl` updates the fork
+ *  pull request `match` describes (its head repository and head branch) rather
+ *  than creating a separate copy: then the fork guard has nothing to warn about.
+ *  Host and slug compare case-insensitively; a null or unparsable URL, or an
+ *  empty `headRepoHost`, answers false, so the guard shows. */
+export function publishUpdatesForkPr(
+  match: {
+    headRepoOwner: string;
+    headRepoName: string;
+    headRefName: string;
+    headRepoHost: string;
+  },
+  pushUrl: string | null,
+  branch: string,
+  slugOf: (url: string) => string | null,
+): boolean {
+  if (branch !== match.headRefName) return false;
+  const slug = destinationSlug(pushUrl, slugOf);
+  if (slug === null || pushUrl === null) return false;
+  const host = forgeUrlHost(pushUrl);
+  // Typed required, but a wire match from a backend that doesn't fill it yet
+  // arrives without it: anything but a non-empty string is not exempt.
+  const headHost: unknown = match.headRepoHost;
+  if (typeof headHost !== "string" || headHost === "") return false;
+  if (host === null || host !== headHost.toLowerCase()) return false;
+  return (
+    slug.toLowerCase() ===
+    `${match.headRepoOwner}/${match.headRepoName}`.toLowerCase()
+  );
+}
+
 /** One run of prompt text; `mono` marks a ref, remote or slug. */
 export interface CopySegment {
   text: string;
@@ -389,26 +436,4 @@ export function publishConfirmBody(o: {
  *  action ("Didn't publish <branch> …"). */
 export function publishConfirmTitle(branch: string): string {
   return `Publish ${branch}?`;
-}
-
-/** Whether one of `pushes` is sending `branch`. A HEAD push names no branch
- *  (push-writes.ts BranchPushState.branch null) and counts as both the branch it
- *  recorded starting on (`startedOn`) and the current branch, or ANY branch
- *  while the current name is unknown, failing toward refusal: the hold costs one
- *  toast, a miss moves the ref mid-send. The current branch holds because the
- *  backend pins (`-u`) the HEAD it reads when the IPC call lands, which a
- *  checkout outside the app can move before the app's status re-read. It holds
- *  for a bare push too, which resolves HEAD only at spawn, after the
- *  network-lock wait. Limit: two checkouts during one push waiting on that lock
- *  (A to B to C) leave the branch git sends (B) unheld. */
-export function pushesBranch(
-  pushes: readonly { branch: string | null; startedOn?: string | null }[],
-  branch: string,
-  currentName: string | null,
-): boolean {
-  return pushes.some((p) => {
-    if (p.branch !== null) return p.branch === branch;
-    if ((p.startedOn ?? null) === branch) return true;
-    return currentName === null || currentName === branch;
-  });
 }

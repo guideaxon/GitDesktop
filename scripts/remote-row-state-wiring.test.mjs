@@ -7,9 +7,13 @@
 //   cached list page of the repo's lens, inside its success callback, right
 //   after the call that arms the delayed list re-read (it doesn't wait for the
 //   re-read to fire; push-recheck-family.test.mjs pins that call and its gate),
-//   and no other write does; of the issue lifecycle writes only close and
-//   reopen hand the helper a state, whose write keys from the target its
-//   onMutate fixes, and nothing else in src/ calls the five forge state writes;
+//   and no other write does; a merge also re-files, after its own row and under
+//   the same queued gate (which holds its landed mark too), the stack layers it
+//   took with it, and its re-read, armed first for every outcome, owes the
+//   lens's issue lists and issue details, and a queued outcome's own details;
+//   of the issue lifecycle writes only close and reopen hand the helper a
+//   state, whose write keys from the target its onMutate fixes, and nothing
+//   else in src/ calls the five forge state writes;
 // - the issue picker offers open and closed issues unfiltered by state and
 //   lists a number once, the linked-issue chips rank off the filtered open rows
 //   alone, and the stack offer keeps its open page RAW (the detector's
@@ -97,12 +101,29 @@ const helperWrite = ({ family, row }) =>
   `queryClient.setQueriesData<${row}[]>({ queryKey: repoKeys.${family}(repo), predicate: (q) => q.queryKey[3] === lens }, (page) => { const next = patchRowState(page, number, state); return next === page ? undefined : next; })`;
 
 /** The PR state writes and the state each re-files its row under; `gate` is
- *  the condition the patch must sit under, sharing the block whose FIRST
- *  statement arms the list re-read. */
+ *  the condition every patch and every `gated` call must sit under, in a block
+ *  that follows onSuccess's FIRST statement, the list re-read, which arms for
+ *  every outcome. A merge also re-files the stack layers it took with it
+ *  (`cascade`, after its own row's patch) and owes the re-read the lens's issue
+ *  lists and issue details beside the PR rows, plus a queued outcome's own
+ *  details (`rereadKeys`). */
 const PR_HOOKS = {
-  useMergePr: { state: "MERGED", gate: "if (!data.queued)" },
-  useClosePr: { state: "CLOSED", gate: null },
-  useReopenPr: { state: "OPEN", gate: null },
+  useMergePr: {
+    state: "MERGED",
+    gate: "if (!data.queued)",
+    gated: ["markMergeLanded("],
+    patches: 2,
+    cascade:
+      'for (const n of data.cascaded) patchPrListState(queryClient, repo, args.lens, n, "MERGED");',
+    rereadKeys: [
+      "...prStateRecheckKeys(repo, args.lens)",
+      "[...repoKeys.issueList(repo), args.lens]",
+      '["repo", repo, "issue", args.lens]',
+      "...(data.queued ? [prDetailsOptions(repo, args.number, args.lens).queryKey] : [])",
+    ],
+  },
+  useClosePr: { state: "CLOSED", gate: null, patches: 1 },
+  useReopenPr: { state: "OPEN", gate: null, patches: 1 },
 };
 const prPatch = (state) =>
   `patchPrListState(queryClient, repo, args.lens, args.number, "${state}");`;
@@ -255,6 +276,39 @@ function blockAfter(view, re, from, to) {
   return close < 0 ? null : [open, close];
 }
 
+/** The depth-0 elements of a normalized array literal, each trimmed, or null
+ *  when `text` is not one array literal: a key owed only inside a spread,
+ *  a call or a conditional is not an element of its own. */
+function arrayElements(text) {
+  const t = text.trim();
+  if (!t.startsWith("[") || !t.endsWith("]")) return null;
+  const parts = [];
+  let depth = 0;
+  let at = 1;
+  let quote = null;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (quote !== null) {
+      if (c === "\\") i++;
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") quote = c;
+    else if ("([{".includes(c)) depth++;
+    else if (")]}".includes(c)) {
+      depth--;
+      if (depth === 0 && i !== t.length - 1) return null;
+    } else if (c === "," && depth === 1) {
+      parts.push(t.slice(at, i).trim());
+      at = i + 1;
+    }
+  }
+  if (depth !== 0 || quote !== null) return null;
+  const last = t.slice(at, -1).trim();
+  if (last !== "") parts.push(last);
+  return parts;
+}
+
 /** The top-level argument texts (normalized) of the call or parameter list
  *  whose `(` sits at `open`, or null when it never closes. */
 function argsAt(view, open) {
@@ -374,8 +428,12 @@ function checkRemoteListState(raw) {
       );
   }
 
-  // Arm 2: in onSuccess, right after arming the re-read, re-file the PR's row.
-  for (const [name, { state, gate }] of Object.entries(PR_HOOKS)) {
+  // Arm 2: in onSuccess, right after arming the re-read, re-file the PR's row
+  // (and, for a merge, the stack layers it took with it).
+  for (const [
+    name,
+    { state, gate, gated = [], patches: wanted, cascade, rereadKeys },
+  ] of Object.entries(PR_HOOKS)) {
     const u = unit(PR_ACTIONS, name);
     if (!u) continue;
     const { view } = u;
@@ -391,39 +449,84 @@ function checkRemoteListState(raw) {
       continue;
     }
     const body = view.code.slice(success[0], success[1] + 1);
-    if (patches.length !== 1)
+    if (patches.length !== wanted)
       problems.push(
-        `${PR_ACTIONS} ${name}: expected one patchPrListState call, found ${patches.length}`,
+        `${PR_ACTIONS} ${name}: expected ${wanted} patchPrListState call${wanted === 1 ? "" : "s"}, found ${patches.length}`,
       );
-    else if (patches[0] < success[0] || patches[0] > success[1])
-      problems.push(`${PR_ACTIONS} ${name}: the patch is not in onSuccess`);
-    if (!norm(body).includes(prPatch(state)))
+    if (patches.some((at) => at < success[0] || at > success[1]))
+      problems.push(`${PR_ACTIONS} ${name}: a patch is not in onSuccess`);
+    const own = norm(body).indexOf(prPatch(state));
+    if (own < 0)
       problems.push(
         `${PR_ACTIONS} ${name}: does not re-file its row as "${state}"`,
       );
+    if (cascade !== undefined) {
+      const at = norm(body).indexOf(cascade);
+      if (at < 0)
+        problems.push(
+          `${PR_ACTIONS} ${name}: does not re-file the stack layers it merged`,
+        );
+      else if (own >= 0 && at < own)
+        problems.push(
+          `${PR_ACTIONS} ${name}: the stack layers' patch must follow the PR's own`,
+        );
+    }
     const reread = view.code.indexOf("recheckListsLater(", success[0]);
-    if (reread < 0 || reread > success[1] || patches[0] < reread)
+    if (reread < 0 || reread > success[1] || patches.some((at) => at < reread))
       problems.push(
         `${PR_ACTIONS} ${name}: the patch must follow the call that arms the list re-read`,
       );
+    if (rereadKeys !== undefined && reread >= 0 && reread < success[1]) {
+      const open = reread + "recheckListsLater".length;
+      const owed = arrayElements(argsAt(view, open)?.[2] ?? "");
+      if (owed === null)
+        problems.push(
+          `${PR_ACTIONS} ${name}: the list re-read's keys are not an array literal`,
+        );
+      else
+        for (const key of rereadKeys)
+          if (!owed.includes(key))
+            problems.push(
+              `${PR_ACTIONS} ${name}: the list re-read does not owe ${key}`,
+            );
+    }
     if (gate !== null) {
-      const adjacent = new RegExp(
-        `${escapeRe(gate)}\\s*\\{\\s*recheckListsLater\\(`,
-      );
-      const gated = blockAfter(
+      const block = blockAfter(
         view,
         new RegExp(`${escapeRe(gate)}\\s*\\{`),
         success[0],
         success[1],
       );
-      if (!adjacent.test(body) || !gated)
+      const outside = (at) => !block || at < block[0] || at > block[1];
+      if (!/^\{\s*recheckListsLater\(/.test(body))
         problems.push(
-          `${PR_ACTIONS} ${name}: \`${gate}\` must open a block whose first statement arms the list re-read`,
+          `${PR_ACTIONS} ${name}: onSuccess's first statement must arm the list re-read`,
         );
-      else if (patches[0] < gated[0] || patches[0] > gated[1])
+      if (!block)
         problems.push(
-          `${PR_ACTIONS} ${name}: the patch is not guarded by \`${gate}\``,
+          `${PR_ACTIONS} ${name}: \`${gate}\` must open a block in onSuccess`,
         );
+      else {
+        if (indicesOf(view, "recheckListsLater(", block[0], block[1]).length)
+          problems.push(
+            `${PR_ACTIONS} ${name}: the list re-read must arm for every outcome, outside \`${gate}\``,
+          );
+        if (patches.some(outside))
+          problems.push(
+            `${PR_ACTIONS} ${name}: the patch is not guarded by \`${gate}\``,
+          );
+      }
+      for (const call of gated) {
+        const at = indicesOf(view, call, success[0], success[1]);
+        if (at.length === 0)
+          problems.push(
+            `${PR_ACTIONS} ${name}: does not call ${call.slice(0, -1)}`,
+          );
+        else if (block && at.some(outside))
+          problems.push(
+            `${PR_ACTIONS} ${name}: ${call.slice(0, -1)} is not guarded by \`${gate}\``,
+          );
+      }
     }
   }
 
@@ -854,28 +957,179 @@ test("an axis inserted before state, or a longer key builder, fails", () => {
   );
 });
 
+/** The merge's queued gate from its own row's patch to its closing brace: the
+ *  own patch, then the stack layers' loop, then the brace. */
+const MERGE_OWN = `          ${prPatch("MERGED")}\n`;
+const MERGE_CASCADE =
+  "          for (const n of data.cascaded)\n" +
+  '            patchPrListState(queryClient, repo, args.lens, n, "MERGED");\n';
+const MERGE_TAIL = `${MERGE_OWN}${MERGE_CASCADE}        }\n`;
+/** The merge's onSuccess head, and its list re-read statement whole. */
+const MERGE_SUCCESS =
+  "onSuccess: (data, args) => {\n        recheckListsLater(";
+const MERGE_GATE = "        if (!data.queued) {\n";
+const MERGE_MARK =
+  "          markMergeLanded(queryClient, repo, args.lens, args.number);\n";
+/** The merge's `recheckListsLater(…);` statement with its line break, cut from
+ *  `t`, or a failed assertion when it isn't where the gate tests expect. */
+function mergeReread(t) {
+  const start = t.indexOf(MERGE_SUCCESS);
+  assert.ok(start >= 0, "the merge's onSuccess head moved");
+  const from = t.lastIndexOf("\n", start + MERGE_SUCCESS.length) + 1;
+  const to = t.indexOf("        ]);\n", from) + "        ]);\n".length;
+  assert.ok(to > from && t.indexOf(MERGE_GATE, from) === to);
+  return t.slice(from, to);
+}
+
 test("a merge patch outside the queued gate, or ahead of the call arming the re-read, fails", () => {
   const outside = mutate(realSources(), PR_ACTIONS, (t) =>
+    t.replace(MERGE_TAIL, `${MERGE_CASCADE}        }\n  ${MERGE_OWN}`),
+  );
+  assertFlags(
+    outside,
+    `${PR_ACTIONS} useMergePr: the patch is not guarded by \`if (!data.queued)\``,
+  );
+  const ahead = mutate(realSources(), PR_ACTIONS, (t) =>
     t.replace(
-      '          patchPrListState(queryClient, repo, args.lens, args.number, "MERGED");\n        }',
-      '        }\n        patchPrListState(queryClient, repo, args.lens, args.number, "MERGED");',
+      MERGE_SUCCESS,
+      `onSuccess: (data, args) => {\n        ${prPatch("MERGED")}\n        recheckListsLater(`,
+    ),
+  );
+  assertFlags(
+    ahead,
+    `${PR_ACTIONS} useMergePr: onSuccess's first statement must arm the list re-read`,
+  );
+  assertFlags(
+    ahead,
+    `${PR_ACTIONS} useMergePr: the patch must follow the call that arms the list re-read`,
+  );
+  const dropped = mutate(realSources(), PR_ACTIONS, (t) =>
+    t.replace(MERGE_OWN, ""),
+  );
+  assertFlags(dropped, "useMergePr", "found 1");
+  assertFlags(dropped, "useMergePr", 'does not re-file its row as "MERGED"');
+});
+
+test("a merge list re-read moved under or after the queued gate fails", () => {
+  const first = `${PR_ACTIONS} useMergePr: onSuccess's first statement must arm the list re-read`;
+  const regated = mutate(realSources(), PR_ACTIONS, (t) => {
+    const reread = mergeReread(t);
+    return t.replace(reread, "").replace(MERGE_GATE, `${MERGE_GATE}${reread}`);
+  });
+  assertFlags(regated, first);
+  assertFlags(
+    regated,
+    `${PR_ACTIONS} useMergePr: the list re-read must arm for every outcome, outside \`if (!data.queued)\``,
+  );
+  const after = mutate(realSources(), PR_ACTIONS, (t) => {
+    const reread = mergeReread(t);
+    return t
+      .replace(reread, "")
+      .replace(MERGE_TAIL, () => `${MERGE_TAIL}${reread}`);
+  });
+  assertFlags(after, first);
+  assertFlags(
+    after,
+    `${PR_ACTIONS} useMergePr: the patch must follow the call that arms the list re-read`,
+  );
+});
+
+test("a merge whose landed mark leaves the queued gate, or goes, fails", () => {
+  const outside = mutate(realSources(), PR_ACTIONS, (t) =>
+    t
+      .replace(MERGE_MARK, "")
+      .replace(MERGE_GATE, () => `${MERGE_MARK.slice(2)}${MERGE_GATE}`),
+  );
+  assertFlags(
+    outside,
+    `${PR_ACTIONS} useMergePr: markMergeLanded is not guarded by \`if (!data.queued)\``,
+  );
+  assertFlags(
+    mutate(realSources(), PR_ACTIONS, (t) => t.replace(MERGE_MARK, "")),
+    `${PR_ACTIONS} useMergePr: does not call markMergeLanded`,
+  );
+});
+
+test("a merge that drops the stack layers' patch, or moves it outside the queued gate, fails", () => {
+  const dropped = mutate(realSources(), PR_ACTIONS, (t) =>
+    t.replace(MERGE_CASCADE, ""),
+  );
+  assertFlags(dropped, "useMergePr", "found 1");
+  assertFlags(dropped, "useMergePr", "does not re-file the stack layers");
+  const outside = mutate(realSources(), PR_ACTIONS, (t) =>
+    t.replace(
+      MERGE_TAIL,
+      `${MERGE_OWN}        }\n${MERGE_CASCADE.replace(/^ {2}/gm, "")}`,
     ),
   );
   assertFlags(outside, "useMergePr", "not guarded");
-  const ahead = mutate(realSources(), PR_ACTIONS, (t) =>
+  const before = mutate(realSources(), PR_ACTIONS, (t) =>
+    t.replace(MERGE_TAIL, `${MERGE_CASCADE}${MERGE_OWN}        }\n`),
+  );
+  assertFlags(before, "useMergePr", "must follow the PR's own");
+});
+
+test("a merge whose list re-read stops owing the lens's issue lists or details fails", () => {
+  const keys = [
+    "          [...repoKeys.issueList(repo), args.lens],\n",
+    '          ["repo", repo, "issue", args.lens],\n',
+  ];
+  const lensless = [
+    "          [...repoKeys.issueList(repo)],\n",
+    '          ["repo", repo, "issue"],\n',
+  ];
+  for (const [i, key] of keys.entries()) {
+    const owed = PR_HOOKS.useMergePr.rereadKeys[i + 1];
+    assertFlags(
+      mutate(realSources(), PR_ACTIONS, (t) => t.replace(key, "")),
+      "useMergePr",
+      `does not owe ${owed}`,
+    );
+    assertFlags(
+      mutate(realSources(), PR_ACTIONS, (t) => t.replace(key, lensless[i])),
+      "useMergePr",
+      `does not owe ${owed}`,
+    );
+    // Still spelled inside the list, but owed for one lens only or only
+    // through a call: neither is the key as an element of its own.
+    const bare = key.trim().replace(/,$/, "");
+    for (const wrapped of [
+      `          ...(args.lens === "origin" ? [${bare}] : []),\n`,
+      `          someFn(${bare}),\n`,
+    ])
+      assertFlags(
+        mutate(realSources(), PR_ACTIONS, (t) => t.replace(key, wrapped)),
+        "useMergePr",
+        `does not owe ${owed}`,
+      );
+  }
+  const notArray = mutate(realSources(), PR_ACTIONS, (t) =>
     t.replace(
-      "if (!data.queued) {\n          recheckListsLater(",
-      'if (!data.queued) {\n          patchPrListState(queryClient, repo, args.lens, args.number, "MERGED");\n          recheckListsLater(',
+      `recheckListsLater(queryClient, repo, [\n          ...prStateRecheckKeys(repo, args.lens),\n`,
+      "recheckListsLater(queryClient, repo, owedKeys(repo, args.lens), [\n",
     ),
   );
-  assertFlags(ahead, "useMergePr", "first statement arms the list re-read");
-  const dropped = mutate(realSources(), PR_ACTIONS, (t) =>
-    t.replace(
-      '          patchPrListState(queryClient, repo, args.lens, args.number, "MERGED");\n',
-      "",
-    ),
-  );
-  assertFlags(dropped, "useMergePr", "found 0");
+  assertFlags(notArray, "useMergePr", "are not an array literal");
+});
+
+test("a merge whose list re-read stops owing a queued outcome's details fails", () => {
+  const owed = `${PR_ACTIONS} useMergePr: the list re-read does not owe ${PR_HOOKS.useMergePr.rereadKeys[3]}`;
+  const queued =
+    "          ...(data.queued\n" +
+    "            ? [prDetailsOptions(repo, args.number, args.lens).queryKey]\n" +
+    "            : []),\n";
+  for (const edit of [
+    "",
+    "          prDetailsOptions(repo, args.number, args.lens).queryKey,\n",
+    "          ...(!data.queued\n            ? [prDetailsOptions(repo, args.number, args.lens).queryKey]\n            : []),\n",
+  ])
+    assertFlags(
+      mutate(realSources(), PR_ACTIONS, (t) => {
+        assert.ok(t.includes(queued), "the queued details key moved");
+        return t.replace(queued, edit);
+      }),
+      owed,
+    );
 });
 
 test("a close or reopen that re-files under the wrong state, or not at all, fails", () => {

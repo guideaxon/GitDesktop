@@ -426,6 +426,9 @@ function AxisHeader({
             // A mouse focus would scroll this sticky button "into view" first,
             // nudging the lane before the jump; the jump is the only scroll.
             onMouseDown={(e) => {
+              // A side button is Back or Forward and moves no focus; the window
+              // listener has already prevented it.
+              if (e.button === 3 || e.button === 4) return;
               e.preventDefault();
               e.currentTarget.focus({ preventScroll: true });
             }}
@@ -651,6 +654,7 @@ export function ProjectsRoadmapView({
   selectedIds,
   selectionSize,
   busyItemId,
+  openingItemId,
   peekItemId,
   items,
   sources,
@@ -676,6 +680,9 @@ export function ProjectsRoadmapView({
   selectedIds: ReadonlySet<string>;
   selectionSize: number;
   busyItemId: string | null;
+  /** The row whose open has outlasted the wait threshold: busy, bar included,
+   *  never disabled. */
+  openingItemId: string | null;
   peekItemId: string | null;
   /** Every item the view draws, folded sections included — the range spans them
    *  all, so folding a section doesn't re-scale the lane. */
@@ -906,6 +913,8 @@ export function ProjectsRoadmapView({
   useEffect(() => {
     if (scrollEl === null) return;
     const onPress = (e: PointerEvent) => {
+      // A side button is Back or Forward, which changes no grid state.
+      if (e.button === 3 || e.button === 4) return;
       const inside = e.target instanceof Node && scrollEl.contains(e.target);
       pressInGridRef.current = inside;
       if (!inside) ownsFocusRef.current = false;
@@ -952,7 +961,12 @@ export function ProjectsRoadmapView({
     }
     const key = el.closest<HTMLElement>("[data-row-key]")?.dataset.rowKey;
     const entry = rows.find((row) => row.key === key);
-    if (entry?.kind === "item" && el.closest("[data-title-open]") !== null)
+    // One open per multi-click gesture; a keyboard click's `detail` is 0.
+    if (
+      entry?.kind === "item" &&
+      el.closest("[data-title-open]") !== null &&
+      e.detail <= 1
+    )
       onActivate(entry.item);
   }
 
@@ -1069,7 +1083,9 @@ export function ProjectsRoadmapView({
                   laneWidth={laneWidth}
                   selected={selected}
                   checked={selected && selectionSize >= 2}
-                  busy={item.itemId === busyItemId}
+                  busy={
+                    item.itemId === busyItemId || item.itemId === openingItemId
+                  }
                   peek={item.itemId === peekItemId}
                   tabCol={
                     tabStopRow === vi.index ? (tabStop?.colIndex ?? 0) : null

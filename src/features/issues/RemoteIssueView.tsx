@@ -9,10 +9,12 @@ import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { DetailTitleRow } from "@/components/detail-title-row";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { HeldFrame, heldParentProps } from "@/components/held-frame";
 import { ListRowSkeletons } from "@/components/list-row-skeleton";
 import { Markdown } from "@/components/markdown/markdown";
+import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import type { MarkdownEditorHandle } from "@/components/markdown-editor";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { RelativeTime } from "@/components/relative-time";
@@ -38,6 +40,7 @@ import { ConversationScrollArea } from "@/features/conversations/ConversationScr
 import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialog";
 import {
   EditTitleBodyDialog,
+  rereadEditedItem,
   useEditTitleBody,
 } from "@/features/conversations/EditTitleBodyDialog";
 import { makeQuoteReply } from "@/features/conversations/quoteReply";
@@ -61,13 +64,34 @@ import {
   type TimelineEntry,
   TimelineEventRow,
 } from "@/features/pulls/PrTimeline";
+import {
+  failCommentPost,
+  landCommentPost,
+  withFailedReferences,
+} from "@/lib/attachments/comment-post";
+import {
+  ATTACHING_REASON,
+  uploadingReason,
+} from "@/lib/attachments/references";
+import {
+  beginAttachmentPost,
+  draftKeyFor,
+  endDraftAttachments,
+} from "@/lib/attachments/store";
+import { useAttachmentSupport } from "@/lib/attachments/use-attachment-support";
+import {
+  useAttachmentOwner,
+  useDraftAttachments,
+} from "@/lib/attachments/use-draft-attachments";
 import { copyText } from "@/lib/clipboard";
 import { entityKeyNumber, entityKeyScope } from "@/lib/entity-hold";
 import { presentError } from "@/lib/error-summary";
+import { focusIsLost } from "@/lib/focus-lost";
 import type { LockReason, MinimizeReason } from "@/lib/git/api";
 import { useForgeGhHost } from "@/lib/git/host";
 import {
   forgeFeatureReady,
+  issueDetailsOptions,
   pendingIssueWrite,
   repoKeys,
   TRIAGE_ACCESS_ITEM_REASON,
@@ -102,6 +126,8 @@ import {
 } from "@/lib/git/queries";
 import {
   type IssueInfo,
+  type IssueListPage,
+  listPageRows,
   OPEN_IN_BROWSER,
   type RemoteLens,
   savedProvider,
@@ -169,12 +195,15 @@ function cachedIssueRow(
   lens: RemoteLens,
   number: number,
 ): IssueInfo | undefined {
-  for (const [key, rows] of queryClient.getQueriesData<IssueInfo[]>({
+  for (const [key, page] of queryClient.getQueriesData<
+    IssueInfo[] | IssueListPage
+  >({
     queryKey: repoKeys.issueList(repo),
   })) {
+    const rows = listPageRows(page);
     // `useIssueList`'s key: index 3 is the lens, and a fork numbers its
     // issues independently of its parent.
-    if (key[3] !== lens || !Array.isArray(rows)) continue;
+    if (key[3] !== lens || !rows) continue;
     const row = rows.find((r) => r.number === number);
     if (row) return row;
   }
@@ -351,6 +380,7 @@ export function RemoteIssueView({
   // Either direction would be a guess while the lock state is unknown.
   const lockUnknownSuffix = lockSuffix || " — couldn't check lock state";
   const selectIssue = useUiStore((s) => s.selectIssue);
+  const markLinkHop = useUiStore((s) => s.markLinkHop);
   const openPr = useUiStore((s) => s.openPr);
   const repoName = useUiStore((s) => s.repoName);
   const liveRepoPath = useUiStore((s) => s.repoPath);
@@ -491,16 +521,67 @@ export function RemoteIssueView({
   const [transferOpen, setTransferOpen] = useState(false);
   const [transferDest, setTransferDest] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
+  // The edit draft is keyed on the selected issue, the one the write addresses.
+  const editDraftKey = draftKeyFor("issue-edit", issueIdentity);
   const edit = useEditTitleBody({
-    onSave: async ({ title, body }) => {
-      await editIssue.mutateAsync({ number, title, body });
-    },
+    onSave: ({ title, body }, begin) =>
+      editIssue.mutateAsync({
+        number,
+        title,
+        body,
+        attachments: begin?.(body),
+      }),
     successToast: "Issue updated",
+    fresh:
+      details.data === undefined || detailsStale
+        ? null
+        : { title: details.data.title, body: details.data.body },
+    attach: {
+      draftKey: editDraftKey,
+      kind: "issue",
+      reread: () =>
+        rereadEditedItem(
+          queryClient,
+          issueDetailsOptions(repoPath, number, lens).queryKey,
+        ),
+    },
+  });
+  const editAttachOwner = useAttachmentOwner("issue-edit", true);
+  const editAttachGate = useAttachmentSupport({
+    forge: forge.data,
+    access: writeAccess.data,
+    enabled: edit.open,
+  });
+  const editAttachments = useDraftAttachments({
+    draftKey: editDraftKey,
+    owner: editAttachOwner,
+    gateReason: editAttachGate,
+    holdReason: null,
+    writeDraft: (key, update) => {
+      if (edit.ownsDraft(key))
+        edit.form.setFieldValue("body", (prev) => update(prev));
+    },
   });
   // A different issue must never inherit this one's open delete/transfer/edit
   // dialogs — a render-time state adjustment, not an effect. The SHOWN identity
   // keys the draft and the sidebar below, remounting its per-issue drafts.
   const compose = useKeyedEntityState(shownIdentity, "");
+  const attachOwner = useAttachmentOwner("issue-comment", true);
+  const attachGate = useAttachmentSupport({
+    forge: forge.data,
+    access: writeAccess.data,
+    enabled: canComment,
+  });
+  // The composer lays its own hold over this one; the draft key carries the
+  // shown identity, so a late stage appends to the draft it started for.
+  const attachments = useDraftAttachments({
+    draftKey: draftKeyFor("issue-comment", shownIdentity),
+    owner: attachOwner,
+    gateReason: attachGate,
+    holdReason: null,
+    writeDraft: (key, update) =>
+      compose.setFor(key.slice(key.indexOf("|") + 1), update),
+  });
   const [lastIdentity, setLastIdentity] = useState(issueIdentity);
   if (issueIdentity !== lastIdentity) {
     setLastIdentity(issueIdentity);
@@ -614,6 +695,11 @@ export function RemoteIssueView({
     if (document.activeElement === document.body)
       focusHost.current?.focus({ preventScroll: true });
   }, [viewFrame]);
+  // A landing (mount, or an `<Activity>` show, which replays this setup) takes
+  // focus that was lost: a reveal leaves it on the hidden tab's control.
+  useLayoutEffect(() => {
+    if (focusIsLost()) focusHost.current?.focus({ preventScroll: true });
+  }, []);
   // Every arm draws inside the same host and frame, so React keeps both nodes
   // (and the frame's focus sink) through each swap, and a Retry's focus lands
   // on the host.
@@ -814,7 +900,9 @@ export function RemoteIssueView({
       case commenting !== undefined:
         return pendingWriteReason(
           commenting.paused,
-          COMMENT_POST_PENDING_REASON,
+          attachments.posting > 0
+            ? uploadingReason(attachments.posting, "posting")
+            : COMMENT_POST_PENDING_REASON,
         );
       case closing !== undefined:
         return pendingWriteReason(closing.paused, "Closing this issue…");
@@ -824,9 +912,15 @@ export function RemoteIssueView({
         return undefined;
     }
   })();
-  // Close's own hold: the shared terms, then offline.
-  const closeBlocked = busy || triageBlocked || !!offlineHold;
-  const closeReason = triageReason ?? composerReason ?? offlineHold;
+  // A riding draft waits for a stage in flight, like Comment does.
+  const draftRidesStateChange = canComment && !!compose.value.trim();
+  const rideHold =
+    draftRidesStateChange && attachments.attaching ? ATTACHING_REASON : null;
+  // Close's own hold: the shared terms, then offline, then the riding draft's.
+  const closeBlocked =
+    busy || triageBlocked || !!offlineHold || rideHold !== null;
+  const closeReason =
+    triageReason ?? composerReason ?? offlineHold ?? rideHold ?? undefined;
   const comments = issue.comments.filter((c) => hasVisibleBody(c.body));
 
   function submitComment() {
@@ -836,13 +930,35 @@ export function RemoteIssueView({
     // synthetic comment optimistically; on error restore the draft, but only if
     // that issue's composer is still empty so we never clobber newly-typed text.
     const submittedFor = issueIdentity;
+    const draftKey = draftKeyFor("issue-comment", submittedFor);
+    const ticket = beginAttachmentPost(
+      draftKey,
+      body,
+      hostedImagesFor(mentions.refs?.repoPath, mentions.ghHost) !== undefined,
+    );
     compose.set("");
     void comment
-      .mutateAsync({ number, body, author: forge.data?.login ?? "You" })
-      .catch((e) => {
-        compose.setFor(submittedFor, (prev) => (prev.trim() ? prev : body));
-        onError(e);
-      });
+      .mutateAsync({
+        number,
+        body,
+        author: forge.data?.login ?? "You",
+        attachments: ticket?.refs,
+        postToken: ticket?.token,
+      })
+      .then(
+        (outcome) => {
+          const failed = landCommentPost(draftKey, ticket, body, outcome);
+          if (failed !== null)
+            compose.setFor(submittedFor, (prev) =>
+              withFailedReferences(prev, failed),
+            );
+        },
+        (e) => {
+          failCommentPost(ticket);
+          compose.setFor(submittedFor, (prev) => (prev.trim() ? prev : body));
+          onError(e);
+        },
+      );
   }
 
   // Deferred into the handler: calling makeQuoteReply(ref) during render made the
@@ -856,9 +972,8 @@ export function RemoteIssueView({
   };
 
   // A typed draft rides Close/Reopen rather than being discarded by them. Gated
-  // on `canComment` so the labels below never promise a comment the provider
-  // won't take.
-  const draftRidesStateChange = canComment && !!compose.value.trim();
+  // on `canComment` (above) so the labels below never promise a comment the
+  // provider won't take.
   const draftSuffix = draftRidesStateChange ? " — posts your draft" : "";
 
   /** Posts the riding draft ahead of a state change. False means the comment
@@ -868,16 +983,27 @@ export function RemoteIssueView({
     if (!draftRidesStateChange) return true;
     const body = compose.value.trim();
     const submittedFor = issueIdentity;
+    const draftKey = draftKeyFor("issue-comment", submittedFor);
+    const ticket = beginAttachmentPost(
+      draftKey,
+      body,
+      hostedImagesFor(mentions.refs?.repoPath, mentions.ghHost) !== undefined,
+    );
     try {
-      await comment.mutateAsync({
+      const outcome = await comment.mutateAsync({
         number,
         body,
         author: forge.data?.login ?? "You",
+        attachments: ticket?.refs,
+        postToken: ticket?.token,
       });
-      // Only a landed comment clears the draft.
-      compose.clearFor(submittedFor);
+      // Only a landed comment clears the draft; images it posted without stay.
+      const failed = landCommentPost(draftKey, ticket, body, outcome);
+      if (failed !== null) compose.setFor(submittedFor, () => failed);
+      else compose.clearFor(submittedFor);
       return true;
     } catch (e) {
+      failCommentPost(ticket);
       onError(e);
       return false;
     }
@@ -887,7 +1013,7 @@ export function RemoteIssueView({
     // The caret menu can sit open across a selection switch or a mutation, so
     // the hold has to be re-checked here — item clicks bypass the trigger's
     // disable.
-    if (busy || detailsStale || triageBlocked) return;
+    if (busy || detailsStale || triageBlocked || rideHold !== null) return;
     // Captured before the await: posting clears the draft, and the error arm
     // below has to know a comment already went out.
     const withComment = draftRidesStateChange;
@@ -945,7 +1071,7 @@ export function RemoteIssueView({
   }
 
   async function doReopen() {
-    if (busy || detailsStale || triageBlocked) return;
+    if (busy || detailsStale || triageBlocked || rideHold !== null) return;
     const withComment = draftRidesStateChange;
     // The reopen builds from the live repo's options after the riding post's
     // await, so a switch during it refuses rather than reopens there.
@@ -976,16 +1102,22 @@ export function RemoteIssueView({
     toast.success(`Reopened #${number}`);
   }
 
-  function saveCommentEdit(commentId: string, body: string) {
+  // Resolves whether the edit saved: Thread keeps its editor open on `false`.
+  async function saveCommentEdit(
+    commentId: string,
+    body: string,
+  ): Promise<boolean> {
     // The comment id is the rendered issue's while the write addresses `number`
     // — GitLab routes by both, so a mismatched pair 404s.
-    if (detailsStale) return;
-    // Detached: Thread closes its inline editor on submit, so there is nothing
-    // left for an await to hold open.
-    void editComment
-      .mutateAsync({ number, commentId, body })
-      .then(() => toast.success("Comment updated"))
-      .catch(onError);
+    if (detailsStale) return false;
+    try {
+      await editComment.mutateAsync({ number, commentId, body });
+      toast.success("Comment updated");
+      return true;
+    } catch (e) {
+      onError(e);
+      return false;
+    }
   }
 
   // Both take a comment id off the RENDERED issue, which through a switch is the
@@ -1067,6 +1199,7 @@ export function RemoteIssueView({
       });
       return;
     }
+    markLinkHop();
     selectIssue({ kind: "remote", id: String(refNumber) });
   }
 
@@ -1210,18 +1343,22 @@ export function RemoteIssueView({
         <Thread
           key={`comment-${c.id}`}
           thread={c}
+          // A just-posted row is not quoted: its staged names are re-issued to
+          // this same draft, so a quote could bind to a later paste.
           onQuote={
-            canWrite && !detailsStale ? () => quoteReply(c.body) : undefined
+            canWrite && !detailsStale && c.postToken === undefined
+              ? () => quoteReply(c.body)
+              : undefined
           }
           onSaveEdit={
             canEditOwnComments && c.viewerDidAuthor && !detailsStale
               ? (body) => saveCommentEdit(c.id, body)
               : undefined
           }
-          // Withholding the handler only drops the menu entry: an editor already
-          // open when a placeholder took over holds its Save here. During a hold
-          // the inert frame covers it (no focus or pointer reaches it).
-          editHeld={detailsPlaceholder}
+          // Every stale arm that withholds the saver holds an open editor here,
+          // so its Save holds silently instead of reading as a lost permission.
+          // During a hold the inert frame also covers it.
+          editHeld={detailsStale}
           onDelete={
             canEditOwnComments && c.viewerDidAuthor && !detailsStale
               ? () => setDeletingCommentId(c.id)
@@ -1278,6 +1415,7 @@ export function RemoteIssueView({
           selfRepo={
             lens === "origin" ? (forge.data?.repo ?? undefined) : undefined
           }
+          provider={forge.data?.provider}
         />
       ),
     });
@@ -1344,8 +1482,8 @@ export function RemoteIssueView({
           <DisabledReasonButton
             variant="outline"
             size="sm"
-            disabled={busy || triageBlocked}
-            reason={triageReason ?? composerReason}
+            disabled={busy || triageBlocked || rideHold !== null}
+            reason={triageReason ?? composerReason ?? rideHold ?? undefined}
             onClick={doReopen}
             title={
               draftRidesStateChange
@@ -1370,16 +1508,16 @@ export function RemoteIssueView({
         className="shrink-0 border-b px-4 py-1.5"
       />
       <header className="space-y-2 border-b px-4 py-3">
-        {/* `flex-auto`, not `flex-1`: a basis-0 title never triggers the wrap, so
-            the actions would stay put and the title collapse instead. Growing also
-            replaces the spacer that used to right-align them. */}
-        <div className="flex flex-wrap items-start gap-2">
-          <h2 className="min-w-0 flex-auto text-sm font-medium break-words">
-            {issue.title}{" "}
-            <span className="font-normal text-muted-foreground">
-              #{issue.number}
-            </span>
-          </h2>
+        <DetailTitleRow
+          heading={
+            <>
+              {issue.title}{" "}
+              <span className="font-normal text-muted-foreground">
+                #{issue.number}
+              </span>
+            </>
+          }
+        >
           {/* Both seed an AI run from the rendered issue, so they hold while
               that issue isn't the one you selected. */}
           <PlanIssueButton
@@ -1572,7 +1710,7 @@ export function RemoteIssueView({
               </DropdownMenuContent>
             </DropdownMenu>
           )}
-        </div>
+        </DetailTitleRow>
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <Badge variant={isOpen ? "default" : "secondary"}>
             {issue.state.toLowerCase()}
@@ -1679,7 +1817,15 @@ export function RemoteIssueView({
                   </DropdownMenu>
                 </p>
                 {hasVisibleBody(issue.body) ? (
-                  <Markdown refs={mentions.refs}>{issue.body}</Markdown>
+                  <Markdown
+                    refs={mentions.refs}
+                    hostedImages={hostedImagesFor(
+                      mentions.refs?.repoPath,
+                      mentions.ghHost,
+                    )}
+                  >
+                    {issue.body}
+                  </Markdown>
                 ) : (
                   <p className="text-xs text-muted-foreground italic">
                     No description provided.
@@ -1789,6 +1935,11 @@ export function RemoteIssueView({
           onChange={compose.set}
           onSubmit={submitComment}
           mentions={mentions}
+          attachments={attachments}
+          hostedImages={hostedImagesFor(
+            mentions.refs?.repoPath,
+            mentions.ghHost,
+          )}
           submitLabel="Comment"
           busy={busy}
           reason={composerReason}
@@ -1806,7 +1957,10 @@ export function RemoteIssueView({
                   size="sm"
                   disabled={busy}
                   reason={composerReason}
-                  onClick={() => compose.set("")}
+                  onClick={() => {
+                    compose.set("");
+                    endDraftAttachments(attachments.draftKey);
+                  }}
                   title="Discard this draft (e.g. a quote reply)"
                 >
                   Clear
@@ -1830,6 +1984,8 @@ export function RemoteIssueView({
         contentClassName="sm:max-w-lg"
         bodyTextareaClassName="max-h-72 min-h-24 resize-y font-mono"
         mentions={mentions}
+        attachments={editAttachments}
+        hostedImages={hostedImagesFor(mentions.refs?.repoPath, mentions.ghHost)}
       />
 
       <DeleteCommentDialog

@@ -1,20 +1,39 @@
-import { type QueryClient, useQuery } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  queryOptions,
+  type UseQueryResult,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { usePanelActive } from "@/components/panel-portal";
 import { ignoreLines } from "@/lib/ai/ignore";
+import { appErrorDetail } from "@/lib/error-summary";
 import { shouldRetryQuery } from "@/lib/forge-backoff";
 import {
   REPO_SHELL_GC_TIME,
   REPO_SHELL_WARM_STALE_MS,
 } from "@/lib/query-cache-times";
+import { useHideWhitespace } from "@/lib/settings/hide-whitespace";
 import { isAppError } from "@/lib/tauri/invoke";
 import * as api from "../api";
 import {
+  type ConflictSides,
   checkoutConflictSide,
+  conflictMarkerScan,
   conflictSides,
   resolveConflict,
 } from "../conflict";
+import { MARKER_SCAN_TIMED_OUT } from "../conflict-prefilter";
 import { literalPathspec } from "../glob";
-import type { RepoOp, UnignoreRule } from "../types";
+import type {
+  RemoteLens,
+  RepoOp,
+  SubmoduleConflict,
+  SubmoduleConflictStages,
+  UnignoreRule,
+} from "../types";
+import { readViewDiff } from "../whitespace-diff";
 import { repoKeys } from "./core";
 import { useRepoMutation, workingTreeKeys } from "./internal";
 
@@ -68,31 +87,47 @@ const commitAftermathKeys = (repo: string) =>
     ...headMoveAftermathKeys(repo),
   ] as const;
 
-export function useFileDiff(
+type WorkingFile = { path: string; staged: boolean; untracked: boolean };
+
+/** The working-tree file diff read in one whitespace mode: shared by
+ *  {@link useFileDiff} and imperative prefetches, which inherit nothing from
+ *  the hook (a prefetch without `networkMode` would park offline). */
+export function fileDiffQueryOptions(
   repo: string,
-  file: { path: string; staged: boolean; untracked: boolean } | null,
+  file: WorkingFile | null,
+  hide: boolean,
 ) {
-  return useQuery({
+  return queryOptions({
     // `untracked` is in the key so the untracked→tracked flip (after staging part
     // of a new file) subscribes to a fresh query — the `--no-index` "all new"
     // diff and the normal remainder diff must not share a cache entry, or an
-    // invalidation race could leave the stale all-lines view on screen.
+    // invalidation race could leave the stale all-lines view on screen. The
+    // whitespace mode keys last, and its answer carries the mode it was read in.
     queryKey: [
       ...repoKeys.diff(repo, file?.path ?? "", file?.staged ?? false),
       file?.untracked ?? false,
+      hide,
     ] as const,
     queryFn: () =>
-      api.gitDiffFile(
-        repo,
-        file?.path ?? "",
-        file?.staged ?? false,
-        file?.untracked ?? false,
+      readViewDiff(hide, (iw) =>
+        api.gitDiffFile(
+          repo,
+          file?.path ?? "",
+          file?.staged ?? false,
+          file?.untracked ?? false,
+          iw,
+        ),
       ),
     enabled: file !== null,
     // Local reads must not park on react-query's default "online" mode offline;
     // the same holds for every `networkMode` in this file.
     networkMode: "always",
   });
+}
+
+export function useFileDiff(repo: string, file: WorkingFile | null) {
+  const hide = useHideWhitespace();
+  return useQuery(fileDiffQueryOptions(repo, file, hide));
 }
 
 /**
@@ -109,9 +144,18 @@ export function useSessionFileDiff(
   enabled: boolean,
   live: boolean,
 ) {
+  const hide = useHideWhitespace();
   return useQuery({
-    queryKey: [...repoKeys.diff(repo, filePath, false), "session-base", base],
-    queryFn: () => api.gitSessionFileDiff(repo, filePath, base),
+    queryKey: [
+      ...repoKeys.diff(repo, filePath, false),
+      "session-base",
+      base,
+      hide,
+    ],
+    queryFn: () =>
+      readViewDiff(hide, (iw) =>
+        api.gitSessionFileDiff(repo, filePath, base, iw),
+      ),
     enabled: enabled && Boolean(repo && filePath && base),
     // An errored read stops polling: each poll would flip `isFetching` and
     // remount the failure notice and its Retry. Retry, invalidation and focus
@@ -164,51 +208,267 @@ export function useOpContinue(repo: string) {
 /** How often an open conflict file re-reads from disk while its panel shows. */
 const CONFLICT_FILE_POLL_MS = 2000;
 
+/** The slower cadence for a file whose last read carried more than
+ *  {@link CONFLICT_FILE_LARGE_CHARS} across its versions: each tick re-sends
+ *  them all, hashes the working file and spawns a `git show` per stage. */
+const CONFLICT_FILE_LARGE_POLL_MS = 10_000;
+const CONFLICT_FILE_LARGE_CHARS = 256_000;
+
 /** The pause before a conflict-file read's one retry after an `io` failure. */
 const CONFLICT_FILE_RETRY_MS = 300;
+
+/** The conflict reads' retry rule: one quick retry after an `io` failure (a
+ *  read colliding with an editor's save), nothing else. */
+const retryConflictReadOnIo = (failureCount: number, error: Error) =>
+  failureCount < 1 && isAppError(error) && error.kind === "io";
+
+/** Characters across every version a sides read carried. */
+function sidesChars(sides: ConflictSides): number {
+  return [sides.working, sides.ours, sides.theirs, sides.base].reduce(
+    (sum, body) => sum + (typeof body === "string" ? body.length : 0),
+    0,
+  );
+}
 
 /**
  * The conflicted file's sides + marked working text, for the conflict editor.
  * Polls while its panel shows: the file is edited outside any app mutation (the
  * terminal, an agent, an external editor), and git status still lists an
  * on-disk resolve as unmerged. A tick costs one `git ls-files -u`, a `git show`
- * per present stage, and a whole-file read, hence the panel gate. The
+ * per present stage, and a whole-file read, hence the panel gate. A file whose
+ * last read carried a large payload polls at the slower large-file cadence. The
  * document-visibility pause applies only where the webview reports hidden; a
  * minimized Windows window does not, so it keeps polling like the status poll
  * does. An `io` failure (a read colliding with an editor's save) retries once
  * quickly, since any error swaps the pane to the read-error copy. A failed read
  * also re-runs on the next tick (retry limits only one fetch), so that pane
- * heals without a Retry, except `invalidArgument` (binary, oversized, or refused
- * by the path gate): it can't clear by itself, and each tick would re-read the
- * whole file.
+ * heals without a Retry, except `invalidArgument` (binary, oversized, a
+ * submodule conflict, or refused by the path gate): it can't clear by itself,
+ * and each tick would re-read the whole file.
  */
 export function useConflictFile(repo: string, path: string) {
   const panelActive = usePanelActive();
   return useQuery({
     queryKey: ["repo", repo, "conflict-file", path] as const,
     queryFn: () => conflictSides(repo, path, []),
-    retry: (failureCount, error) =>
-      failureCount < 1 && isAppError(error) && error.kind === "io",
+    retry: retryConflictReadOnIo,
     retryDelay: CONFLICT_FILE_RETRY_MS,
+    refetchInterval: (query) => {
+      if (
+        !panelActive ||
+        (isAppError(query.state.error) &&
+          query.state.error.kind === "invalidArgument")
+      )
+        return false;
+      const data = query.state.data;
+      return data !== undefined && sidesChars(data) > CONFLICT_FILE_LARGE_CHARS
+        ? CONFLICT_FILE_LARGE_POLL_MS
+        : CONFLICT_FILE_POLL_MS;
+    },
+    refetchIntervalInBackground: false,
+    networkMode: "always",
+  });
+}
+
+/** A polled read with its last settled error held while a DATALESS re-read is
+ *  in flight: react-query resets such a query to `pending` with no error on
+ *  every fetch, so a read that keeps failing would flip spinner → error each
+ *  tick. Narrow on purpose: a spread of the query result would subscribe the
+ *  caller to `isFetching` and re-render it on every poll tick. */
+export interface HeldRead<T> {
+  data: T | undefined;
+  /** True only before the first settle of this (repo, path): never while an
+   *  error is held. */
+  isPending: boolean;
+  isError: boolean;
+  error: unknown;
+  /** The query's own refetch, same identity. */
+  refetch: UseQueryResult<T>["refetch"];
+}
+
+/** One slot per view: the last error a (repo, path) read settled on, cleared
+ *  by that read's success. Adjusted during render, so the frame a re-read
+ *  starts in already shows the held error; a slot of another (repo, path) is
+ *  never shown. An arrow, since scripts/conflict-file-poll.test.mjs reads
+ *  `function` declarations by name and a generic one fails its parse. */
+const useHeldRead = <T>(
+  query: UseQueryResult<T>,
+  repo: string,
+  path: string,
+): HeldRead<T> => {
+  const [slot, setSlot] = useState<{
+    repo: string;
+    path: string;
+    error: unknown;
+  } | null>(null);
+  const mine = slot !== null && slot.repo === repo && slot.path === path;
+  if (query.isError) {
+    if (!mine || slot.error !== query.error)
+      setSlot({ repo, path, error: query.error });
+  } else if (query.isSuccess && mine) {
+    setSlot(null);
+  }
+  const holding = query.isPending && mine;
+  let error: unknown = null;
+  if (query.isError) error = query.error;
+  else if (holding) error = slot?.error;
+  return {
+    data: query.data,
+    isPending: query.isPending && !holding,
+    isError: query.isError || holding,
+    error,
+    refetch: query.refetch,
+  };
+};
+
+/** {@link useConflictFile} with its read error held across re-reads. */
+export function useHeldConflictFile(
+  repo: string,
+  path: string,
+): HeldRead<ConflictSides> {
+  return useHeldRead(useConflictFile(repo, path), repo, path);
+}
+
+const conflictFileKey = (repo: string) =>
+  ["repo", repo, "conflict-file"] as const;
+
+/** Outside {@link conflictFileKey}'s prefix on purpose: the conflict writes
+ *  await that prefix's refetch, and a whole-file scan may take its full budget,
+ *  so they refresh this key fire-and-forget instead. */
+const conflictMarkerScanKey = (repo: string) =>
+  ["repo", repo, "conflict-marker-scan"] as const;
+
+/** The scan's retry rule: the conflict reads' io retry, except a scan that ran
+ *  out of its budget, which would only spend that budget again. */
+const retryMarkerScan = (failureCount: number, error: Error) =>
+  retryConflictReadOnIo(failureCount, error) &&
+  !(
+    isAppError(error) &&
+    appErrorDetail(error.kind, error.message) === MARKER_SCAN_TIMED_OUT
+  );
+
+/**
+ * The capless marker scan of a conflicted working file, for a file whose sides
+ * read refused it as too large to show. The conflict writes and
+ * {@link refreshConflictFile} re-read it without awaiting it. No poll: the
+ * refused sides read doesn't poll either, and staging re-scans at the click.
+ * Stale at once, so the window-refocus refresh re-scans after an outside edit.
+ */
+const conflictMarkerScanOptions = (repo: string, path: string) =>
+  queryOptions({
+    queryKey: [...conflictMarkerScanKey(repo), path] as const,
+    queryFn: () => conflictMarkerScan(repo, path),
+    staleTime: 0,
+    retry: retryMarkerScan,
+    retryDelay: CONFLICT_FILE_RETRY_MS,
+    networkMode: "always",
+  });
+
+/** {@link conflictMarkerScanOptions}, idle until `enabled`. */
+export function useConflictMarkerScan(
+  repo: string,
+  path: string,
+  enabled: boolean,
+) {
+  return useQuery({ ...conflictMarkerScanOptions(repo, path), enabled });
+}
+
+/** How often an open submodule conflict re-reads; useSubmoduleChanges' cadence,
+ *  since each tick spawns git inside the submodule too. */
+const SUBMODULE_CONFLICT_POLL_MS = 5000;
+
+/** The submodule read's refusal once the path's conflict holds no gitlink
+ *  (`git_submodule_conflict_core`, git/submodule/gitlink_conflict.rs). */
+const NOT_SUBMODULE_CONFLICT = "not a submodule conflict";
+
+/**
+ * Both commits of a conflicted submodule, for the conflict editor's submodule
+ * pane; idle until `enabled` (the file read refused the path as a gitlink).
+ * Keyed under the conflict-file prefix, so the conflict writes and
+ * {@link refreshConflictFile} re-read it too. Polls while its panel shows: the
+ * conflict can be resolved, and the submodule's checkout moved, outside the
+ * app. Every failure re-polls but `invalidArgument`, which can't clear by
+ * itself; the held read keeps its error on screen across those re-reads.
+ */
+export function useSubmoduleConflict(
+  repo: string,
+  path: string,
+  enabled: boolean,
+): HeldRead<SubmoduleConflict> {
+  const panelActive = usePanelActive();
+  const read = useQuery({
+    queryKey: [...conflictFileKey(repo), path, "submodule"] as const,
+    queryFn: () => api.gitSubmoduleConflict(repo, path),
+    enabled,
+    retry: false,
     refetchInterval: (query) =>
       panelActive &&
       !(
         isAppError(query.state.error) &&
         query.state.error.kind === "invalidArgument"
       )
-        ? CONFLICT_FILE_POLL_MS
+        ? SUBMODULE_CONFLICT_POLL_MS
         : false,
     refetchIntervalInBackground: false,
     networkMode: "always",
   });
+  // The conflict became a file conflict outside the app. The refused file read
+  // no longer polls, so this answer re-reads it once and the text view takes
+  // over. Keyed on the answer: a file read still refusing keeps this arm and
+  // asks nothing new of the submodule read, so the two never ping-pong.
+  const queryClient = useQueryClient();
+  const notSubmodule =
+    read.isError &&
+    isAppError(read.error) &&
+    read.error.kind === "invalidArgument" &&
+    appErrorDetail(read.error.kind, read.error.message) ===
+      NOT_SUBMODULE_CONFLICT
+      ? read.error
+      : null;
+  useEffect(() => {
+    if (notSubmodule === null) return;
+    void queryClient.refetchQueries(
+      { queryKey: [...conflictFileKey(repo), path], exact: true },
+      { cancelRefetch: false },
+    );
+  }, [notSubmodule, queryClient, repo, path]);
+  return useHeldRead(read, repo, path);
 }
 
-const conflictFileKey = (repo: string) =>
-  ["repo", repo, "conflict-file"] as const;
+/** Stages one side's commit for a conflicted submodule, checking it out there
+ *  when the read promised so (`expectCheckout`). `expected` is the read's stage
+ *  shas: a moved stage, or a checkout the read said would stay, answers
+ *  `changed` with nothing staged. Re-reads the conflict editor before
+ *  `isPending` drops, like its three siblings. */
+export function useAcceptSubmoduleConflictSide(repo: string) {
+  return useRepoMutation(
+    repo,
+    (args: {
+      path: string;
+      side: "ours" | "theirs";
+      expected: SubmoduleConflictStages;
+      expectCheckout: boolean;
+    }) =>
+      api.gitAcceptSubmoduleConflictSide(
+        repo,
+        args.path,
+        args.side,
+        args.expected,
+        args.expectCheckout,
+      ),
+    {
+      invalidate: [conflictFileKey(repo)],
+      invalidateAfter: [...workingTreeKeys(repo), conflictMarkerScanKey(repo)],
+      refetchBeforeSuccess: true,
+      // Local conflict write — never park it offline.
+      networkMode: "always",
+    },
+  );
+}
 
-/** Re-reads the conflict editor (awaited) and fires the working-tree keys
- *  alongside it, where the conflict mutations fire them after; shared with the
- *  view's error-path refresh so the keys stay in this package. */
+/** Re-reads the conflict editor (awaited) and fires the working-tree keys and
+ *  the marker scan alongside it, where the conflict mutations fire them after;
+ *  shared with the view's error-path refresh so the keys stay in this package. */
 export async function refreshConflictFile(
   queryClient: QueryClient,
   repo: string,
@@ -216,7 +476,10 @@ export async function refreshConflictFile(
   const refresh = queryClient.invalidateQueries({
     queryKey: conflictFileKey(repo),
   });
-  for (const queryKey of workingTreeKeys(repo))
+  for (const queryKey of [
+    ...workingTreeKeys(repo),
+    conflictMarkerScanKey(repo),
+  ])
     void queryClient.invalidateQueries({ queryKey });
   await refresh;
 }
@@ -246,10 +509,13 @@ export function useResolveConflict(repo: string) {
       ),
     {
       invalidate: [conflictFileKey(repo)],
-      invalidateAfter: workingTreeKeys(repo),
+      invalidateAfter: [...workingTreeKeys(repo), conflictMarkerScanKey(repo)],
       refetchBeforeSuccess: true,
       // Local conflict write — never park it offline.
       networkMode: "always",
+      // Each accept carries the whole file in its variables; nothing reads a
+      // settled resolve back, so it leaves the cache as it settles.
+      gcTime: 0,
     },
   );
 }
@@ -262,7 +528,7 @@ export function useCheckoutConflictSide(repo: string) {
       checkoutConflictSide(repo, args.path, args.side),
     {
       invalidate: [conflictFileKey(repo)],
-      invalidateAfter: workingTreeKeys(repo),
+      invalidateAfter: [...workingTreeKeys(repo), conflictMarkerScanKey(repo)],
       refetchBeforeSuccess: true,
       // Local conflict write — never park it offline.
       networkMode: "always",
@@ -278,7 +544,7 @@ export function useMarkConflictResolved(repo: string) {
     (path: string) => api.gitStage(repo, [literalPathspec(path)]),
     {
       invalidate: [conflictFileKey(repo)],
-      invalidateAfter: workingTreeKeys(repo),
+      invalidateAfter: [...workingTreeKeys(repo), conflictMarkerScanKey(repo)],
       refetchBeforeSuccess: true,
       // Local conflict write — never park it offline.
       networkMode: "always",
@@ -364,6 +630,44 @@ export function useBinarySizes(
   });
 }
 
+/** GitHub's byte sizes for an anchored binary diff's sides the local store
+ *  couldn't size (a null id sends no lookup); idle while `args` is null. */
+export function useGithubBlobSizes(
+  repo: string,
+  args: {
+    oldOid: string | null;
+    newOid: string | null;
+    lens: RemoteLens;
+  } | null,
+) {
+  return useQuery({
+    // Outside the ["repo", …] subtree, as the lens key is: a repo mutation's
+    // invalidation would refetch this active network read, and oid-keyed sizes
+    // can't change; a null side (a missing or unparseable lens remote, the host
+    // gate, or an id GitHub doesn't know) also holds until the query is collected.
+    // The lens picks which GitHub repo answers.
+    queryKey: [
+      "github-blob-sizes",
+      repo,
+      args?.lens ?? null,
+      args?.oldOid ?? null,
+      args?.newOid ?? null,
+    ] as const,
+    queryFn: () =>
+      api.githubBlobSizes(
+        repo,
+        args?.oldOid ?? null,
+        args?.newOid ?? null,
+        args?.lens ?? "origin",
+      ),
+    enabled: args !== null,
+    // A forge read: the default network mode parks it offline. No placeholderData:
+    // the oids are the identity, so it would show another file's sizes.
+    staleTime: Infinity,
+    retry: shouldRetryQuery,
+  });
+}
+
 export function useApplyPatch(repo: string) {
   return useRepoMutation(
     repo,
@@ -406,7 +710,7 @@ export function useApplyPartial(repo: string) {
 export function useDiscardUntrackedLines(repo: string) {
   return useRepoMutation(
     repo,
-    (args: { path: string; lines: number[] }) =>
+    (args: { path: string; lines: api.DiscardLine[] }) =>
       api.gitDiscardUntrackedLines(repo, args.path, args.lines),
     {
       invalidate: workingTreeKeys(repo),

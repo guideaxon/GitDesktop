@@ -40,7 +40,7 @@ fn map_issues_disabled(err: AppError) -> AppError {
 /// gh validates the field list against its own build before calling the API and
 /// prints `Unknown JSON field: "issueType"` (measured on gh 2.94.0); match the
 /// stable substring case-insensitively like the disabled-issues signature.
-fn is_unknown_json_field(stderr: &str) -> bool {
+pub(crate) fn is_unknown_json_field(stderr: &str) -> bool {
     stderr.to_ascii_lowercase().contains("unknown json field")
 }
 
@@ -149,8 +149,7 @@ pub struct IssueInfo {
     pub labels: Vec<PrListLabel>,
 }
 
-const ISSUE_LIST_FIELDS: &str =
-    "number,url,title,state,author,labels,createdAt,updatedAt";
+const ISSUE_LIST_FIELDS: &str = "number,url,title,state,author,labels,createdAt,updatedAt";
 
 /// What an EMPTY filtered issue page means, given the disabled-issues probe's result.
 /// A probe that succeeded proves the tracker exists, so the empty page is a real "no
@@ -180,7 +179,8 @@ pub async fn gh_issue_list(
     // Resolve the lens slug so a fork lists the chosen repo's issues (a bare
     // `gh issue list` on a fork auto-resolves to the upstream repo).
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
-    if let Some(q) = crate::github::pr_search::search_query(&slug, false, &state, filter.as_ref())? {
+    if let Some(q) = crate::github::pr_search::search_query(&slug, false, &state, filter.as_ref())?
+    {
         let rows = crate::github::pr_search::filtered_issue_list(&repo_path, &q, limit).await?;
         if !rows.is_empty() {
             return Ok(rows);
@@ -193,8 +193,8 @@ pub async fn gh_issue_list(
         let probe = run_gh(
             Some(&repo_path),
             &[
-                "issue", "list", "--repo", &slug, "--state", &state, "--json", "number",
-                "--limit", "1",
+                "issue", "list", "--repo", &slug, "--state", &state, "--json", "number", "--limit",
+                "1",
             ],
             GH_TIMEOUT,
         )
@@ -203,10 +203,24 @@ pub async fn gh_issue_list(
     }
     let mut args: Vec<&str> = match state.as_str() {
         "open" => vec![
-            "issue", "list", "--repo", &slug, "--state", "open", "--json", ISSUE_LIST_FIELDS,
+            "issue",
+            "list",
+            "--repo",
+            &slug,
+            "--state",
+            "open",
+            "--json",
+            ISSUE_LIST_FIELDS,
         ],
         "closed" => vec![
-            "issue", "list", "--repo", &slug, "--state", "closed", "--json", ISSUE_LIST_FIELDS,
+            "issue",
+            "list",
+            "--repo",
+            &slug,
+            "--state",
+            "closed",
+            "--json",
+            ISSUE_LIST_FIELDS,
         ],
         _ => {
             return Err(AppError::InvalidArgument(format!(
@@ -352,7 +366,15 @@ pub async fn gh_issue_view(
     // concurrently so the lock state adds no extra round-trip latency.
     let n = number.to_string();
     let issue_path = format!("repos/{slug}/issues/{number}");
-    let view_args = ["issue", "view", &n, "--repo", &slug, "--json", ISSUE_VIEW_FIELDS];
+    let view_args = [
+        "issue",
+        "view",
+        &n,
+        "--repo",
+        &slug,
+        "--json",
+        ISSUE_VIEW_FIELDS,
+    ];
     // Unchanged issues revalidate with a 304, which costs no rate budget.
     // Keep the GET unshaped: --jq would bypass the conditional layer.
     let lock_args = issue_lock_args(&issue_path);
@@ -362,7 +384,9 @@ pub async fn gh_issue_view(
     );
     // Same disabled-issues remap as `gh_issue_list`, plus the version-floor remap:
     // this read requests fields older gh builds don't have.
-    let out = view_res.map_err(map_issues_disabled).map_err(map_gh_too_old)?;
+    let out = view_res
+        .map_err(map_issues_disabled)
+        .map_err(map_gh_too_old)?;
     let raw: RawIssue = serde_json::from_str(&out.stdout_lossy())
         .map_err(|e| gh_unreadable("the issue", format!("could not parse gh issue view: {e}")))?;
     let lock = issue_lock_outcome(lock_res);
@@ -505,12 +529,6 @@ pub async fn gh_issue_summary(
     gh_issue_view_lean(&repo_path, number, lens.as_deref(), ISSUE_SUMMARY_FIELDS).await
 }
 
-#[derive(Deserialize)]
-struct CreatedIssue {
-    number: u64,
-    html_url: String,
-}
-
 /// Creates an issue via the REST API so labels/assignees (arrays) and milestone
 /// (by number) go in one call and the response carries the new number + URL
 /// directly. `labels` and `assignees` are applied by name/login (must exist).
@@ -560,34 +578,244 @@ pub async fn gh_issue_create(
     )
     .await;
     invalidate_repo_meta_after(&slug, &result);
+    let landed = crate::forge::LandedWrite::Created("issue");
+    let result = result.map_err(|e| crate::forge::timed_out_write(e, "GitHub", landed));
     let out = result.map_err(map_issues_disabled)?;
-    let created: CreatedIssue = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
-        gh_unreadable(
-            "the new issue",
-            format!("could not parse created issue: {e}"),
-        )
-    })?;
+    created_issue_ref(&out.stdout_lossy())
+}
+
+/// The created issue's `number` and `html_url`, each read on its own (0 and "" when
+/// absent). An empty reply is created with both unknown; a reply that isn't JSON is the
+/// `created_reply` error, since the issue may exist but nothing proves it.
+fn created_issue_ref(stdout: &str) -> AppResult<PrRef> {
+    let reply = crate::forge::created_reply(
+        stdout,
+        crate::forge::model::Provider::GitHub,
+        "issue",
+        false,
+    )?;
     Ok(PrRef {
-        number: created.number,
-        url: created.html_url,
+        number: reply
+            .get("number")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        url: reply
+            .get("html_url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
-/// Logins that can be assigned to issues/PRs in this repo (collaborators).
+/// The follow-up cause when a created issue's number can't be read: nothing is sent,
+/// since the follow-up addresses the issue by number.
+const ISSUE_NUMBER_UNREAD: &str =
+    "The new issue's number couldn't be read from gh's output, so its remaining details weren't sent.";
+
+/// Splits the chosen labels into (those for `--label`, those for the follow-up PATCH);
+/// one side is always empty. gh splits a `--label` value on commas and parses quotes,
+/// so a list holding such a label (or a line break) goes whole to the PATCH.
+fn issue_label_routes(labels: &[String]) -> (&[String], &[String]) {
+    if labels.iter().any(|l| l.contains([',', '"', '\n', '\r'])) {
+        (&[], labels)
+    } else {
+        (labels, &[])
+    }
+}
+
+/// `gh issue create` argv for a create carrying images: the trimmed title, the
+/// create-route labels and the attach tail (the choke point pipes the body). Assignees,
+/// milestone and type never ride it; the follow-up applies them, so empty stdout keeps
+/// meaning nothing was created and a failed follow-up has a known issue number.
+fn issue_create_attach_args<'a>(
+    slug: &'a str,
+    title: &'a str,
+    labels: &'a [String],
+    names: &'a [String],
+) -> Vec<&'a str> {
+    let mut args = vec!["issue", "create", "--repo", slug, "--title", title.trim()];
+    for label in issue_label_routes(labels).0 {
+        args.push("--label");
+        args.push(label);
+    }
+    args.extend(crate::github::pr::attach_tail(names));
+    args
+}
+
+/// The follow-up PATCH body: only the keys that are set, never `type` (the type goes
+/// through `gh issue edit --type`). `None` when nothing is set.
+fn issue_followup_payload(
+    patch_labels: &[String],
+    assignees: &[String],
+    milestone: Option<u64>,
+) -> Option<serde_json::Value> {
+    let mut payload = serde_json::Map::new();
+    if !patch_labels.is_empty() {
+        payload.insert("labels".into(), serde_json::json!(patch_labels));
+    }
+    if !assignees.is_empty() {
+        payload.insert("assignees".into(), serde_json::json!(assignees));
+    }
+    if let Some(m) = milestone {
+        payload.insert("milestone".into(), serde_json::json!(m));
+    }
+    (!payload.is_empty()).then_some(serde_json::Value::Object(payload))
+}
+
+/// One result for the two follow-up calls: both causes, the PATCH's first, one per line.
+fn fold_followup(patch: AppResult<()>, set_type: AppResult<()>) -> AppResult<()> {
+    match (patch, set_type) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+        (Err(p), Err(t)) => Err(AppError::Gh(format!("{p}\n{t}"))),
+    }
+}
+
+/// The created issue's follow-up: one PATCH for the PATCH-route labels, assignees and
+/// milestone, then the type by `gh issue edit --type`, each sent whatever the other
+/// returned. With number 0 nothing is sent, and only a planned follow-up reports it.
+async fn issue_create_followup(
+    repo_path: &str,
+    slug: &str,
+    number: u64,
+    payload: Option<serde_json::Value>,
+    issue_type: Option<&str>,
+) -> AppResult<()> {
+    let issue_type = issue_type.filter(|t| !t.trim().is_empty());
+    if payload.is_none() && issue_type.is_none() {
+        return Ok(());
+    }
+    if number == 0 {
+        return Err(AppError::Gh(ISSUE_NUMBER_UNREAD.into()));
+    }
+    let n = number.to_string();
+    let patch = match payload {
+        Some(payload) => {
+            let endpoint = format!("repos/{slug}/issues/{n}");
+            run_gh_input(
+                Some(repo_path),
+                &["api", "--method", "PATCH", &endpoint, "--input", "-"],
+                &payload.to_string(),
+                GH_NETWORK_TIMEOUT,
+            )
+            .await
+            .map(drop)
+        }
+        None => Ok(()),
+    };
+    let set_type = match issue_type {
+        Some(t) => run_gh(
+            Some(repo_path),
+            &issue_set_type_args(slug, &n, Some(t)),
+            GH_NETWORK_TIMEOUT,
+        )
+        .await
+        .map(drop),
+        None => Ok(()),
+    };
+    fold_followup(patch, set_type)
+}
+
+/// Creates an issue with `gh issue create --attach`, run in the staging folder. Empty
+/// stdout means nothing was created; once the URL is printed the issue exists, so the
+/// failed images and a failed follow-up ride the Ok outcome.
+#[allow(clippy::too_many_arguments)]
+pub async fn gh_issue_create_attached(
+    repo_path: String,
+    title: String,
+    body: String,
+    labels: Vec<String>,
+    assignees: Vec<String>,
+    milestone: Option<u64>,
+    issue_type: Option<String>,
+    lens: Option<String>,
+    staged: crate::attachments::StagedRefs,
+) -> AppResult<crate::attachments::PrCreateOutcome> {
+    use crate::github::pr::{
+        attach_failed_after, run_gh_maybe_attached, scrape_pr_ref, AttachedWrite, Readback,
+    };
+    if title.trim().is_empty() {
+        return Err(AppError::InvalidArgument(
+            "an issue title is required".into(),
+        ));
+    }
+    let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
+    let args = issue_create_attach_args(&slug, &title, &labels, &staged.names);
+    let result = run_gh_maybe_attached(
+        &repo_path,
+        &slug,
+        &args,
+        &body,
+        Some(&staged),
+        AttachedWrite::Create,
+    )
+    .await;
+    invalidate_repo_meta_after(&slug, &result);
+    let out = result.map_err(map_issues_disabled)?;
+    let (number, url) = scrape_pr_ref(&out.stdout_lossy());
+    let failed =
+        attach_failed_after(&repo_path, &slug, &out, &staged, Readback::Issue(number)).await;
+    let payload = issue_followup_payload(issue_label_routes(&labels).1, &assignees, milestone);
+    let followup =
+        issue_create_followup(&repo_path, &slug, number, payload, issue_type.as_deref()).await;
+    let pr = PrRef { number, url };
+    Ok(crate::attachments::created_outcome(pr, Some(&staged), failed, followup).await)
+}
+
+/// Logins that can be assigned to issues/PRs in this repo (collaborators), walked up to
+/// `USER_LIST_CEILING`, with the walk's "stopped at the bound" flag.
 pub async fn gh_assignable_users(
     repo_path: String,
     lens: Option<String>,
-) -> AppResult<Vec<String>> {
+) -> AppResult<(Vec<String>, bool)> {
     // Resolve the lens slug so a fork lists the chosen repo's assignees.
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
-    let endpoint = format!("repos/{slug}/assignees");
-    let out = run_gh(
-        Some(&repo_path),
-        &["api", &endpoint, "--jq", "[.[].login]"],
+    walk_assignee_logins(|page| {
+        let endpoint = assignees_page_endpoint(&slug, page);
+        let repo_path = &repo_path;
+        async move {
+            let out = run_gh(
+                Some(repo_path),
+                &["api", &endpoint, "--jq", "[.[].login]"],
+                GH_TIMEOUT,
+            )
+            .await?;
+            Ok(out.stdout_lossy())
+        }
+    })
+    .await
+}
+
+/// The assignees walk over `fetch_stdout` (one page's `--jq` output per call), with one
+/// call's `GH_TIMEOUT` as the whole walk's budget. Logins flatten only after the walk,
+/// so a null login still counts toward its page's fullness.
+async fn walk_assignee_logins<F, Fut>(mut fetch_stdout: F) -> AppResult<(Vec<String>, bool)>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = AppResult<String>>,
+{
+    let (rows, truncated) = crate::forge::walk_numbered_pages(
+        crate::forge::USER_LIST_PAGE_SIZE,
+        crate::forge::USER_LIST_MAX_PAGES,
         GH_TIMEOUT,
+        |page| {
+            let stdout = fetch_stdout(page);
+            async move { parse_assignee_logins(&stdout.await?) }
+        },
     )
     .await?;
-    serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+    Ok((rows.into_iter().flatten().collect(), truncated))
+}
+
+fn assignees_page_endpoint(slug: &str, page: usize) -> String {
+    let per_page = crate::forge::USER_LIST_PAGE_SIZE;
+    format!("repos/{slug}/assignees?per_page={per_page}&page={page}")
+}
+
+/// One assignees page. A null login keeps its slot so the walk counts raw rows: a full
+/// page with one bad row must not read as the last page.
+fn parse_assignee_logins(stdout: &str) -> AppResult<Vec<Option<String>>> {
+    serde_json::from_str(stdout).map_err(|e| {
         gh_unreadable(
             "the assignable users",
             format!("could not parse assignable users: {e}"),
@@ -627,7 +855,8 @@ pub async fn gh_issue_set_assignees(
         &input,
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -642,9 +871,8 @@ pub async fn gh_issue_set_milestone(
         Some(m) => serde_json::json!(m),
         None => serde_json::Value::Null,
     };
-    let input =
-        serde_json::to_string(&serde_json::json!({ "milestone": milestone_value }))
-            .map_err(|e| AppError::Gh(format!("could not encode milestone: {e}")))?;
+    let input = serde_json::to_string(&serde_json::json!({ "milestone": milestone_value }))
+        .map_err(|e| AppError::Gh(format!("could not encode milestone: {e}")))?;
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let endpoint = format!("repos/{slug}/issues/{number}");
     run_gh_input(
@@ -653,7 +881,8 @@ pub async fn gh_issue_set_milestone(
         &input,
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -736,7 +965,11 @@ pub async fn gh_issue_set_type(
     let n = number.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let args = issue_set_type_args(&slug, &n, type_name.as_deref());
-    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT).await?;
+    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT)
+        .await
+        .map_err(|e| {
+            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+        })?;
     Ok(())
 }
 
@@ -746,55 +979,201 @@ pub async fn gh_issue_comment(
     number: u64,
     body: String,
     lens: Option<String>,
-) -> AppResult<()> {
+    staged: Option<crate::attachments::StagedRefs>,
+) -> AppResult<crate::attachments::CommentOutcome> {
+    use crate::github::pr::{
+        attach_failed_after, attach_tail, last_url_line, run_gh_maybe_attached, AttachedWrite,
+        Readback,
+    };
     if body.trim().is_empty() {
         return Err(AppError::InvalidArgument("a comment is required".into()));
     }
     let n = number.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
-    run_gh(
-        Some(&repo_path),
-        &["issue", "comment", &n, "--repo", &slug, "--body", &body],
-        GH_NETWORK_TIMEOUT,
+    let mut args = vec!["issue", "comment", &n, "--repo", &slug];
+    if let Some(s) = &staged {
+        args.extend(attach_tail(&s.names));
+    }
+    let out = run_gh_maybe_attached(
+        &repo_path,
+        &slug,
+        &args,
+        &body,
+        staged.as_ref(),
+        AttachedWrite::Post,
     )
     .await?;
-    Ok(())
+    let Some(s) = &staged else {
+        return Ok(Default::default());
+    };
+    let url = last_url_line(&out.stdout_lossy()).to_string();
+    let failed = attach_failed_after(&repo_path, &slug, &out, s, Readback::Comment(&url)).await;
+    crate::attachments::release_posted(s, &failed).await;
+    Ok(crate::attachments::CommentOutcome {
+        failed_attachments: failed,
+    })
 }
 
-/// Closes an issue. `reason` is "completed" or "not_planned" (GitHub's two
-/// close reasons); empty defaults to completed.
+/// gh's `--reason` enum spells this with a space, unlike the API's `not_planned`.
+const GH_CLOSE_REASON_NOT_PLANNED: &str = "not planned";
+
+/// A close reason in gh's `--reason` spelling. The argv builder takes this
+/// instead of `&str`, so a caller can't hand it the raw input string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GhCloseReason(&'static str);
+
+/// Maps a close reason to the value gh's `--reason` accepts.
+fn gh_close_reason(reason: crate::forge::CloseReason) -> GhCloseReason {
+    match reason {
+        crate::forge::CloseReason::Completed => GhCloseReason("completed"),
+        crate::forge::CloseReason::NotPlanned => GhCloseReason(GH_CLOSE_REASON_NOT_PLANNED),
+    }
+}
+
+fn issue_close_args<'a>(n: &'a str, slug: &'a str, gh_reason: GhCloseReason) -> [&'a str; 7] {
+    ["issue", "close", n, "--repo", slug, "--reason", gh_reason.0]
+}
+
+/// The fields of a REST issue body an issue write checks first.
+#[derive(Deserialize)]
+struct IssueKindState {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+/// Parses a REST issue body, refusing a pull request: GitHub's issue endpoints and
+/// `gh issue` commands act on a pull request given its number.
+fn gh_issue_not_a_pull_request(body: &str, number: u64) -> AppResult<IssueKindState> {
+    let issue: IssueKindState = serde_json::from_str(body)
+        .map_err(|e| gh_unreadable("the issue", format!("could not parse the issue: {e}")))?;
+    if issue.pull_request.is_some() {
+        return Err(AppError::InvalidArgument(format!(
+            "#{number} is a pull request, not an issue"
+        )));
+    }
+    Ok(issue)
+}
+
+/// Whether a REST issue body reads as closed, refusing a pull request. A missing or
+/// unknown state is an error, so the write never proceeds on a guess.
+fn gh_issue_is_closed(body: &str, number: u64) -> AppResult<bool> {
+    let issue = gh_issue_not_a_pull_request(body, number)?;
+    match issue.state.as_deref() {
+        Some("open") => Ok(false),
+        Some("closed") => Ok(true),
+        other => Err(gh_unreadable(
+            "the issue",
+            format!("unexpected issue state: {other:?}"),
+        )),
+    }
+}
+
+/// Reads whether the issue is closed now, ahead of a close or reopen: gh exits 0
+/// without writing when the issue is already in the asked-for state. An issue
+/// converted to a pull request between this read and gh's write isn't caught.
+async fn gh_issue_closed_now(repo_path: &str, slug: &str, number: u64) -> AppResult<bool> {
+    let issue_path = format!("repos/{slug}/issues/{number}");
+    let state = run_gh(Some(repo_path), &["api", &issue_path], GH_TIMEOUT).await?;
+    gh_issue_is_closed(&state.stdout_lossy(), number)
+}
+
+/// Refuses a pull request's number ahead of an issue write that addresses by number
+/// (comment, edit, assignees, milestone, labels): GitHub serves those for a pull
+/// request too. The same read-to-write gap as `gh_issue_closed_now` applies.
+pub async fn gh_refuse_pull_request(repo_path: String, number: u64) -> AppResult<()> {
+    let slug = crate::github::gh_lens_slug(&repo_path, None).await?;
+    let issue_path = format!("repos/{slug}/issues/{number}");
+    let out = run_gh(Some(&repo_path), &["api", &issue_path], GH_TIMEOUT).await?;
+    gh_issue_not_a_pull_request(&out.stdout_lossy(), number).map(|_| ())
+}
+
+/// gh's stderr notices when `issue close` / `issue reopen` met an issue already in
+/// that state; it exits 0 without writing (pkg/cmd/issue/{close,reopen}, gh v2.103.3).
+const GH_ALREADY_CLOSED: &str = " is already closed";
+const GH_ALREADY_OPEN: &str = " is already open";
+
+/// gh's telemetry "log" mode ends stderr with this header and its payload, after the
+/// command's own output (internal/telemetry/telemetry.go, gh v2.103.3): the line
+/// `Telemetry payload: none`, or the header alone followed by an indented JSON
+/// payload. The runner disables colour, so the header is the whole line.
+const GH_TELEMETRY_LOG_HEADER: &str = "Telemetry payload:";
+
+/// Whether gh's outcome line is `notice`'s: the last non-empty stderr line once a
+/// trailing telemetry block is set aside. Titles can carry newlines (GitHub keeps
+/// them), so the block is recognised only in its exact shapes: gh's outcome line
+/// always ends with the notice or with the title's closing `)`, which neither shape
+/// can end with, so no title can forge a block or make a success read as a no-op.
+fn gh_reported_noop(stderr: &str, notice: &str) -> bool {
+    let lines: Vec<&str> = stderr.lines().map(str::trim_end).collect();
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].is_empty() {
+        end -= 1;
+    }
+    if end > 0 && lines[end - 1] == format!("{GH_TELEMETRY_LOG_HEADER} none") {
+        end -= 1;
+    } else if let Some(header) = lines[..end]
+        .iter()
+        .rposition(|line| *line == GH_TELEMETRY_LOG_HEADER)
+    {
+        let payload = lines[header + 1..end].join("\n");
+        if serde_json::from_str::<serde_json::Value>(&payload).is_ok() {
+            end = header;
+        }
+    }
+    lines[..end]
+        .iter()
+        .rfind(|line| !line.is_empty())
+        .is_some_and(|line| line.ends_with(notice))
+}
+
+/// Closes an issue with `reason`, translated to gh's spelling. The state is read
+/// first; gh's own no-op notice also catches a close that lands before gh's fetch,
+/// narrowing the race to gh's fetch-to-write gap.
 pub async fn gh_issue_close(
     repo_path: String,
     number: u64,
-    reason: String,
+    reason: crate::forge::CloseReason,
     lens: Option<String>,
-) -> AppResult<()> {
+) -> AppResult<crate::forge::IssueCloseOutcome> {
+    use crate::forge::IssueCloseOutcome;
     let n = number.to_string();
-    let reason = match reason.as_str() {
-        "" | "completed" => "completed",
-        "not_planned" => "not_planned",
-        _ => {
-            return Err(AppError::InvalidArgument(format!(
-                "unknown close reason: {reason}"
-            )));
-        }
-    };
+    let gh_reason = gh_close_reason(reason);
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
+    if gh_issue_closed_now(&repo_path, &slug, number).await? {
+        return Ok(IssueCloseOutcome::AlreadyClosed);
+    }
     let result = run_gh(
         Some(&repo_path),
-        &["issue", "close", &n, "--repo", &slug, "--reason", reason],
+        &issue_close_args(&n, &slug, gh_reason),
         GH_NETWORK_TIMEOUT,
     )
     .await;
     invalidate_repo_meta_after(&slug, &result);
-    result?;
-    Ok(())
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+    });
+    let out = result?;
+    if gh_reported_noop(&out.stderr, GH_ALREADY_CLOSED) {
+        return Ok(IssueCloseOutcome::AlreadyClosed);
+    }
+    Ok(IssueCloseOutcome::Closed(Some(reason)))
 }
 
-/// Reopens a closed issue.
-pub async fn gh_issue_reopen(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+/// Reopens a closed issue. Like the close, it reads the state first and also
+/// honours gh's own no-op notice.
+pub async fn gh_issue_reopen(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<crate::forge::IssueReopenOutcome> {
+    use crate::forge::IssueReopenOutcome;
     let n = number.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
+    if !gh_issue_closed_now(&repo_path, &slug, number).await? {
+        return Ok(IssueReopenOutcome::AlreadyOpen);
+    }
     let result = run_gh(
         Some(&repo_path),
         &["issue", "reopen", &n, "--repo", &slug],
@@ -802,12 +1181,20 @@ pub async fn gh_issue_reopen(repo_path: String, number: u64, lens: Option<String
     )
     .await;
     invalidate_repo_meta_after(&slug, &result);
-    result?;
-    Ok(())
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+    });
+    let out = result?;
+    if gh_reported_noop(&out.stderr, GH_ALREADY_OPEN) {
+        return Ok(IssueReopenOutcome::AlreadyOpen);
+    }
+    Ok(IssueReopenOutcome::Reopened)
 }
 
-// `gh issue edit` selects the sunset Projects-classic field on older gh (same
-// bug as `gh pr edit`), so title/body edits go through the REST API instead.
+// An edit without images goes through the REST API: `gh issue edit` on older gh
+// selects the sunset Projects-classic field (same bug as `gh pr edit`). The image
+// route, `gh issue edit --attach` (`gh_issue_edit_attached`), runs only behind the
+// gh >= 2.99.0 attach gate (`GH_ATTACH_FLOOR`).
 
 /// Updates an issue's title and body via the REST API.
 pub async fn gh_issue_edit(
@@ -825,22 +1212,50 @@ pub async fn gh_issue_edit(
     }
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let endpoint = format!("repos/{slug}/issues/{number}");
-    run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "PATCH",
-            &endpoint,
-            "-f",
-            &format!("title={title}"),
-            "-f",
-            &format!("body={body}"),
-        ],
-        GH_NETWORK_TIMEOUT,
-    )
-    .await?;
+    let payload = serde_json::json!({ "title": title, "body": body }).to_string();
+    let run =
+        crate::github::pr::run_gh_api_write_json(&repo_path, "PATCH", &endpoint, &payload).await;
+    let landed = crate::forge::LandedWrite::Saved("issue");
+    run.map_err(|e| crate::forge::timed_out_write(e, "GitHub", landed))?;
     Ok(())
+}
+
+/// `gh issue edit` argv for an edit carrying images, without the body (the choke point
+/// pipes it). The title is sent trimmed, as the REST route sends it.
+fn issue_edit_attach_args<'a>(
+    n: &'a str,
+    slug: &'a str,
+    title: &'a str,
+    names: &'a [String],
+) -> Vec<&'a str> {
+    let mut args = vec!["issue", "edit", n, "--repo", slug, "--title", title.trim()];
+    args.extend(crate::github::pr::attach_tail(names));
+    args
+}
+
+/// Updates an issue's title and body with `gh issue edit --attach`, run in the staging
+/// folder. gh drops the typed body when the first upload fails while still saving the
+/// title, so the outcome comes from `settle_attached_edit`.
+pub async fn gh_issue_edit_attached(
+    repo_path: String,
+    number: u64,
+    title: String,
+    body: String,
+    lens: Option<String>,
+    staged: crate::attachments::StagedRefs,
+) -> AppResult<crate::attachments::EditOutcome> {
+    use crate::github::pr::{run_gh_maybe_attached, settle_attached_edit, AttachedWrite, Readback};
+    if title.trim().is_empty() {
+        return Err(AppError::InvalidArgument(
+            "an issue title is required".into(),
+        ));
+    }
+    let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
+    let n = number.to_string();
+    let args = issue_edit_attach_args(&n, &slug, &title, &staged.names);
+    let write = AttachedWrite::IssueEdit;
+    let out = run_gh_maybe_attached(&repo_path, &slug, &args, &body, Some(&staged), write).await?;
+    settle_attached_edit(&repo_path, &slug, out, &staged, Readback::Issue(number)).await
 }
 
 /// Pins an issue (GitHub allows at most 3 pinned issues; gh surfaces the error).
@@ -853,7 +1268,8 @@ pub async fn gh_issue_pin(repo_path: String, number: u64, lens: Option<String>) 
         &["issue", "pin", &n, "--repo", &slug],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -866,7 +1282,8 @@ pub async fn gh_issue_unpin(repo_path: String, number: u64, lens: Option<String>
         &["issue", "unpin", &n, "--repo", &slug],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -890,11 +1307,19 @@ pub async fn gh_issue_lock(
         args.push("--reason");
         args.push(r);
     }
-    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT).await?;
+    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT)
+        .await
+        .map_err(|e| {
+            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+        })?;
     Ok(())
 }
 
-pub async fn gh_issue_unlock(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn gh_issue_unlock(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     let n = number.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     run_gh(
@@ -902,7 +1327,8 @@ pub async fn gh_issue_unlock(repo_path: String, number: u64, lens: Option<String
         &["issue", "unlock", &n, "--repo", &slug],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -970,14 +1396,7 @@ pub async fn gh_issue_reactions(
 fn validate_reaction_content(content: &str) -> AppResult<()> {
     if matches!(
         content,
-        "THUMBS_UP"
-            | "THUMBS_DOWN"
-            | "LAUGH"
-            | "HOORAY"
-            | "CONFUSED"
-            | "HEART"
-            | "ROCKET"
-            | "EYES"
+        "THUMBS_UP" | "THUMBS_DOWN" | "LAUGH" | "HOORAY" | "CONFUSED" | "HEART" | "ROCKET" | "EYES"
     ) {
         Ok(())
     } else {
@@ -1009,7 +1428,8 @@ pub async fn gh_add_reaction(
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -1033,7 +1453,8 @@ pub async fn gh_remove_reaction(
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -1065,6 +1486,9 @@ pub async fn gh_issue_transfer(
     if let Some(destination_slug) = crate::github::repo_meta::transfer_destination(destination) {
         invalidate_repo_meta_after(&destination_slug, &result);
     }
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+    });
     let out = result?;
     // gh prints the transferred issue's URL on success.
     Ok(out.stdout_lossy().trim().to_string())
@@ -1072,7 +1496,11 @@ pub async fn gh_issue_transfer(
 
 /// Permanently deletes an issue (requires admin/triage; gh confirms the error
 /// when the user lacks permission). `--yes` skips gh's interactive prompt.
-pub async fn gh_issue_delete(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn gh_issue_delete(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     let n = number.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let result = run_gh(
@@ -1082,6 +1510,9 @@ pub async fn gh_issue_delete(repo_path: String, number: u64, lens: Option<String
     )
     .await;
     invalidate_repo_meta_after(&slug, &result);
+    let result = result.map_err(|e| {
+        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+    });
     result?;
     Ok(())
 }
@@ -1200,7 +1631,9 @@ pub async fn gh_issue_add_sub_issue(
     let n = sub_number.to_string();
     let id_out = run_gh(
         Some(&repo_path),
-        &["issue", "view", &n, "--repo", &slug, "--json", "id", "-q", ".id"],
+        &[
+            "issue", "view", &n, "--repo", &slug, "--json", "id", "-q", ".id",
+        ],
         GH_TIMEOUT,
     )
     .await?;
@@ -1222,7 +1655,8 @@ pub async fn gh_issue_add_sub_issue(
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -1248,7 +1682,8 @@ pub async fn gh_issue_remove_sub_issue(
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -1345,7 +1780,8 @@ pub async fn gh_issue_set_dependency(
         &["issue", "edit", &n, "--repo", &slug, flag, &t],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -1528,9 +1964,7 @@ pub async fn gh_issue_create_linked_branch(
     let oid = oid_val
         .pointer("/data/repository/defaultBranchRef/target/oid")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            AppError::Gh("could not determine the default branch commit".into())
-        })?;
+        .ok_or_else(|| AppError::Gh("could not determine the default branch commit".into()))?;
 
     run_gh(
         Some(&repo_path),
@@ -1548,7 +1982,8 @@ pub async fn gh_issue_create_linked_branch(
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -1617,13 +2052,699 @@ pub fn read_issue_templates(repo_path: String) -> AppResult<Vec<String>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         empty_filtered_issues, is_issues_disabled, issue_set_type_args, map_gh_too_old,
         ISSUE_TIMELINE_QUERY,
     };
     use crate::error::AppError;
+    use crate::forge::CloseReason;
     use crate::github::test_support::{gh_output, HELD_REST_STDERR};
+
+    #[test]
+    fn issue_close_args_spell_not_planned_the_way_gh_accepts() {
+        let reason = super::gh_close_reason(CloseReason::parse("not_planned").unwrap());
+        let args = super::issue_close_args("7", "o/r", reason);
+        assert_eq!(
+            args,
+            [
+                "issue",
+                "close",
+                "7",
+                "--repo",
+                "o/r",
+                "--reason",
+                "not planned"
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_close_reason_defaults_to_completed() {
+        for input in ["", "completed"] {
+            let reason = super::gh_close_reason(CloseReason::parse(input).unwrap());
+            let args = super::issue_close_args("7", "o/r", reason);
+            assert_eq!(args[5..], ["--reason", "completed"], "{input:?}");
+        }
+    }
+
+    #[test]
+    fn issue_close_state_read_refuses_pull_requests_and_guesses() {
+        assert!(!super::gh_issue_is_closed(r#"{"state":"open"}"#, 7).unwrap());
+        assert!(!super::gh_issue_is_closed(r#"{"state":"open","pull_request":null}"#, 7).unwrap());
+        assert!(
+            super::gh_issue_is_closed(r#"{"state":"closed","state_reason":"not_planned"}"#, 7)
+                .unwrap()
+        );
+        for pr in [
+            r#"{"state":"open","pull_request":{"url":"u"}}"#,
+            r#"{"state":"closed","pull_request":{}}"#,
+        ] {
+            let refused = super::gh_issue_is_closed(pr, 7);
+            assert!(
+                matches!(&refused, Err(AppError::InvalidArgument(m))
+                    if m == "#7 is a pull request, not an issue"),
+                "{pr}: {refused:?}"
+            );
+        }
+        for unreadable in ["{}", r#"{"state":"OPEN"}"#, r#"{"state":null}"#, "not json"] {
+            let refused = super::gh_issue_is_closed(unreadable, 7);
+            assert!(
+                matches!(&refused, Err(AppError::Gh(_))),
+                "{unreadable}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gh_noop_notice_matches_only_at_the_end_of_a_line() {
+        use super::{gh_reported_noop, GH_ALREADY_CLOSED, GH_ALREADY_OPEN};
+        // gh's success lines end with the title in parentheses, whatever it says.
+        let closed = "✓ Closed issue o/r#7 (Socket is already closed)\n";
+        let reopened = "✓ Reopened issue o/r#7 (Docs say it is already open)\n";
+        assert!(!gh_reported_noop(closed, GH_ALREADY_CLOSED));
+        assert!(!gh_reported_noop(reopened, GH_ALREADY_OPEN));
+        let closed_noop = "! Issue o/r#7 (Socket is already closed) is already closed\n";
+        assert!(gh_reported_noop(closed_noop, GH_ALREADY_CLOSED));
+        assert!(gh_reported_noop(
+            "! Issue o/r#7 (t) is already closed\r\n",
+            GH_ALREADY_CLOSED
+        ));
+        assert!(gh_reported_noop(
+            "! Issue o/r#7 (t) is already open\n",
+            GH_ALREADY_OPEN
+        ));
+        assert!(!gh_reported_noop(
+            "! Issue o/r#7 (t) is already open\n",
+            GH_ALREADY_CLOSED
+        ));
+        assert!(!gh_reported_noop("", GH_ALREADY_CLOSED));
+        // Only the last line counts, so a title with a newline can't forge a notice.
+        let split_title = "✓ Closed issue o/r#7 (a is already closed\nb)\n";
+        assert!(!gh_reported_noop(split_title, GH_ALREADY_CLOSED));
+        let split_noop = "! Issue o/r#7 (a is already closed\nb) is already closed\n\n";
+        assert!(gh_reported_noop(split_noop, GH_ALREADY_CLOSED));
+        // gh's telemetry "log" mode appends its block after the outcome line.
+        let logged = "\nTelemetry payload:\n{\n  \"events\": []\n}\n";
+        assert!(gh_reported_noop(
+            &format!("! Issue o/r#7 (t) is already open{logged}"),
+            GH_ALREADY_OPEN
+        ));
+        assert!(gh_reported_noop(
+            "! Issue o/r#7 (t) is already closed\nTelemetry payload: none\n",
+            GH_ALREADY_CLOSED
+        ));
+        assert!(!gh_reported_noop(
+            &format!("✓ Closed issue o/r#7 (t){logged}"),
+            GH_ALREADY_CLOSED
+        ));
+        // GitHub keeps newlines in titles (probed live), so a title can carry a line
+        // that looks like the telemetry header; only the exact trailing block counts.
+        for title in [
+            "a is already closed\nTelemetry payload: x",
+            "a is already closed\nTelemetry payload: none",
+            "a is already closed\nTelemetry payload:\n{}",
+        ] {
+            let closed = format!("✓ Closed issue o/r#7 ({title})\n");
+            assert!(!gh_reported_noop(&closed, GH_ALREADY_CLOSED), "{title:?}");
+            let closed_logged = format!("✓ Closed issue o/r#7 ({title}){logged}");
+            assert!(
+                !gh_reported_noop(&closed_logged, GH_ALREADY_CLOSED),
+                "{title:?}"
+            );
+            let noop_logged = format!("! Issue o/r#7 ({title}) is already closed{logged}");
+            assert!(
+                gh_reported_noop(&noop_logged, GH_ALREADY_CLOSED),
+                "{title:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_writes_refuse_a_pull_requests_number_whatever_its_state() {
+        for body in [r#"{"state":"open"}"#, r#"{"state":"weird"}"#, "{}"] {
+            assert!(
+                super::gh_issue_not_a_pull_request(body, 7).is_ok(),
+                "{body}"
+            );
+        }
+        let refused = super::gh_issue_not_a_pull_request(r#"{"pull_request":{}}"#, 7).err();
+        assert!(
+            matches!(&refused, Some(AppError::InvalidArgument(m))
+                if m == "#7 is a pull request, not an issue"),
+            "{refused:?}"
+        );
+        assert!(matches!(
+            super::gh_issue_not_a_pull_request("not json", 7),
+            Err(AppError::Gh(_))
+        ));
+    }
+
+    /// `text` with `/* */` blocks dropped, nesting the way Rust's do; an unclosed
+    /// block drops the rest. Pinned bodies hold no `/*` inside a string literal.
+    pub(crate) fn strip_block_comments(text: &str) -> String {
+        let (mut out, mut depth, mut rest) = (String::new(), 0usize, text);
+        while !rest.is_empty() {
+            if rest.starts_with("/*") {
+                depth += 1;
+                rest = &rest[2..];
+            } else if depth > 0 && rest.starts_with("*/") {
+                depth -= 1;
+                rest = &rest[2..];
+                if depth == 0 {
+                    out.push(' ');
+                }
+            } else {
+                let ch = rest.chars().next().unwrap();
+                if depth == 0 {
+                    out.push(ch);
+                }
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        out
+    }
+
+    /// `name`'s body in `src`, with whole-line `//` comments and (nested) `/* */`
+    /// blocks dropped and whitespace collapsed, so a pin matches code text only.
+    pub(crate) fn flat_body(src: &str, name: &str) -> String {
+        let body = crate::github::repo_meta::tests::wiring_body(src, name);
+        let body = strip_block_comments(&body);
+        body.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn block_comments_strip_with_rust_nesting() {
+        assert_eq!(strip_block_comments("a /* b */ c"), "a   c");
+        assert_eq!(strip_block_comments("a /* b /* c */ d */ e"), "a   e");
+        assert_eq!(strip_block_comments("a /* b"), "a ");
+        assert_eq!(strip_block_comments("é */ f"), "é */ f");
+    }
+
+    /// Whether every part occurs in `flat`, in this order.
+    pub(crate) fn in_order(flat: &str, parts: &[&str]) -> bool {
+        let found: Vec<_> = parts.iter().map(|part| flat.find(part)).collect();
+        found.iter().all(Option::is_some) && found.windows(2).all(|w| w[0] < w[1])
+    }
+
+    /// Each mutant (one replacement after `anchor`) must turn `pinned` false.
+    pub(crate) fn assert_mutants_fail(
+        src: &str,
+        anchor: &str,
+        mutants: &[(&str, &str)],
+        pinned: impl Fn(&str) -> bool,
+    ) {
+        assert!(pinned(src), "the pin must hold on the real source");
+        let at = src.find(anchor).unwrap();
+        for (from, to) in mutants {
+            let mutant = format!("{}{}", &src[..at], src[at..].replacen(from, to, 1));
+            assert_ne!(mutant, src, "{from}");
+            assert!(!pinned(&mutant), "mutant passed: {from} -> {to}");
+        }
+    }
+
+    fn issue_rs_source() -> String {
+        let src = include_str!("issue.rs").replace("\r\n", "\n");
+        src.split("\npub(crate) mod tests {")
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The state reads target the requested issue, uncached.
+    #[test]
+    fn issue_state_read_targets_the_requested_issue() {
+        let src = issue_rs_source();
+        assert!(!src.contains("fn gh_noop_notice_matches"), "tests stripped");
+        let pinned = |src: &str| {
+            let read = flat_body(src, "gh_issue_closed_now");
+            in_order(
+                &read,
+                &[
+                    "let issue_path = format!(\"repos/{slug}/issues/{number}\");",
+                    "run_gh(Some(repo_path), &[\"api\", &issue_path], GH_TIMEOUT)",
+                ],
+            ) && read.ends_with("gh_issue_is_closed(&state.stdout_lossy(), number)")
+                && {
+                    let refuse = flat_body(src, "gh_refuse_pull_request");
+                    in_order(
+                        &refuse,
+                        &[
+                            "let slug = crate::github::gh_lens_slug(&repo_path, None).await?;",
+                            "let issue_path = format!(\"repos/{slug}/issues/{number}\");",
+                            "run_gh(Some(&repo_path), &[\"api\", &issue_path], GH_TIMEOUT)",
+                        ],
+                    ) && refuse.ends_with(
+                        "gh_issue_not_a_pull_request(&out.stdout_lossy(), number).map(|_| ())",
+                    )
+                }
+        };
+        assert_mutants_fail(
+            &src,
+            "async fn gh_issue_closed_now(",
+            &[
+                ("issues/{number}", "issues/1"),
+                (
+                    "run_gh(Some(repo_path)",
+                    "run_gh_cached_get(Some(repo_path)",
+                ),
+                (
+                    "(&state.stdout_lossy(), number)",
+                    "(&state.stdout_lossy(), number).or(Ok(false))",
+                ),
+                ("/{number}\");\n    let out", "/1\");\n    let out"),
+                ("(&out.stdout_lossy(), number)", "(\"{}\", number)"),
+                (".map(|_| ())", "; Ok(())"),
+            ],
+            pinned,
+        );
+    }
+
+    /// The close reads the state before writing, honours gh's own no-op notice, and
+    /// reports the reason that went into the argv.
+    #[test]
+    fn issue_close_reports_what_it_wrote() {
+        let src = issue_rs_source();
+        let pinned = |src: &str| {
+            let flat = flat_body(src, "gh_issue_close");
+            flat.matches("return ").count() == 2
+                && in_order(
+                    &flat,
+                    &[
+                        "let n = number.to_string();",
+                        "let gh_reason = gh_close_reason(reason);",
+                        "let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;",
+                        "if gh_issue_closed_now(&repo_path, &slug, number).await? { \
+                         return Ok(IssueCloseOutcome::AlreadyClosed); }",
+                        "let result = run_gh( Some(&repo_path), \
+                         &issue_close_args(&n, &slug, gh_reason), GH_NETWORK_TIMEOUT, )",
+                        "if gh_reported_noop(&out.stderr, GH_ALREADY_CLOSED) { \
+                         return Ok(IssueCloseOutcome::AlreadyClosed); }",
+                        "Ok(IssueCloseOutcome::Closed(Some(reason)))",
+                    ],
+                )
+        };
+        assert_mutants_fail(
+            &src,
+            "pub async fn gh_issue_close(",
+            &[
+                (
+                    "Closed(Some(reason))",
+                    "Closed(Some(crate::forge::CloseReason::Completed))",
+                ),
+                ("GH_ALREADY_CLOSED) {", "GH_ALREADY_OPEN) {"),
+                ("return Ok(IssueCloseOutcome::AlreadyClosed);", ""),
+                ("&slug, number).await?", "&slug, 1).await?"),
+                ("number.to_string()", "(number + 1).to_string()"),
+                ("lens.as_deref()", "None"),
+                ("let result = run_gh(", "let result = run_gh_raw("),
+                (
+                    "let slug =",
+                    "return Ok(IssueCloseOutcome::Closed(Some(reason))); let slug =",
+                ),
+                // Commented out whole, the guard must not count: flat_body drops it.
+                (
+                    "if gh_issue_closed_now(&repo_path, &slug, number).await? {\n        \
+                     return Ok(IssueCloseOutcome::AlreadyClosed);\n    }",
+                    "/* if gh_issue_closed_now(&repo_path, &slug, number).await? { \
+                     return Ok(IssueCloseOutcome::AlreadyClosed); } */",
+                ),
+                // A nested block comment must not end the outer one early.
+                (
+                    "if gh_issue_closed_now(&repo_path, &slug, number).await? {\n        \
+                     return Ok(IssueCloseOutcome::AlreadyClosed);\n    }",
+                    "/* x /* y */ if gh_issue_closed_now(&repo_path, &slug, number).await? { \
+                     return Ok(IssueCloseOutcome::AlreadyClosed); } */",
+                ),
+            ],
+            pinned,
+        );
+    }
+
+    /// The reopen reads the state before writing and honours gh's own no-op notice.
+    #[test]
+    fn issue_reopen_reports_what_it_did() {
+        let src = issue_rs_source();
+        let pinned = |src: &str| {
+            let flat = flat_body(src, "gh_issue_reopen");
+            flat.matches("return ").count() == 2
+                && in_order(
+                    &flat,
+                    &[
+                        "let n = number.to_string();",
+                        "let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;",
+                        "if !gh_issue_closed_now(&repo_path, &slug, number).await? { \
+                         return Ok(IssueReopenOutcome::AlreadyOpen); }",
+                        "let result = run_gh( Some(&repo_path), \
+                         &[\"issue\", \"reopen\", &n, \"--repo\", &slug], GH_NETWORK_TIMEOUT, )",
+                        "if gh_reported_noop(&out.stderr, GH_ALREADY_OPEN) { \
+                         return Ok(IssueReopenOutcome::AlreadyOpen); }",
+                        "Ok(IssueReopenOutcome::Reopened)",
+                    ],
+                )
+        };
+        assert_mutants_fail(
+            &src,
+            "pub async fn gh_issue_reopen(",
+            &[
+                ("if !gh_issue_closed_now(", "if gh_issue_closed_now("),
+                ("GH_ALREADY_OPEN) {", "GH_ALREADY_CLOSED) {"),
+                ("return Ok(IssueReopenOutcome::AlreadyOpen);", ""),
+                ("number.to_string()", "(number + 1).to_string()"),
+                ("lens.as_deref()", "None"),
+                ("let result = run_gh(", "let result = run_gh_raw("),
+                (
+                    "let slug =",
+                    "return Ok(IssueReopenOutcome::Reopened); let slug =",
+                ),
+            ],
+            pinned,
+        );
+    }
+
+    #[test]
+    fn created_issue_ref_reads_each_field_on_its_own() {
+        for (reply, number, url) in [
+            (r#"{"number":7,"html_url":"u"}"#, 7, "u"),
+            ("{}", 0, ""),
+            ("[]", 0, ""),
+            (r#"{"number":"7","html_url":"u"}"#, 0, "u"),
+            (r#"{"number":7}"#, 7, ""),
+            ("", 0, ""),
+            ("null", 0, ""),
+            (r#"{"html_url":"u"}"#, 0, "u"),
+        ] {
+            let got = super::created_issue_ref(reply).unwrap();
+            assert_eq!((got.number, got.url.as_str()), (number, url), "{reply:?}");
+        }
+        let hedge = "GitHub accepted the request but its reply couldn't be read, so the issue may already exist. Check before creating it again.";
+        for reply in [
+            "not json",
+            "<!DOCTYPE html><html><body>Sign in</body></html>",
+        ] {
+            let got = super::created_issue_ref(reply)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            assert_eq!(got, Err(hedge.to_string()), "{reply:?}");
+        }
+        let tolerant =
+            |body: &str| body.contains("created_issue_ref(") && !body.contains("gh_unreadable(");
+        let source = include_str!("issue.rs");
+        let body = crate::github::repo_meta::tests::wiring_body(source, "gh_issue_create");
+        assert!(tolerant(&body), "{body}");
+        assert!(
+            !tolerant(&format!("{body}\ngh_unreadable(x)")),
+            "the control must flip"
+        );
+        // The reader reads only the run's `?`-unwrapped Ok, so a rejected write never
+        // reaches it.
+        let after_run = |body: &str| {
+            body.find("map_issues_disabled)?")
+                .zip(body.find("created_issue_ref("))
+                .is_some_and(|(run, reader)| run < reader)
+        };
+        assert!(after_run(&body), "{body}");
+        let early = body
+            .replacen("created_issue_ref(", "@@reader@@", 1)
+            .replacen("map_issues_disabled)?", "created_issue_ref(", 1)
+            .replacen("@@reader@@", "map_issues_disabled)?", 1);
+        assert!(!after_run(&early), "a reader ahead of the run must flip");
+        // The reader classifies through the one rule and parses nothing itself.
+        let reader = crate::github::repo_meta::tests::wiring_body(source, "created_issue_ref");
+        // Converting the classified value (`from_value`) is not a parse of the reply.
+        let one_rule = |body: &str| {
+            let rest = body.replace("serde_json::from_value", "");
+            body.matches("created_reply(").count() == 1
+                && ![
+                    "from_str",
+                    "from_slice",
+                    "from_reader(",
+                    ".parse::<",
+                    "serde_json::from_",
+                ]
+                .iter()
+                .any(|token| rest.contains(token))
+        };
+        assert!(one_rule(&reader), "{reader}");
+        assert!(!one_rule(&format!("{reader}\nserde_json::from_str(x)")));
+        assert!(!one_rule(&format!("{reader}\nfrom_slice(x)")));
+        assert!(!one_rule(&format!("{reader}\nserde_json::from_reader(x)")));
+        assert!(!one_rule(&format!("{reader}\nfrom_reader(x)")));
+        assert!(!one_rule(&format!("{reader}\nx.parse::<Value>()")));
+        assert!(one_rule(&format!("{reader}\nserde_json::from_value(x)")));
+        assert!(!one_rule(&reader.replace("created_reply(", "own_parse(")));
+    }
+
+    #[test]
+    fn issue_edit_attach_argv_sends_the_trimmed_title_and_no_metadata() {
+        let names = vec!["image-1.png".to_string(), "image-2.png".to_string()];
+        let args = super::issue_edit_attach_args("91", "o/r", "  Title \n", &names);
+        assert_eq!(
+            args,
+            [
+                "issue",
+                "edit",
+                "91",
+                "--repo",
+                "o/r",
+                "--title",
+                "Title",
+                "--attach",
+                "image-1.png",
+                "--attach",
+                "image-2.png",
+            ]
+        );
+        let banned = [
+            "--assignee",
+            "--milestone",
+            "--type",
+            "--add-label",
+            "--body",
+            "--body-file",
+        ];
+        for flag in banned {
+            assert!(!args.contains(&flag), "{flag}");
+        }
+    }
+
+    /// The attached issue edit settles through the edit classifier, never through the
+    /// create-side read-back-first heuristics.
+    #[test]
+    fn issue_edit_attached_settles_through_the_edit_classifier() {
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("issue.rs"),
+            "gh_issue_edit_attached",
+        );
+        let settles = |b: &str| {
+            b.contains(
+                "settle_attached_edit(&repo_path, &slug, out, &staged, Readback::Issue(number))",
+            ) && !b.contains("attach_failed_after(")
+                && !b.contains("partial_failed(")
+        };
+        assert!(settles(&body), "{body}");
+        let mutated = body.replacen("settle_attached_edit(", "attach_failed_after(", 1);
+        assert_ne!(mutated, body);
+        assert!(!settles(&mutated));
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn issue_create_attach_argv_sends_the_trimmed_title_and_no_metadata() {
+        let names = strings(&["image-1.png", "image-2.png"]);
+        let labels = strings(&["bug", "ui"]);
+        let args = super::issue_create_attach_args("o/r", "  Title \n", &labels, &names);
+        assert_eq!(
+            args,
+            [
+                "issue",
+                "create",
+                "--repo",
+                "o/r",
+                "--title",
+                "Title",
+                "--label",
+                "bug",
+                "--label",
+                "ui",
+                "--attach",
+                "image-1.png",
+                "--attach",
+                "image-2.png",
+            ]
+        );
+        let banned = [
+            "--assignee",
+            "--milestone",
+            "--type",
+            "--add-label",
+            "--body",
+            "--body-file",
+        ];
+        for flag in banned {
+            assert!(!args.contains(&flag), "{flag}");
+        }
+    }
+
+    /// A label gh's `--label` would split or mis-parse sends the WHOLE list to the PATCH.
+    #[test]
+    fn issue_label_routes_send_a_list_with_an_unsafe_label_whole_to_the_patch() {
+        let names = strings(&["image-1.png"]);
+        let label_flags = |labels: &[String]| -> Vec<String> {
+            let args = super::issue_create_attach_args("o/r", "T", labels, &names);
+            args.windows(2)
+                .filter(|w| w[0] == "--label")
+                .map(|w| w[1].to_string())
+                .collect()
+        };
+        let rides: [&[&str]; 3] = [&[], &["bug", "ui"], &["plain label", "a.b-c_d", " lead"]];
+        for labels in rides {
+            let labels = strings(labels);
+            let (create, patch) = super::issue_label_routes(&labels);
+            assert_eq!(create, &labels[..], "{labels:?}");
+            assert!(patch.is_empty(), "{labels:?}");
+            assert_eq!(label_flags(&labels), labels, "{labels:?}");
+        }
+        let patched: [&[&str]; 4] = [
+            &["bug", "needs, triage", "ui"],
+            &["say \"hi\""],
+            &["two\nlines"],
+            &["cr\rhere"],
+        ];
+        for labels in patched {
+            let labels = strings(labels);
+            let (create, patch) = super::issue_label_routes(&labels);
+            assert!(create.is_empty(), "{labels:?}");
+            assert_eq!(patch, &labels[..], "{labels:?}");
+            assert!(label_flags(&labels).is_empty(), "{labels:?}");
+        }
+    }
+
+    #[test]
+    fn issue_followup_payload_holds_only_the_set_keys() {
+        use serde_json::json;
+        let payload = super::issue_followup_payload;
+        assert_eq!(payload(&[], &[], None), None);
+        assert_eq!(
+            payload(&[], &strings(&["a", "b"]), None),
+            Some(json!({ "assignees": ["a", "b"] }))
+        );
+        assert_eq!(payload(&[], &[], Some(3)), Some(json!({ "milestone": 3 })));
+        assert_eq!(
+            payload(&strings(&["needs, triage", "ui"]), &[], None),
+            Some(json!({ "labels": ["needs, triage", "ui"] }))
+        );
+        assert_eq!(
+            payload(&strings(&["x"]), &strings(&["a"]), Some(3)),
+            Some(json!({ "labels": ["x"], "assignees": ["a"], "milestone": 3 }))
+        );
+    }
+
+    #[test]
+    fn fold_followup_keeps_both_causes_patch_first() {
+        let gh = |m: &str| Err(AppError::Gh(m.into()));
+        assert!(super::fold_followup(Ok(()), Ok(())).is_ok());
+        let text = |r: crate::error::AppResult<()>| r.unwrap_err().to_string();
+        assert_eq!(text(super::fold_followup(gh("a"), Ok(()))), "a");
+        assert_eq!(text(super::fold_followup(Ok(()), gh("b"))), "b");
+        assert_eq!(text(super::fold_followup(gh("a"), gh("b"))), "a\nb");
+    }
+
+    /// With the number unread nothing is sent: a planned follow-up reports the fixed
+    /// cause, an unplanned one stays Ok. Neither arm reaches gh.
+    #[tokio::test]
+    async fn issue_create_followup_without_a_number_sends_nothing() {
+        let unread = "The new issue's number couldn't be read from gh's output, so its remaining details weren't sent.";
+        let followup = |payload, issue_type| {
+            super::issue_create_followup("/no/such/repo", "o/r", 0, payload, issue_type)
+        };
+        let planned = [
+            (Some(serde_json::json!({ "assignees": ["a"] })), None),
+            (None, Some("Bug")),
+        ];
+        for (payload, issue_type) in planned {
+            let r = followup(payload, issue_type).await;
+            assert!(matches!(&r, Err(AppError::Gh(m)) if m == unread), "{r:?}");
+        }
+        for issue_type in [None, Some(""), Some("  ")] {
+            let r = followup(None, issue_type).await;
+            assert!(r.is_ok(), "{issue_type:?}: {r:?}");
+        }
+    }
+
+    /// The attached create evicts repo metadata right after the attempt, then applies the
+    /// disabled-issues remap, then hands its follow-up to the created outcome unwrapped.
+    fn create_attached_wiring_holds(body: &str) -> bool {
+        let marker = "invalidate_repo_meta_after(&slug, &result);";
+        body.contains("let result = run_gh_maybe_attached(")
+            && body.find(marker).is_some_and(|at| {
+                body[..at].trim_end().ends_with(".await;")
+                    && body[at..].contains("let out = result.map_err(map_issues_disabled)?;")
+            })
+            && body.contains("Readback::Issue(number)")
+            && !body.contains("followup?")
+    }
+
+    #[test]
+    fn issue_create_attached_evicts_repo_meta_after_the_attempt() {
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("issue.rs"),
+            "gh_issue_create_attached",
+        );
+        assert!(create_attached_wiring_holds(&body), "{body}");
+        let dropped = body.replacen("invalidate_repo_meta_after(&slug, &result);", "", 1);
+        assert_ne!(dropped, body);
+        assert!(!create_attached_wiring_holds(&dropped));
+        let unmapped = body.replacen(".map_err(map_issues_disabled)", "", 1);
+        assert_ne!(unmapped, body);
+        assert!(!create_attached_wiring_holds(&unmapped));
+    }
+
+    #[test]
+    fn forge_user_list_assignees_endpoint_carries_page_size_and_page() {
+        let endpoint = super::assignees_page_endpoint("o/r", 3);
+        assert_eq!(endpoint, "repos/o/r/assignees?per_page=100&page=3");
+        assert!(endpoint.ends_with(&format!(
+            "/assignees?per_page={}&page=3",
+            crate::forge::USER_LIST_PAGE_SIZE
+        )));
+    }
+
+    #[test]
+    fn forge_user_list_assignee_page_keeps_null_logins_in_the_row_count() {
+        let rows = super::parse_assignee_logins(r#"["a",null,"b"]"#).expect("parses");
+        assert_eq!(rows, [Some("a".to_string()), None, Some("b".to_string())]);
+        let empty = super::parse_assignee_logins("[]").expect("parses");
+        assert!(empty.is_empty());
+        assert!(super::parse_assignee_logins("not json").is_err());
+    }
+
+    /// Walks canned `--jq` pages of `sizes[n]` logins, the first row of each a null.
+    async fn walk_canned_logins(sizes: &[usize]) -> (Vec<String>, bool) {
+        super::walk_assignee_logins(|page| {
+            let rows = sizes.get(page - 1).copied().unwrap_or(0);
+            let logins: Vec<Option<String>> = (0..rows)
+                .map(|i| (i > 0).then(|| format!("p{page}u{i}")))
+                .collect();
+            async move { Ok(serde_json::to_string(&logins).expect("serializes")) }
+        })
+        .await
+        .expect("walks")
+    }
+
+    #[tokio::test]
+    async fn forge_user_list_github_walk_carries_its_flag_to_the_logins() {
+        let (logins, truncated) = walk_canned_logins(&[100; 12]).await;
+        assert_eq!((logins.len(), truncated), (990, true));
+
+        // A null login keeps its page full, so the walk reads on to the short page.
+        let (logins, truncated) = walk_canned_logins(&[100, 3]).await;
+        assert_eq!((logins.len(), truncated), (101, false));
+    }
+
     #[test]
     fn issue_lock_missing_locked_field_leaves_state_unknown() {
         for body in ["{}", r#"{"message":"x"}"#] {
@@ -1784,6 +2905,71 @@ mod tests {
         assert!(!body.contains("\"--jq\""));
     }
 
+    /// The REST issue edit sends its text in a JSON body on stdin and reads its result
+    /// as a write, so a rejection's reason in the response body reaches the error.
+    #[test]
+    fn the_rest_issue_edit_sends_its_text_as_a_json_body() {
+        let body =
+            crate::github::repo_meta::tests::wiring_body(include_str!("issue.rs"), "gh_issue_edit");
+        let edit = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let no_argv_text = |body: &str| !body.contains("\"-f\"") && !body.contains("body=");
+        assert!(no_argv_text(&edit), "{edit}");
+        let restored = edit.replacen("let payload", "let f = [\"-f\"]; let payload", 1);
+        assert!(!no_argv_text(&restored), "the control must flip");
+        let reads_as_write =
+            |body: &str| body.contains("run_gh_api_write_json(") && !body.contains("gh_output_ok(");
+        assert!(reads_as_write(&edit), "{edit}");
+        let stderr_only = edit
+            .replacen("run_gh_api_write_json(", "run_gh_api_json(", 1)
+            .replacen("Ok(())", "gh_output_ok(out)?; Ok(())", 1);
+        assert!(!reads_as_write(&stderr_only), "the control must flip");
+    }
+
+    /// Each REST issue write calls `timed_out_write` once, after the write. The create's raw
+    /// result reaches its eviction first (which skips only `GhNotFound`), then a bare timeout
+    /// is mapped with its noun; the edit re-leads the one its helper already mapped under
+    /// `Changed`.
+    #[test]
+    fn the_rest_issue_writes_hedge_their_timeouts() {
+        let holds = |body: &str, write: &str, eviction: Option<&str>| {
+            let Some(map) = body.find("timed_out_write(") else {
+                return false;
+            };
+            body.matches("timed_out_write(").count() == 1
+                && body.find(write).is_some_and(|w| w < map)
+                && eviction.is_none_or(|e| body.find(e).is_some_and(|i| i < map))
+        };
+        let source = include_str!("issue.rs");
+        let rows = [
+            (
+                "gh_issue_edit",
+                "run_gh_api_write_json(",
+                None,
+                "LandedWrite::Saved(\"issue\")",
+            ),
+            (
+                "gh_issue_create",
+                "run_gh_input(",
+                Some("invalidate_"),
+                "LandedWrite::Created(\"issue\")",
+            ),
+        ];
+        for (name, write, eviction, kind) in rows {
+            let body = crate::github::repo_meta::tests::wiring_body(source, name);
+            assert!(holds(&body, write, eviction), "{name}: {body}");
+            assert!(body.contains(kind), "{name}: {body}");
+            let deleted = body.replacen("timed_out_write(", "mapped(", 1);
+            assert!(!holds(&deleted, write, eviction), "{name}: delete control");
+            let anchor = eviction.unwrap_or(write);
+            let moved = body.replacen("timed_out_write(", "mapped(", 1).replacen(
+                anchor,
+                &format!("timed_out_write(); {anchor}"),
+                1,
+            );
+            assert!(!holds(&moved, write, eviction), "{name}: move control");
+        }
+    }
+
     /// A `type:issue` search answers a repo with its tracker OFF with zero rows and no
     /// error (measured), so an empty filtered page alone can't tell "no matches" from
     /// "no tracker" — the probe's result is what decides, and a disabled tracker must
@@ -1814,11 +3000,17 @@ mod tests {
     #[test]
     fn issue_set_type_args_switches_shape_never_sends_both() {
         let typed = issue_set_type_args("o/r", "7", Some("bug"));
-        assert_eq!(typed, ["issue", "edit", "7", "--repo", "o/r", "--type", "bug"]);
+        assert_eq!(
+            typed,
+            ["issue", "edit", "7", "--repo", "o/r", "--type", "bug"]
+        );
 
         for cleared in [None, Some(""), Some("   ")] {
             let args = issue_set_type_args("o/r", "7", cleared);
-            assert_eq!(args, ["issue", "edit", "7", "--repo", "o/r", "--remove-type"]);
+            assert_eq!(
+                args,
+                ["issue", "edit", "7", "--repo", "o/r", "--remove-type"]
+            );
         }
     }
 
@@ -1829,7 +3021,9 @@ mod tests {
             "the 'theBGuy/biome' repository has disabled issues"
         ));
         // Match is case-insensitive (gh capitalization can drift).
-        assert!(is_issues_disabled("The 'a/b' repository HAS DISABLED ISSUES"));
+        assert!(is_issues_disabled(
+            "The 'a/b' repository HAS DISABLED ISSUES"
+        ));
     }
 
     #[test]

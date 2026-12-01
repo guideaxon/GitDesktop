@@ -1,3 +1,4 @@
+import { deleteFactsOf } from "@/lib/git/api/branches";
 import { invoke } from "@/lib/tauri/invoke";
 
 /** A git worktree: an isolated branch checkout (used for agent sessions). */
@@ -49,9 +50,17 @@ export interface UserWorktree {
 }
 
 /** Lists the repo's *user* worktrees for the worktree manager — every checkout
- *  except the agent-session ones, which are app-internal and protected. */
-export const listUserWorktrees = (repoPath: string) =>
-  invoke<UserWorktree[]>("git_worktree_list_user", { repoPath });
+ *  except the agent-session ones, which are app-internal and protected. The
+ *  backend prunes stale entries first; `prune: false` skips that for a passive
+ *  read. Only that case sends the key: every other call sends `{ repoPath }`. */
+export const listUserWorktrees = (
+  repoPath: string,
+  opts?: { prune?: boolean },
+) =>
+  invoke<UserWorktree[]>(
+    "git_worktree_list_user",
+    opts?.prune === false ? { repoPath, prune: false } : { repoPath },
+  );
 
 /** Creates a user worktree at `path`. `newBranch` branches a fresh `branch` off
  *  `baseRef` (default HEAD); otherwise it checks out the existing `branch`.
@@ -107,23 +116,46 @@ export type BranchCleanup =
 /** Mirrors `WorktreeRemoveOutcome` in `src-tauri/src/git/worktree.rs`. */
 export interface WorktreeRemoveOutcome {
   branchCleanup: BranchCleanup;
+  /** The commit the deleted branch pointed at; non-null exactly when branchCleanup is "deleted". */
+  branchTip: string | null;
+  /** The deleted branch's Keep local mark; non-null exactly when branchCleanup is "deleted". */
+  branchKeptLocal: boolean | null;
+  /** The deleted branch's upstream; null unless it was deleted with one. */
+  branchUpstream: string | null;
+  /** Non-null only when `expectedBranchTip` was sent and the branch pointed elsewhere
+   *  before the removal began: nothing was removed, the worktree is still there. */
+  tipMoved: { expected: string; actual: string } | null;
 }
 
 /** Removes a session worktree and (when given) deletes its branch, unless the
  *  branch moved since. `force` is required to drop a worktree with
- *  uncommitted changes. */
-export const removeWorktree = (
+ *  uncommitted changes. `expectedBranchTip` (full object id, only with a
+ *  non-null `branch`) pins the delete; the key is sent only when it is a
+ *  string, so a caller without a pin sends no `expectedBranchTip`. The deleted
+ *  branch's Keep local mark is normalized like a plain delete's. */
+export const removeWorktree = async (
   repoPath: string,
   path: string,
   branch: string | null,
   force: boolean,
-) =>
-  invoke<WorktreeRemoveOutcome>("git_worktree_remove", {
-    repoPath,
-    path,
-    branch,
-    force,
+  expectedBranchTip?: string | null,
+): Promise<WorktreeRemoveOutcome> => {
+  const out = await invoke<WorktreeRemoveOutcome>(
+    "git_worktree_remove",
+    typeof expectedBranchTip === "string"
+      ? { repoPath, path, branch, force, expectedBranchTip }
+      : { repoPath, path, branch, force },
+  );
+  const facts = deleteFactsOf({
+    keptLocal: out.branchKeptLocal,
+    upstream: out.branchUpstream,
   });
+  return {
+    ...out,
+    branchKeptLocal: out.branchCleanup === "deleted" ? facts.keptLocal : null,
+    branchUpstream: facts.upstream,
+  };
+};
 
 /** Prunes stale worktree admin entries (e.g. after a crash). */
 export const pruneWorktrees = (repoPath: string) =>

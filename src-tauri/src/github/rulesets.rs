@@ -84,7 +84,8 @@ pub async fn gh_ruleset_create(repo_path: String, body: Value) -> AppResult<()> 
         &body.to_string(),
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -104,7 +105,8 @@ pub async fn gh_ruleset_update(repo_path: String, id: u64, body: Value) -> AppRe
         &body.to_string(),
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -121,7 +123,8 @@ pub async fn gh_ruleset_delete(repo_path: String, id: u64) -> AppResult<()> {
         ],
         GH_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
     Ok(())
 }
 
@@ -310,7 +313,12 @@ fn check_run_apps(payload: &Value) -> Vec<CheckApp> {
         if out.iter().any(|a| a.id == id) {
             continue;
         }
-        let field = |key| app.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        let field = |key| {
+            app.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
         out.push(CheckApp {
             id,
             name: field("name"),
@@ -593,7 +601,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.to_string().contains("cannot be addressed as an endpoint"),
+            err.to_string()
+                .contains("cannot be addressed as an endpoint"),
             "must fail on the brace guard, not on the unresolvable repo: {err}"
         );
     }

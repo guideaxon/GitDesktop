@@ -4,6 +4,7 @@ import { useId, useState } from "react";
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
@@ -14,21 +15,41 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
+import { keptLocalPromoteReason } from "@/features/repository/keep-local-copy";
 import { refuseWhilePublishing } from "@/features/repository/PublishPendingBanner";
-import { presentError } from "@/lib/error-summary";
+import { createdNumberOf } from "@/lib/attachments/references";
+import {
+  BRANCH_PUSHED_FAILED_LEAD,
+  mayHaveLanded,
+  presentError,
+} from "@/lib/error-summary";
 import { forgePrComment } from "@/lib/git/api";
-import { useCreatePr, useForgeStatus } from "@/lib/git/queries";
-import { providerLabel } from "@/lib/git/types";
-import { notifyPrCreateFailed } from "@/lib/notifications/pr-create-failed";
+import {
+  branchesOptions,
+  remotesOptions,
+  repoStatusOptions,
+  useBranches,
+  useCreatePr,
+  useForgeStatus,
+} from "@/lib/git/queries";
+import { type Branch, providerLabel, type RepoStatus } from "@/lib/git/types";
+import {
+  createFailedAtPush,
+  createTimedOutAtPush,
+  notifyPrCreateFailed,
+  prCreateFailedSentence,
+} from "@/lib/notifications/pr-create-failed";
 import {
   pendingWriteReason,
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { withCrossNameGuidance } from "@/lib/pulls/cross-name-create";
 import type { LocalPr } from "@/lib/pulls/local";
+import { prRef } from "@/lib/pulls/pr-state";
 import { useUpdateLocalPr } from "@/lib/pulls/queries";
 import { useSetRepoLens } from "@/lib/repo-lens/queries";
-import { landedIn } from "@/lib/stores/notifications";
+import { landedIn, repoNameFromPath } from "@/lib/stores/notifications";
 import {
   LANE_BLOCKED_HINT,
   markPrCreated,
@@ -39,8 +60,27 @@ import {
 } from "@/lib/stores/pr-create";
 import { armPrCreateHandOff } from "@/lib/stores/pr-create-handoff";
 import { useUiStore } from "@/lib/stores/ui";
-import { toastComposedError, toastError } from "@/lib/toast";
+import {
+  toastComposedError,
+  toastError,
+  toastErrorWithNote,
+} from "@/lib/toast";
+import {
+  ARIA_DISABLED_CLASS,
+  heldButtonRender,
+  useDisabledReason,
+} from "@/lib/use-disabled-reason";
 import { useRetained } from "@/lib/use-retained";
+import { cn } from "@/lib/utils";
+
+/** The toast title of a promote whose new pull request's number couldn't be
+ *  read, naming the steps it skipped: they link to or comment on that number. */
+function numberlessPromoteTitle(opened: string, hadComments: boolean) {
+  const skipped = hadComments
+    ? "Its comments weren't carried over and the local pull request isn't linked to it."
+    : "The local pull request isn't linked to it.";
+  return `${opened}, but its number couldn't be read. ${skipped}`;
+}
 
 /**
  * Publishes a local PR to the repo's provider (GitHub, GitLab, or Bitbucket):
@@ -71,7 +111,8 @@ export function PromoteLocalPrDialog({
   const isGitLab = forge.data?.provider === "gitlab";
   // The label names the detected forge (all three); the noun stays two-way
   // because only GitLab calls it a merge request.
-  const remoteLabel = providerLabel(forge.data?.provider);
+  const provider = forge.data?.provider;
+  const remoteLabel = providerLabel(provider);
   // Both toasts' View, named only once the forge status has answered:
   // `providerLabel` defaults to GitHub, and nothing gates this flow on the status.
   const forgeViewLabel = forge.data ? `View on ${remoteLabel}` : undefined;
@@ -127,6 +168,12 @@ export function PromoteLocalPrDialog({
       ? undefined
       : pendingWriteReason(createPr.isPaused, `Creating the ${prNoun}…`);
   const shownPendingReason = useRetained(pendingReason, open);
+  // Publishing pushes the head, which Keep local refuses. The live value gates
+  // the press; the retained one only keeps the look through the close fade.
+  const branches = useBranches(repoPath);
+  const headKeptLocal =
+    branches.data?.some((b) => b.name === pr.head && b.keepLocal) === true;
+  const shownHeadKeptLocal = useRetained(headKeptLocal, open);
 
   // Visible comments, in order — skip empty + hidden (collapsed) ones.
   const carried = pr.comments.filter((c) => c.body.trim() && !c.hidden);
@@ -172,7 +219,8 @@ export function PromoteLocalPrDialog({
     });
   }
 
-  /** Undoes {@link closeLocal} after a create that produced nothing remote. It
+  /** Undoes {@link closeLocal} after a create call that rejected, with no remote
+   *  pull request known to exist. It
    *  touches only status/closedAt, and only while the record still carries this
    *  flow's close: anything else changed it since, and that change wins. */
   function reopenLocal(
@@ -191,7 +239,13 @@ export function PromoteLocalPrDialog({
   async function promote() {
     // The look is retained through the close fade; these live gates add `open`
     // and one run at a time, since `pendingPub` holds a single run.
-    if (!open || pendingPub !== null || refuseWhileOffline()) return;
+    if (!open || pendingPub !== null) return;
+    // Ahead of the local close, so a kept-local head never closes the local PR.
+    if (headKeptLocal) {
+      toast.info(keptLocalPromoteReason(pr.head));
+      return;
+    }
+    if (refuseWhileOffline()) return;
     // The create pushes its head, which a running repository publish holds.
     if (refuseWhilePublishing(queryClient, repoPath)) return;
     // Fire-time admission, claimed before the first await: the push plus the
@@ -239,22 +293,41 @@ export function PromoteLocalPrDialog({
         }
         return;
       }
-      const { number, url } = await createPr.mutateAsync({
+      const createdRef = await createPr.mutateAsync({
         base: pr.base,
         head: pr.head,
         title: pr.title,
         body: pr.body,
         draft,
       });
-      created = { number, url };
+      const { url } = createdRef;
       outcome = "success";
+      // The PR exists but its number couldn't be read: the local close already
+      // records the promote, and nothing may link to, comment on or select PR 0.
+      const number = createdNumberOf(createdRef);
+      if (number === null) {
+        const { live, away } = landedIn(repoPath);
+        const title = numberlessPromoteTitle(
+          `Opened ${prNoun}${away}`,
+          carried.length > 0,
+        );
+        toast.warning(title, {
+          description: url || undefined,
+          action: url
+            ? { label: forgeViewLabel ?? "View", onClick: () => openUrl(url) }
+            : undefined,
+        });
+        if (stillOnThisPr(live)) flushSync(() => onOpenChange(false));
+        return;
+      }
+      created = { number, url };
       // Flip the lane HERE, not in the finally: the comment carry-over below can
       // run long, and the strip would sit on "creating" with the number already
       // known. The watcher itself arms in the finally, once those steps are done.
       markPrCreated(repoPath, pr.head, { number, url });
       // The back-link before the carry, so a carry failure still leaves it.
       await linkLocal(
-        `Promoted to ${remoteLabel} ${prNoun} [#${number}](${url}).`,
+        `Promoted to ${remoteLabel} ${prNoun} [${prRef(provider, number)}](${url}).`,
       );
       // Carry the local comments over, in order, so none are lost.
       failedStep = "carrying over comments";
@@ -268,7 +341,7 @@ export function PromoteLocalPrDialog({
       // both a repo switch and a move to another pull request: landed elsewhere
       // they would close a dialog the user reopened there and pull them back.
       const { live, away } = landedIn(repoPath);
-      toast.success(`Opened ${prNoun} #${number}${away}`, {
+      toast.success(`Opened ${prNoun} ${prRef(provider, number)}${away}`, {
         description: url,
         action: {
           label: forgeViewLabel ?? "View",
@@ -287,10 +360,28 @@ export function PromoteLocalPrDialog({
       }
     } catch (e) {
       if (created === null) {
-        // Nothing remote exists, so retrying is correct: keep the dialog open.
-        // A failed local close attempted no create, so there's nothing to undo.
+        // A renamed copy's refusal names the control this head's routing
+        // offers. Every toast form and the notification carry this one sentence.
+        // Status and remotes come from the cache at the refusal, and branches
+        // from the cache, else the render's list; no read adds an observer, and
+        // an unread entry words the terminal remedy.
+        const guided = withCrossNameGuidance(e, {
+          head: queryClient.getQueryData<RepoStatus>(
+            repoStatusOptions(repoPath).queryKey,
+          )?.branch,
+          branches:
+            queryClient.getQueryData<Branch[]>(
+              branchesOptions(repoPath).queryKey,
+            ) ?? branches.data,
+          remoteNames: queryClient.getQueryData<string[]>(
+            remotesOptions(repoPath).queryKey,
+          ),
+        });
+        // The create call rejected and no remote PR is known to exist: keep the
+        // dialog open either way (a may-have-landed error says to check before
+        // retrying). A failed local close attempted no create: nothing to undo.
         if (closedAt === null) {
-          toastError(e);
+          toastError(guided);
           return;
         }
         // Reopened BEFORE the toast, so the retry-capable dialog sits over a
@@ -301,21 +392,52 @@ export function PromoteLocalPrDialog({
         } catch (err) {
           reopenError = err;
         }
-        if (reopenError === null) toastError(e);
-        else
+        if (reopenError === null) {
+          // New pull request's note: the branch named, the push failure said,
+          // and the repo named when the settle lands elsewhere. No note when the
+          // write may have landed (the error says to check).
+          const awayRepo = landedIn(repoPath).live
+            ? null
+            : repoNameFromPath(repoPath);
+          if (mayHaveLanded(guided)) {
+            if (awayRepo) toastErrorWithNote(guided, `In ${awayRepo}`);
+            else toastError(guided);
+          } else {
+            const sentence = prCreateFailedSentence(prNoun, pr.head, guided);
+            toastErrorWithNote(
+              guided,
+              awayRepo
+                ? `In ${awayRepo}, ${sentence.charAt(0).toLowerCase()}${sentence.slice(1)}.`
+                : `${sentence}.`,
+            );
+          }
+        } else {
+          // A pushed-branch line already says the create failed; a push failure
+          // leads with the notification's sentence, since the description is
+          // taken by the reopen instruction.
+          const { summary } = presentError(guided);
+          let title = `Couldn't create the ${prNoun}: ${summary}`;
+          if (
+            mayHaveLanded(guided) ||
+            summary.startsWith(BRANCH_PUSHED_FAILED_LEAD)
+          )
+            title = summary;
+          else if (createFailedAtPush(guided) || createTimedOutAtPush(guided))
+            title = `${prCreateFailedSentence(prNoun, pr.head, guided)}: ${summary}`;
           toastComposedError({
-            title: `Couldn't create the ${prNoun}: ${presentError(e).summary}`,
+            title,
             description:
               "The local PR couldn't be reopened — reopen it from its view.",
-            errors: [e, reopenError],
+            errors: [guided, reopenError],
             headings: [`Creating the ${prNoun}`, "Reopening the local PR"],
           });
+        }
         // The toast fades in seconds; this outlives it for a user who moved on.
         notifyPrCreateFailed({
           repoPath,
           head: pr.head,
           noun: prNoun,
-          error: e,
+          error: guided,
         });
         return;
       }
@@ -329,7 +451,7 @@ export function PromoteLocalPrDialog({
       const { live, away } = landedIn(repoPath);
       if (stillOnThisPr(live)) flushSync(() => onOpenChange(false));
       toastComposedError({
-        title: `Created ${prNoun} #${number}${away}, but ${failedStep} failed: ${presentError(e).summary}`,
+        title: `Created ${prNoun} ${prRef(provider, number)}${away}, but ${failedStep} failed: ${presentError(e).summary}`,
         errors: [e],
         view: { url, label: forgeViewLabel },
         duration: 10000,
@@ -352,6 +474,9 @@ export function PromoteLocalPrDialog({
           number: created.number,
           startedAt: claimedAt,
         });
+      } else if (created === null) {
+        // Created without a readable number: no row can ever match a hand-off.
+        settlePrCreate(repoPath, pr.head, "success");
       }
     }
   }
@@ -360,6 +485,8 @@ export function PromoteLocalPrDialog({
     switch (true) {
       case shownPending:
         return shownPendingReason;
+      case shownHeadKeptLocal:
+        return keptLocalPromoteReason(pr.head);
       // The lane hint describes its own hold (aria-describedby below), and
       // outranks offline.
       case shownCreatingElsewhere:
@@ -372,6 +499,20 @@ export function PromoteLocalPrDialog({
         return undefined;
     }
   })();
+  const publishBlocked =
+    shownPending ||
+    shownHeadKeptLocal ||
+    shownOtherPublishing ||
+    shownCreatingElsewhere ||
+    !!offlineHold;
+  const publishHeld = useDisabledReason({
+    disabled: publishBlocked,
+    reason: publishReason,
+    describedBy: shownLaneHint ? creatingHintId : undefined,
+  });
+  // A kept-local head is a hold the user must act on, so its reason is visible
+  // text (and the button's description) rather than a hover title alone.
+  const keptLocalLine = shownHeadKeptLocal && !shownPending;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -399,6 +540,14 @@ export function PromoteLocalPrDialog({
               {shownLaneHint}
             </p>
           )}
+          {keptLocalLine && (
+            <p
+              id={publishHeld.reasonId}
+              className="basis-full text-xs text-warning"
+            >
+              {keptLocalPromoteReason(pr.head)}
+            </p>
+          )}
           <label className="mr-auto flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
             <Checkbox
               checked={draft}
@@ -414,20 +563,32 @@ export function PromoteLocalPrDialog({
           >
             Cancel
           </DisabledReasonButton>
-          <DisabledReasonButton
-            onClick={promote}
-            disabled={
-              shownPending ||
-              shownOtherPublishing ||
-              shownCreatingElsewhere ||
-              !!offlineHold
-            }
-            reason={publishReason}
-            aria-describedby={shownLaneHint ? creatingHintId : undefined}
+          {/* DisabledReasonButton's own sr-only copy would repeat the visible
+              kept-local line, so the reason contract is spelled out here. */}
+          <span
+            className={cn(
+              "inline-flex shrink-0",
+              publishHeld.blockedReason && "cursor-not-allowed",
+            )}
+            title={publishHeld.wrapperTitle}
           >
-            {shownPending && <Spinner data-icon="inline-start" />}
-            {draft ? "Publish as draft" : `Publish to ${remoteLabel}`}
-          </DisabledReasonButton>
+            <Button
+              onClick={promote}
+              focusableWhenDisabled={!!publishHeld.blockedReason}
+              disabled={publishBlocked}
+              aria-describedby={publishHeld.describedBy}
+              className={ARIA_DISABLED_CLASS}
+              render={heldButtonRender(!!publishHeld.blockedReason)}
+            >
+              {shownPending && <Spinner data-icon="inline-start" />}
+              {draft ? "Publish as draft" : `Publish to ${remoteLabel}`}
+            </Button>
+            {publishHeld.blockedReason && !keptLocalLine ? (
+              <span id={publishHeld.reasonId} className="sr-only">
+                {publishHeld.blockedReason}
+              </span>
+            ) : null}
+          </span>
         </DialogFooter>
       </DialogContent>
     </Dialog>

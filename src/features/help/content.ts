@@ -5,7 +5,8 @@
  * guide always shows the right key for the platform (⌘ on macOS) and reflects
  * the user's rebindings:
  *   - \`{{kbd:action-id}}\` — a rebindable action from the hotkey registry; resolves
- *     to its current effective binding (or "unbound" if the user cleared it).
+ *     to its current effective binding (or "unbound" if the user cleared it, or if
+ *     another action's override holds its default).
  *   - \`{{key:mod+b}}\` — a fixed, non-rebindable combo (e.g. the Markdown editor's
  *     formatting keys); resolves to the platform-formatted form only.
  *
@@ -63,7 +64,7 @@ A few things worth knowing up front:
   read and act on pull requests and Pipelines. (See **Bitbucket repositories** below.)
 - **Make it yours.** Pick a theme — **System**, **Light**, **Dark**, or a softer
   **Slate** that's easier on the eyes — in **Settings → Appearance**, or cycle
-  themes anytime from the command palette ({{kbd:command-palette}}).
+  themes from the command palette ({{kbd:command-palette}}).
 {{ai}}- **AI is optional.** Commit messages, PR descriptions, reviews, CI debugging, and
   agent sessions can use Anthropic, OpenAI, Google AI Studio, OpenRouter, Ollama
   (local or cloud), an OpenAI-compatible endpoint, or the Claude Code / Codex /
@@ -73,7 +74,8 @@ A few things worth knowing up front:
 ## Open your first repository
 
 Use the welcome screen's buttons, the repo switcher in the header, or the command
-palette — wherever you are in the app, these actions and their shortcuts are available:
+palette. Once GitDesktop has found Git, these actions and their shortcuts work
+wherever you are in the app, except while a dialog is open:
 
 - **Open repository** ({{kbd:add-local-repository}}) — point at a folder that's already
   a Git repo.
@@ -83,17 +85,18 @@ palette — wherever you are in the app, these actions and their shortcuts are a
   README, \`.gitignore\`, and license.
 
 On macOS, the menu bar mirrors these: **File → New / Open / Clone Repository…** plus
-an **Open Recent** list of your last ten repos, with **Settings…** in the
-**GitDesktop** menu. Menu items work from any screen.
+an **Open Recent** list of your last ten repos, with **Settings…** in the **GitDesktop**
+menu. Once GitDesktop has found Git, menu items work from any screen except while a
+dialog is open.
 
 ## Finding your way around
 
 Once a repo is open you land on the **Changes** tab. The header's tab rail holds the
 three primary views — **Changes**, **History**, and **Pull Requests** — and a
-**More ▾** menu holds the rest: **Compare**, {{ai}}**Agent**, {{/ai}}**Issues**,
-**Projects**, **Code TODOs**, **Discussions**, **Actions**, **Findings**, **Tags**,
-**Tasks**, and **Insights**. The More button shows the active secondary tab's name, so the
-rail always says where you are.
+**More ▾** menu holds the rest: **Actions**, {{ai}}**Agent**, {{/ai}}**Code TODOs**,
+**Compare**, **Discussions**, **Findings**, **Insights**, **Issues**, **Projects**,
+**Tags**, and **Tasks**, each showing its shortcut when it has one. The More button shows
+the active secondary tab's name, so the rail always says where you are.
 
 The lists those tabs open (changes, commits, pull requests) fill the **sidebar** down
 the left. It narrows as you narrow the window, and collapses to a strip of tab icons:
@@ -108,7 +111,7 @@ GitHub remote; **Findings** works on a GitHub remote with \`gh\`, a GitLab one w
 \`glab\`, or a Bitbucket one with an Atlassian API token{{ai}}; the **Agent** tab appears
 only when AI features are enabled{{/ai}}.
 
-> Tip: press {{kbd:command-palette}} anytime for the command palette — the fastest way
+> Tip: press {{kbd:command-palette}} for the command palette — the fastest way
 > to find a feature when you don't know where it lives — or {{kbd:show-help}} to reopen
 > this guide.`,
   },
@@ -158,17 +161,50 @@ Click the **⋮** menu next to the repo name for repo-wide actions:
 
 **Submodules…** (in the ⋮ menu, or the command palette) manages the repositories this one
 references. Each row shows the submodule's folder, the commit it's checked out at,
-and a status badge — **Up to date**, **Not initialized**, **Modified**, or **Conflict**.
+and a status badge — **Up to date**, **Not initialized**, **Modified**, **Conflict**, or
+**Unreadable**. A submodule marked **Conflict** resolves in the conflict editor: select its
+row in **Changes** and pick the commit to keep (see *Resolving conflicts* below).
+A submodule marked **Unreadable** is one git can't open, usually because its repository
+data under \`.git/modules\` is gone; its row says what git reported, and **Remove…** still
+works on it.
 Arrow keys move between rows and Enter runs the row's button, which reads **Initialize**
 for a submodule that has never been checked out and **Update** for the rest.
 
-- **Update** checks a submodule out at the commit your repo records, initializing it and
-  any nested submodules on the way; **Update all** in the footer does the whole set.
-- **Update to latest** (on a row's ⋮, or **Update all to latest** in the footer's ⋮) moves
-  a submodule to the tip of the branch it tracks instead: the branch recorded in
-  \`.gitmodules\`, or the remote's default branch when none is recorded. Nested submodules
-  follow to the commits the moved submodule records, not their own tips. That changes the
-  commit your repo points at, so it arrives as a change to review and stage in **Changes**.
+A submodule with changes appears in **Changes** tagged **Submodule**, with what changed
+where line counts sit on other rows: *commit changed*, *modified files*, *untracked files*.
+Selecting it lists the commits the submodule moved across (from the commit your repo
+records to the checked-out one, or to the staged one on the staged row); its unstaged row
+also lists the uncommitted files inside, read-only. Staging the row records the commit the
+submodule points at; a stash can't save a submodule's commit or the files inside it, so its
+row stays out of **Stash change** and you stash from inside it. **Open submodule** (or a
+double-click on the row) opens it as its own repository, where you stage, commit and stash
+what's inside.
+
+- **Update** follows the submodule's \`update\` setting from your Git config, or from
+  \`.gitmodules\` when your config has none. By default that checks out the commit your
+  repo records; with \`rebase\` your local commits in the submodule are replayed on top of
+  it; with \`merge\` it is merged into the submodule's current branch; with \`none\` the
+  submodule is left alone. It initializes the submodule and any nested submodules on the
+  way, and **Update all** in the footer does the whole set.
+- **Update to latest** (on a row's ⋮, or **Update all to latest** in the footer's ⋮)
+  updates a submodule from the tip of the branch it tracks instead: the branch recorded
+  in \`.gitmodules\`, or the remote's default branch when none is recorded. By default it
+  checks that tip out; with \`rebase\` your local commits are replayed on top of it; with
+  \`merge\` it is merged into the submodule's current branch; with \`none\` the submodule
+  is left alone. Nested submodules follow to the commits the moved submodule records, not
+  their own tips. That changes the commit your repo points at, so it arrives as a change
+  to review and stage in **Changes**.
+- **Choose commit…** (on a row's ⋮) lists the history of a branch or tag inside the
+  submodule; search the commit messages, or paste a commit id to reach any other commit.
+  Arrow keys move through the commits, and {{key:enter}} on one, or **Check out and
+  stage**, checks it out in the submodule and stages the new pointer together. Before you
+  apply, it checks whether the commit would overwrite local changes or files in its way,
+  leave commits behind, isn't fetched yet, or isn't on a remote, and the checkout itself
+  never overwrites local changes or files in its way. **Fetch** reaches the network,
+  as does **Fetch full history** on a shallow submodule; in a partial clone, checking out
+  a commit can download its files.
+  *Choose submodule commit* is a command palette entry that opens straight onto the
+  picker when the repository has one initialized submodule.
 - **Add submodule…** clones another repository into a folder of this one. Give it a URL;
   the folder defaults to the URL's last segment and the branch to the remote's default.
   *Add submodule* is a command palette entry of its own, and opens straight onto the form.
@@ -180,10 +216,11 @@ for a submodule that has never been checked out and **Update** for the rest.
   repository data under \`.git/modules\` is kept so the submodule can be restored — tick
   **Also delete cached repository data** in the confirmation to erase that too. A
   submodule with local changes, or one at a different commit than this repository
-  records, asks a second time before that state is discarded.
+  records, asks a second time before that state is discarded, and so does one git can't
+  read, since its local changes can't be checked.
 
-Updating fetches over the network; adding, removing, and editing stage their change for
-you to commit. When you clone a repository, the **Clone submodules** checkbox initializes
+Updating fetches over the network; adding, removing, editing, and choosing a commit stage
+their change for you to commit. When you clone a repository, the **Clone submodules** checkbox initializes
 every submodule, including nested ones, in the same pass.
 
 ## Aliases
@@ -195,9 +232,9 @@ contributors, language makeup, activity, traffic), open **Insights** from the me
 
 The app remembers each window's **position and size** across launches, including which
 monitor it was on. Your layout is saved as you arrange the window, so an unexpected
-shutdown doesn't lose it. The window goes down to a narrow, split-screen width, so
-GitDesktop can sit beside your editor on half a screen. See **Settings → About** for
-the current coordinates.`,
+shutdown doesn't lose it. The window goes down to a narrow, split-screen width (the
+floor grows with your interface zoom), so GitDesktop can sit beside your editor on
+half a screen. See **Settings → About** for the current coordinates.`,
   },
   {
     id: "explore",
@@ -319,8 +356,9 @@ host, and the name its remote spells, so a clone sitting in a folder you renamed
 counts as yours once GitDesktop has looked at it; one you added moments ago, before any
 of that is resolved, can still go to the browser. The **↗** on a row marks the ones
 GitDesktop already knows open in the browser; a row without it can still land there
-when its checkout can't be confirmed at open time. The inbox itself changes nothing:
-it finds the item and hands you to the place where you can act on it.
+when its checkout can't be confirmed at open time, or not within a moment (a folder on a
+drive that doesn't answer, say). The inbox itself changes nothing: it finds the item
+and hands you to the place where you can act on it.
 
 A pull request usually lands where its branch already is. When one of the repository's
 worktrees has that pull request's head branch checked out, GitDesktop opens it there
@@ -328,8 +366,8 @@ rather than in the main workspace, so you arrive in the checkout the work lives 
 Confirming the branch really belongs to that pull request takes a quick background
 check, and whatever it can't confirm opens the main workspace instead: a pull
 request from a fork, a branch that isn't checked out anywhere, a slow network. A row
-shows a small spinner while GitDesktop works out where to open it. Issues skip the
-branch check and open in the main workspace.
+shows a small spinner while GitDesktop works out where to open it, and a screen reader
+hears that it's opening. Issues skip the branch check and open in the main workspace.
 
 {{Secondaryclick}} a row for **Open on GitHub / GitLab / Bitbucket** (whichever host
 the item lives on) and **Copy link**; on a pull request from a repository you've
@@ -489,10 +527,26 @@ the last list up, with a line above it saying it couldn't refresh.
 
 ## Staging
 
-- Click a file to see its diff. Toggle **unified / split** at the top of the diff.
+- Click a file to see its diff. The gear at the top of the diff opens the
+  **Diff options** sheet, where you pick **Unified** or **Split** (see below).
 - Stage or unstage a file with the **+ / −** button on its row, or press
   {{key:space}} on the focused row; {{key:enter}} on a row opens its diff.
+  In the list, {{key:tab}} stops on the file you're on, {{key:up}} and {{key:down}}
+  move between files, and the next {{key:tab}} reaches that row's stage button.
   **Stage all** and **Unstage all** do the whole list.
+- Double-click a file to open it in your external editor (set in **Settings**), or in
+  its default program when none is set. A file your system would run rather than open
+  (a script, an installer, a shortcut) is refused with a note, and **Show in Explorer**
+  is a click away. A renamed file opens under its new name. A file deleted from your
+  working tree has nothing to open, and a short message says so. The command palette's
+  **Open changed file** opens the file you're viewing. A file's {{secondaryclick}} menu
+  marks the item a double-click runs, and leaves its Open items out for a deletion you
+  haven't staged yet. A submodule opens as its own repository instead, and an untracked
+  folder shows in your file manager.
+- A changed submodule's row is tagged **Submodule**, and selecting it lists its commits
+  and the files changed inside in place of a diff (see *Submodules*). A submodule whose
+  commit hasn't changed has nothing to stage: its **+** says to commit inside the
+  submodule first.
 - When the file you're viewing has nothing left to stage, the next file in
   **Changes** opens in its place (the one above it, at the end of a section),
   whether you staged it whole or line by line. Files the filter hides, files in
@@ -505,9 +559,11 @@ the last list up, with a line above it saying it couldn't refresh.
 - File rows show their own **+added -deleted** line counts, left of that button. They
   count per side, so a file you staged and then edited again shows what's staged on
   its Staged row and what's still outside it on its Changes row. Binary files read
-  \`bin\`; untracked files count every line as an addition from the moment they
-  appear (files Git converts as it stores them, such as Git LFS files, wait until
-  they're staged), and conflicted rows show none while the conflict is unresolved.
+  \`bin\`, or \`mode\` / \`renamed\` when only the file mode changed or the file moved
+  and Git can confirm its content is unchanged. Untracked files count every line as an
+  addition from the moment they appear (files Git converts as it stores them, such as
+  Git LFS files, wait until they're staged), and conflicted rows show none while the
+  conflict is unresolved.
 - **Hunk-level staging** — in a file's diff, each hunk has its own Stage hunk and
   Discard… buttons, or Unstage hunk on a staged file's diff. Discard returns the hunk
   to the file's staged version when part of the file is staged, to the last commit
@@ -554,10 +610,10 @@ the last list up, with a line above it saying it couldn't refresh.
 - The **Directory tree view** button in the filter row swaps the flat list for a
   compacted directory tree: single-child folder chains merge into one row, and shared
   prefixes roll up. Click a folder to collapse or expand it ({{key:enter}} or
-  {{key:space}} does the same); from the keyboard ↑ and ↓ walk folders and files
-  alike, ← folds the folder you're on or jumps to its parent, and → unfolds a
-  folder or steps inside it. Collapsing a folder drops its hidden files from a
-  multi-selection, and the diff you have open stays open. Selection, staging,
+  {{key:space}} does the same); from the keyboard {{key:up}} and {{key:down}} walk
+  folders and files alike, {{key:left}} folds the folder you're on or jumps to its
+  parent, and {{key:right}} unfolds a folder or steps inside it. Collapsing a folder
+  drops its hidden files from a multi-selection, and the diff you have open stays open. Selection, staging,
   and filtering behave the same in both views, and file rows keep their
   {{secondaryclick}} menu. A folder row's {{secondaryclick}} menu stages, discards
   or stashes the files shown under it (in Staged: unstages or stashes them), and can
@@ -580,7 +636,10 @@ the last list up, with a line above it saying it couldn't refresh.
   palette ({{kbd:command-palette}}). Tracked files go back to the last commit, and untracked
   files move to the **recycle bin**, so they stay recoverable. It runs as one operation
   on the snapshot it took when you confirmed, so nothing staged or written midway is
-  swept away without a recycle-bin copy. On a large working tree that can take a while,
+  swept away without a recycle-bin copy. Two things get no copy: a new file with a
+  Windows-reserved device name (below), and a repository that replaced a tracked file,
+  which Git deletes outright, commits included — the confirm says so whenever one is
+  present. On a large working tree that can take a while,
   and another GitDesktop action started meanwhile waits for it: if the discard is still
   going after ten seconds, that action stops with *A discard is still running — try
   again when it finishes.* rather than landing partway through. On Windows, if any new
@@ -593,8 +652,9 @@ the last list up, with a line above it saying it couldn't refresh.
   file is detected wrong (or turn highlighting off). A narrow pane drops the override's
   button from the toolbar; *Change diff language…* in the command palette (palette-only
   by default — bind a key in **Settings → Keyboard**) still opens the picker.
-- **Image diffs** render side by side; a file too large to decode safely shows a
-  **Too large to preview** pane instead. A side that couldn't be read says why, with
+- **Image diffs** render side by side, each side captioned with its pixel dimensions and
+  file size; a file too large to decode safely shows a **Too large to preview** pane
+  instead, with the file's size when it's known. A side that couldn't be read says why, with
   **Retry** when reading it again could help. Click a rendered side, or Tab to it and
   press Enter, to open it fullscreen: the image over a dimmed backdrop, its label and pixel
   dimensions along the bottom, and a **Fit** / **100%** toggle. In **Fit** view ← and → move
@@ -605,6 +665,27 @@ the last list up, with a line above it saying it couldn't refresh.
   *1.2 MB → 725 KB · 486 KB smaller (−40%)*, or *Deleted file · 900 KB* for a removed one.
   When two different sizes round to the same figure, the line gives exact byte counts.
   A screen reader always hears the exact counts. A changed file mode gets its own line.
+  GitHub and Bitbucket pull requests show sizes too, and on GitHub that covers files
+  your clone doesn't have (on a GitHub Enterprise host once \`gh auth login\` has
+  signed you in to it). A non-image binary file with unstaged changes (in your
+  working tree or an agent session's) also offers **Open with default program** (a file
+  your system would run instead is refused) and **Show in Explorer**; for a deleted one,
+  **Show in Explorer** opens the nearest folder that still exists. When a non-image
+  binary file and a symbolic link trade places, in either direction, local diffs show
+  both the binary side's size line and the link's text. A pull request's **Files** and
+  **Commits** tabs do the same for any binary file, an image included (with the size
+  line on GitHub and Bitbucket only). The link's line takes comments on the **Files**
+  tab, and on the **Commits** tab when the file became the link, since commit comments
+  anchor to the new side.
+- **Pull request diffs** on a pull request's **Files** tab, and in a commit opened from
+  its **Commits** tab, expand the lines above and below each change and preview changed
+  images (an SVG shows its preview above its text diff), on GitHub, GitLab and
+  Bitbucket. The files are read from your clone when it holds the pull request's
+  commits, and from the forge otherwise, so on GitHub a pull request from a fork needs
+  nothing checked out. A renamed file's old side is read at its old path, and a commit
+  is compared with its first parent. The diff may show just its changes first, then
+  fill in the surrounding lines in place, keeping the line at the top of the view where
+  it was. A very large file keeps the changes-only view.
 - **Markdown preview** — markdown and MDX diffs add a **Raw / Preview** toggle to the
   diff toolbar. **Preview** renders the file's new version as formatted prose
   (headings, tables, highlighted code fences), so a docs change reads the way it will
@@ -619,20 +700,72 @@ the last list up, with a line above it saying it couldn't refresh.
   them in; those read the new version alone, so a file the PR deletes shows
   **Nothing to preview**. *Toggle Markdown preview* in the command palette
   (palette-only by default — bind a key in **Settings → Keyboard**) flips it too.
+  While a comment you're writing is open in the diff, the toggle waits: finish or close
+  the comment first, so its text isn't lost.
 - Very large diffs are capped (with a **Show full diff** escape hatch) so a huge file
   never freezes the view.
 - Files that look **generated or minified** (one enormous line — bundles, source maps,
   \`.tsbuildinfo\`) show a placeholder instead of freezing the view — **Show diff anyway**
   renders a safely shortened version.
+- **Diff options** — the gear in the diff toolbar opens one sheet for the diff's view
+  settings: **Hide whitespace changes** and the **Unified** or **Split** layout. Each
+  change applies at once, and the sheet stays open while the diff it sits on stays in
+  view; {{key:escape}} or a click outside closes it. *Use unified or split diff* in the command
+  palette (palette-only by default — bind a key in **Settings → Keyboard**) switches
+  the layout too while a diff is on screen and wide enough for split, though not
+  during a line selection, a discard confirmation or Markdown preview. While you're
+  writing a line comment, replying to a thread in a diff, or editing a review comment
+  or a pending review comment there, Unified and Split stay locked until you finish or
+  close it, and that diff's **Show full diff** waits too, so the text isn't lost.
 - **Split renders as unified** while the pane is too narrow for two readable columns;
-  hover the **Split** button and it says so. Your preference is kept either way, so
-  widening the pane brings the split view back.
+  hovering the sheet's **Split** option shows why, and screen readers read the reason
+  with it. Your preference is kept either way, so widening the pane brings the split
+  view back.
+- **Hide whitespace changes** — the **Diff options** sheet hides changes that only
+  touch spaces, tabs or line endings, so a re-indented file shows only the lines whose
+  content changed; an added or removed blank line still shows. It applies to every
+  local diff (the working tree, commit details, a file's history, branch compare,
+  stashes and an agent session's changes) and to pull request diffs on GitHub, GitLab
+  and Bitbucket (the **Files** tab and a commit in the **Commits** tab), and stays on
+  until you turn it off; a dot on the gear marks it. While it is on, hunks and lines
+  can't be staged, unstaged or discarded from the Changes diff, and the note above the
+  diff offers **Show
+  whitespace**; whole files still stage from their rows. A file whose
+  only changes are whitespace says so. The line counts in file lists keep counting
+  whitespace changes. While a diff is on screen, *Show or hide whitespace changes* in
+  the command palette (palette-only by default — bind a key in **Settings → Keyboard**)
+  flips it too. While you're writing a line comment on one of these diffs, replying to
+  a thread, editing a comment or editing a pending review comment inside it, it stays
+  locked until you finish or close the comment, so the draft isn't lost. A commit
+  comment you're editing in the list below the diff stays in that list, draft and
+  all, until you finish or close the edit, whatever the diff shows meanwhile. A commit
+  comment on a line hidden this way stays in the comment list; while its file is open,
+  **Show whitespace** sits beside it. A commit comment the open diff doesn't draw for
+  another reason stays listed too, naming each control that draws it inline, in the
+  order you press them: **Raw** while Markdown **Preview** is up, **Show diff anyway**
+  on a file that looks generated, and **Show full diff** past the shown part of a
+  long diff. A pull request file keeps showing whitespace
+  changes, and says so above its diff, when its two versions couldn't be compared, when
+  it is over the size limit, when the versions read don't match the pull request's
+  diff, or when you're offline and a version it needs can't be read.
 - **The file list beside a diff collapses** to a thin strip, handing the diff the whole
   pane. Use the caret above the list, or *Collapse or expand the diff file list*
   (palette-only by default — bind a key in Settings); a pane too narrow to hold both
   collapses it for you. You'll find that list on a commit's files, in **Compare**, on a
   pull request's **Files** and **Commits** tabs, and anywhere else a file list
   sits beside a diff.
+- **Filter the file list beside a diff** by typing in the field above it: the list
+  narrows to the paths that contain what you typed, and the count in the field shows
+  how many match ("2 of 13"). The open file's diff stays where it is while you type.
+  Press {{key:enter}} to open the first match, or {{key:down}} to move into the list.
+  {{kbd:focus-filter}} focuses the field while focus is in the file list or the diff,
+  and from anywhere on the **Compare** tab while it lists files; it expands a collapsed
+  list first. {{key:escape}} or the field's clear button empties it. Your text stays as
+  you move from one commit, comparison or pull request to the next (from stash to
+  stash while the stashes dialog is open), and a collapsed list shows a funnel while a
+  filter is applied. The filter is on a commit's files, in **Compare**, on local pull
+  requests, on a pull request's **Files** and **Commits** tabs, in **View stashes**
+  and in **Recover lost work**{{ai}}, plus an agent session's changes{{/ai}}.
 
 ## Committing
 
@@ -652,16 +785,24 @@ Write a **summary** (there's a 72-character budget indicator) and an optional
   returns your message to the box. If the box already holds a title or description
   other than that commit's message, Undo asks before replacing it, and Cancel does
   nothing. Undoing a branch's *first* commit also asks — it has no parent to fall
-  back to, so the branch ref goes with it. If another Git
-  process commits or switches branches after History last showed it, or while the
-  undo runs, Undo stops without undoing anything and says so. While a merge,
-  cherry-pick or revert is in progress, Undo is held: its menu item says to finish
-  or abort that first, and the shortcut says the same. Undo also asks you to
-  resolve any conflicts first. On a detached first commit, or when the latest commit's
-  parent was never fetched (the oldest commit of a shallow clone), there is nothing
-  to undo onto, and Undo says so instead. Fetching more history from a terminal
-  (\`git fetch --deepen=1\`) gives that commit a parent, and Undo works again once
-  you're back in the app.
+  back to, so the branch ref goes with it. If another Git process commits or switches
+  branches after History last showed it, or while the undo runs, Undo stops without
+  undoing anything and says so. While a merge, cherry-pick or revert is in progress,
+  Undo is held: its menu item says to finish or abort that first, and the shortcut and
+  command palette say the same before any other prompt. With unresolved conflicts and
+  no operation in progress, Undo is held the same way until they are resolved. Undo is
+  offered only while the latest commit is unpushed: on a branch with an upstream,
+  while the branch is ahead of it; on a branch with no upstream whose latest commit a
+  remote branch already has, its menu item says the commit is already pushed. While
+  History is still checking which commits are pushed, the menu item waits and says so,
+  and the shortcut says to try again in a moment. Undo checks the remotes once more just
+  before it runs, so a commit you pushed from a terminal a moment earlier stays where it
+  is and Undo says it's already pushed. If the repository's state can't be
+  read, Undo stops without undoing anything and says so. On a detached first commit,
+  or when the latest commit's parent was never fetched (the oldest commit of a shallow
+  clone), there is nothing to undo onto, and Undo says so instead. Fetching more
+  history from a terminal (\`git fetch --deepen=1\`) gives that commit a parent, and
+  Undo works again once you're back in the app.
 
 > Discarding an **untracked** file moves it to the recycle bin, so it's recoverable —
 > it isn't deleted outright. The exception is a name Windows reserves for a device
@@ -679,16 +820,26 @@ Write a **summary** (there's a 72-character budget indicator) and an optional
 
 The **History** tab ({{kbd:tab-history}}) is the commit log for the current branch — each
 entry shows the author's avatar (from GitHub or Gravatar, or their initials). Click
-a commit to see its message, author, and full diff; **Shift + ↑ / ↓** extends the
-selection to compare a range.
+a commit to see its message, author, and full diff; {{key:shift+up}} /
+{{key:shift+down}} extends the selection to compare a range.
+
+Each commit is dated by when it was written (its author date), so a range you rebase or
+reword keeps the dates it had. When a commit's authored and committed dates are a minute
+or more apart, the commit detail names both.
+
+History's unpushed markers, the branch menu's ahead and behind counts, and the holds on
+Undo, Squash and Edit history follow fetches, pushes and branch moves made outside the
+app, including from another worktree, within a few seconds while the window is visible. A
+merge, cherry-pick or revert that stops or is aborted in a terminal shows up just as fast.
 
 If the history can't be read, the tab says why and offers **Retry**. A failed refresh or
 **Load more** keeps the commits already loaded under a line saying so.
 
 ## Searching history
 
-The box above the list ({{kbd:focus-filter}}) filters the commits already loaded by
-subject, author or SHA. To look past them, choose **Search all history for "…"** below
+The box above the list filters the commits already loaded by subject, author or SHA;
+{{kbd:focus-filter}} focuses it, or the file filter while focus is in a commit's file
+list or diff. To look past those commits, choose **Search all history for "…"** below
 the list: it searches the message of every commit on the branch, and a query of 4 to 64
 hex characters also finds the commit with that SHA, so a hash pasted from a terminal, a
 CI log or a review comment lands on its commit even when it isn't loaded yet. A short
@@ -709,7 +860,11 @@ the failed part's line when one shows.
 
 - **Amend** the most recent commit (reword, or fold in staged changes). If the commit
   box already holds a title or description other than that commit's message, Amend
-  asks before replacing it, and Cancel does nothing. The amend stays tied to where you
+  asks before replacing it, and Cancel does nothing. When the branch's upstream already
+  has the commit, Amend asks first, because the branch will then need a force push. On a
+  branch with no upstream, it asks when a remote branch already has the commit, and says
+  so when it couldn't check. **Don't show again** in that prompt turns it off for both
+  cases. The amend stays tied to where you
   started it: that commit, on that branch or on a detached HEAD. If a new commit
   lands, or HEAD detaches from that branch or reattaches from a detached
   start, the commit box holds the amend and says why until HEAD is back where you
@@ -718,6 +873,29 @@ the failed part's line when one shows.
   process moves HEAD in the instant before the amend runs, the amend still completes,
   and a toast says the amend raced another Git process and names the commit or branch
   when it can tell; the replaced commit stays in the reflog.
+- **Edit dates…** — change when a commit says it was written and committed. On the
+  latest commit it opens a small dialog that changes only the dates: the message and
+  your staged and unstaged changes stay as they are, and the commit gets a new ID. If
+  that commit is already pushed to the branch's upstream, the dialog warns that the
+  branch will need a force push, and a protected branch refuses. On a branch with no
+  upstream, it also warns when a remote branch already has that commit. On an older
+  unpushed commit it opens **Edit history** with that commit's date editor open. Elsewhere
+  the item is held and says why. It's in the command palette too (palette-only by
+  default; bind a key in Settings). While History has several commits selected or
+  is running a **Search all history** search, the commit detail view holds the item
+  and says which to clear, and the palette leaves it out.
+  Type a date as \`YYYY-MM-DD HH:MM:SS ±HH:MM\`; a \`T\`
+  separator, \`±HHMM\`, \`Z\`, no seconds, and a date pasted from \`git log\`, in its
+  default or \`--date=iso\` form and with its \`Date:\` label, all work. Where your
+  system has date and time pickers, the calendar button shows them and opens the date
+  picker each time you press it, and a pick keeps the offset you typed. Leaving the
+  offset out keeps the commit's current one, **Now** uses this computer's offset, and
+  **Reset** restores the commit's current dates.
+  **Same as author date** is ticked when the commit's two dates are the same; untick
+  it to set the committer date on its own. Years run from 1970 to 2099 and offsets
+  from -12:00 to +14:00. A date in the future, or an author date later than the
+  committer date, is flagged and allowed. An author date earlier than the parent
+  commit's is flagged too, and the dialog asks once before changing it.
 - **Revert** — create a new commit that undoes a commit's changes. It asks first, and
   says that history keeps both commits. Reverting or cherry-picking a merge commit asks
   which of its parents counts as the mainline instead, with Parent 1 (the usual choice)
@@ -733,30 +911,60 @@ the failed part's line when one shows.
   commits return to your working tree as uncommitted changes. If HEAD moves while the
   dialog is open, or another Git process commits or switches branches before the reset
   starts, nothing is reset and a toast says so.
-- **Edit history** — open the interactive-rebase editor over your unpushed commits, newest
-  on top, where each commit gets an action: **pick** (keep), **reword** (edit its message),
-  **squash** (combine it into the next older commit you keep, joining the messages),
+- **Edit history** — open the interactive-rebase editor over your unpushed commits, where
+  each commit gets an action: **pick** (keep), **reword** (edit its message),
+  **squash** (combine it into the next older commit kept as its own commit, joining the
+  messages),
   **fixup** (combine it in, keeping that older commit's message), **edit** (pause to amend
-  its changes), or **drop** (remove it). The action menu names the commit a squash or fixup
-  combines into, and a folding row shows **into** and that commit's subject; when no older
-  commit in the list is kept, **Squash** and **Fixup** are held, and the menu says why.
+  its changes), or **drop** (remove it). The **Newest first** / **Oldest first** toggle in
+  the editor's header sets the list's order; it starts with the newest on top and
+  remembers your choice. **Oldest first** reads the way git's own rebase todo list does.
+  A squash or fixup combines into the nearest older commit that stays its own commit (a
+  pick, reword or edit), skipping rows that are dropped or folded in themselves. That
+  commit sits below it with the newest on top, and above it with the oldest on top. The
+  action menu names the commit a squash or fixup combines into, and a folding row shows
+  **into** and that commit's subject; when no older commit in the list is kept as its own
+  commit, **Squash** and **Fixup** are held, and the menu says why.
   {{key:up}} and {{key:down}} move between commits, {{key:home}} and {{key:end}} jump to the
   first and last, and {{key:enter}} or {{key:space}} opens the commit's action menu.
-  {{key:alt+up}} and {{key:alt+down}} move the commit one place, as its arrow buttons do;
-  {{key:alt+home}} and {{key:alt+end}} send it to the top or bottom.{{ai}} Reword can
-  regenerate a message with AI.{{/ai}} A "Result" count shows what you'll end up with.
-  Reworded and squashed commits keep their original author; a squash keeps its first
-  commit's author. With no **edit**, it applies all at once — a conflict rolls it back. If
-  you choose **edit**, it starts a rebase that **pauses** at that commit — amend it in the
-  **Changes** tab (stage and commit/amend as usual), then **Continue** from the banner
-  there. A quick **Squash N commits…** is also on the context menu when you select adjacent
+  {{key:alt+up}} and {{key:alt+down}} move the commit one place up or down the list, as
+  its arrow buttons do; {{key:alt+home}} and {{key:alt+end}} send it to the top or bottom,
+  in either order.{{ai}} Reword can
+  regenerate a message with AI.{{/ai}} Each row also shows the commit's author date:
+  click it, or press {{key:d}} on the focused commit, to open a date editor under the
+  row. Several can be open at once, and dates combine with any action in the same
+  rewrite. With a date editor open, {{key:tab}} from its last field moves on to the next
+  commit in the list. To give several commits one date, select them with {{key:shift+up}} /
+  {{key:shift+down}}, {{key:shift}}-click or {{key:mod}}-click; a strip above the list
+  sets the date, and **Apply to N** writes it to each selected commit. They keep their
+  order. Squashed, fixed-up and dropped rows take no dates of their own; a squash uses
+  the dates of the commit it combines into. A commit that would end up dated before
+  its parent is flagged on its row and counted in the footer, and **Rewrite history**
+  asks once before going ahead. Rewritten commits you leave alone keep their author
+  date, and Git stamps their committer date with the time of the rewrite. On a row set
+  to **edit**, its dates are applied after the pause and replace any set by hand during
+  it. A rewrite that changes only dates runs no Git hooks at all, so every commit it
+  touches, the ones above a dated commit included, keeps its message. Once the plan also
+  rewords, squashes, reorders, drops or edits, Git runs its pick hooks on each commit it
+  has to move, and a failing hook stops the rewrite; a row that changes only its dates
+  still keeps its message, a row set to **edit** keeps what its pause leaves, a hook's
+  trailer included, and a reword with dates runs hooks as a reword does. A "Result"
+  count shows what you'll end up with. Reworded and squashed commits keep
+  their original author; a squash keeps its first commit's author. With no **edit**,
+  it applies all at once — a conflict rolls it back. If you choose **edit**, it starts
+  a rebase that **pauses** at that commit — amend it in the **Changes** tab (stage
+  and commit/amend as usual), then **Continue** from the banner there. A quick
+  **Squash N commits…** is also on the context menu when you select adjacent
   commits; both it and **Edit history** wait while a merge, rebase, cherry-pick or revert
   is in progress, and the menu says to finish the operation in **Changes** first. When
-  there's nothing to edit (every commit is pushed, or with no upstream there are no
-  commits ahead of the default branch; the latest commit is a merge; its parent isn't
-  in a shallow clone; or there's no older commit to rebase onto), **Edit history** is
-  held and the menu says which. If the editor is open when that happens, its footer
-  says so.
+  there's nothing to edit (every commit is pushed, or in a repository with no remote
+  there are no commits ahead of the default branch; the latest commit is a merge; its
+  parent isn't in a shallow clone; or there's no older commit to rebase onto),
+  **Edit history** is held and the menu says which. If the editor is open when that
+  happens, its footer says so. Closing the editor with edits you haven't applied
+  (rewords, squashes, fixups, edit stops, drops, reorders or dates) asks before
+  discarding them, whether you press {{key:escape}}, click outside it, or use its close
+  button or **Cancel**.
 - **Create a branch** or **create a tag** at a commit, **check out** a commit (it asks
   first and explains the detached HEAD you land in), or copy
   its SHA.
@@ -792,12 +1000,13 @@ refresh and a **Retry**. A file that fails to blame says why and offers **Retry*
 history and the **Blame file…** picker work the same way: a failed refresh keeps what's
 shown, and a list that can't load says why and offers **Retry**.
 
-> History-rewriting actions (Edit history, squash) only ever touch **unpushed** commits
-> (in a repository with no remote, the commits your branch adds on top of \`main\` or
-> \`master\`, or every commit while you're on that branch), and a push of rewritten
-> history becomes a safe
-> **force-with-lease --force-if-includes** push (the second flag needs Git 2.30+ — see
-> *Syncing & conflicts*).`,
+> History-rewriting actions (Edit history, squash, and Edit dates on any commit but the
+> latest) are offered only for **unpushed** commits: the ones your branch is ahead of its
+> upstream by, or, with no upstream (or one that's gone), the ones on no remote. In a
+> repository with no remote, that's the commits your branch adds on top of \`main\` or
+> \`master\`, or every commit while you're on that branch or when neither exists. A push
+> of rewritten history becomes a safe **force-with-lease --force-if-includes** push
+> (the second flag needs Git 2.30+; see *Syncing & conflicts*).`,
   },
   {
     id: "branches",
@@ -811,7 +1020,12 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   (↑ commits to push, ↓ commits to pull, plus a marker for a never-published branch and one
   for a branch whose upstream was deleted on the remote — or whose tracked remote is no
   longer configured), and its **+/− divergence vs. the default branch**, written \`+N −M\`
-  and labeled with the default branch's name.
+  and labeled with the default branch's name. A branch that still tracks the remote's
+  default branch it was started from shows the not-published marker instead of arrows (its
+  hover text says when the remote already has a branch of its name, which its context menu
+  can track), and a branch tracking a differently named branch names that branch after its
+  arrows. A branch marked **Keep local** shows a **kept local** chip, and its markers
+  never suggest publishing it.
 - **Create** a branch ({{kbd:new-branch}}), **rename** ({{kbd:rename-branch}}), **delete**
   ({{kbd:delete-branch}}), or **archive** it — archiving hides a branch without deleting
   it, collapsing it into an "Archived" section. The branch you're on, the default branch,
@@ -822,23 +1036,112 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   just the one you're on. Basing on a remote branch (e.g. \`origin/epic/…\`) starts from the
   remote tip and leaves the new branch with **no upstream**, so its first push publishes it
   under its own name — pairs with pushing a branch without switching to it (below).
-  Renaming changes only the local name: a branch already on a remote keeps its name there
-  (the dialog notes it when that applies). Names under \`gd/session/\` are reserved
-  for agent sessions.
-- **Clean up branches** — from the switcher's menu or the command palette — opens a bulk
-  sweep of stale branches: those **merged** into the default branch — directly, or, where
-  the repository's forge connection can supply them, through a recent pull request, so
-  squash- and rebase-merged branches turn up too, each badged **merged #123** with the pull
-  request that took them — and those with no commits in a chosen window (30/60/90 days).
-  The dialog describes exactly the checks it made, naming pull requests only where it read
-  them, so you always know what the list in front of you covers. Branches your own history
-  calls merged, and idle ones, start **pre-checked**; a pull-request match goes by branch
-  name, so it never pre-checks a row on its own — it badges one for you to confirm. Review
-  the list, then **archive** them (reversible) or **delete** them together. The current
-  branch, the default branch, and branches checked out in another folder are never
-  included (archiving still offers one whose worktree you're already deleting); deleting
-  also skips protected branches. A branch that couldn't be archived or deleted stays in the
-  list with the reason under its name, ready to retry.
+  Renaming changes only the local name unless you tick the dialog's **Also rename on
+  _remote_** box. The box appears for a branch that tracks a branch of the same name on
+  one of the repository's remotes and starts unticked when you open the dialog (reopened
+  while a rename runs, it shows that rename, ticked and held). It's held, with the reason
+  beside it, when that branch is the remote's default branch, when the branch is marked
+  **Keep local**, when Git's push settings send the branch to another remote, and while
+  another branch is being renamed on its remote. Offline the box can't be ticked; a box
+  already ticked renames only here until you're back online, and the line under it says
+  so. Ticked, the dialog checks the remote before anything is renamed, and **Rename** is
+  held with the reason when, for example, the remote has commits the branch doesn't (pull
+  first), already has the new name, or can't be reached. The check also lists the open
+  pull or merge requests that use the old name, in the repository and, for a fork, in its
+  parent, each with what the rename does to it (a GitHub pull request or GitLab merge
+  request is closed; a Bitbucket pull request stays open and loses its source branch).
+  When there are any, or one of those repositories couldn't be checked for them, the
+  button reads **Rename anyway** and {{key:enter}} in the name field doesn't rename; a
+  lookup that fails outright holds the button with the reason instead. Pressing **Rename**
+  or **Rename anyway** looks for open requests once more. **Rename** goes ahead only when
+  the answer is still clear, and **Rename anyway** only when nothing has turned up that
+  the dialog hadn't listed. Otherwise, or when that look fails, nothing is renamed and the
+  dialog shows the answer it got (if the dialog is closed or showing another branch by
+  then, a notice says the branch wasn't renamed). The rename pushes the new name, then
+  deletes the old one only if it hasn't moved since the check; a result that stops partway
+  says what is where, and how to finish when the old name is left on the remote. You can
+  close the dialog while it runs, and the notice still reports the result. Once the rename
+  has started, the branch's row in the branch menu shows **Renaming on _remote_** and holds
+  what a push of the branch would hold until it ends; **Rename branch…** stays available
+  and reopens the dialog on the running rename.
+  Names under \`gd/session/\` are reserved for agent sessions.
+  Deleting asks first and removes the branch only at the commit it had when the
+  confirmation opened; a branch that changed since is kept. The notice that follows names
+  the commit the branch pointed at (**Deleted _name_ (was _abc1234_)**) with a **Restore**
+  button for about 15 seconds (when the delete couldn't be added to **Recover lost work**,
+  the notice stays open, so a failed Restore can be retried from it, until you close it or
+  the branch is restored or can no longer be).
+  Restore re-creates the branch at that commit without checking it out, marks it **Keep
+  local** again if it was, and doesn't restore its upstream link; if a branch of that name
+  exists again, nothing is overwritten. Once the notice is gone, restore it from **Recover
+  lost work** (see *Stash*).
+- **Keep a branch local.** Tick **Keep local** in a branch's context menu, or toggle the
+  current branch with *Turn Keep local on or off for the current branch* in the command
+  palette, and GitDesktop{{ai}} and its MCP server{{/ai}} won't push or publish it. Push,
+  Publish branch, force push, creating a pull request, publishing a local pull request and
+  publishing the repository are held with the reason, the branch's row shows a **kept
+  local** chip, and its menu's push and publish items read **(kept local)**. Resolving a
+  hosted pull request's conflicts won't push a kept-local branch either: when the pull
+  request's head branch is marked here, GitDesktop won't start or finish the resolve. Any
+  local branch can be marked, the current and default branch included; marking one that's
+  already on a remote stops further pushes, and unticking the item lifts the mark. A
+  kept-local branch's menu also offers **Block terminal pushes too…**, which opens a dialog
+  that installs a pre-push hook so \`git push\` in a terminal stops as well; *Terminal push
+  guard…* in the command palette opens the same dialog, whether or not a branch is kept
+  local yet. The hook lives in this clone only, and \`git push --no-verify\` skips it. Once
+  it's installed the menu item reads **Terminal push guard (on)…** and the dialog offers
+  **Remove hook**.
+  When the clone already has a pre-push hook file of its own, keeps its hooks in a custom
+  folder, or uses a hook manager, GitDesktop doesn't add one and shows the check to paste
+  into your own hook instead (put it above anything else in the hook that reads the
+  pushed refs); if a hook from an earlier install is still in the clone, that dialog
+  offers **Remove hook** too.
+  When the clone's pre-push hook is a link to a file that carries the guard, the dialog
+  says so, and installing or removing the guard leaves the link as it is. With lefthook,
+  put the check in the one pre-push command or script that sets \`use_stdin: true\`:
+  lefthook passes the pushed refs to a single such entry.
+- **Clean up branches** opens from the switcher's menu or the command palette and gathers
+  stale branches into one reviewed list. Three toggles choose what it lists, in any mix:
+  **Merged** (into the default branch directly, or through a recent pull request where the
+  repository's forge connection can supply one, so squash and rebase merges count),
+  **Closed PR** (a pull request closed without merging), and **Idle** for 30, 60, or 90 days.
+  The dialog opens on **Archive** with all three toggles on and a 60-day idle window.
+  Each row names every reason that applies, such as **merged #123**, **closed #45**, or
+  **worktree**, and the dialog names pull requests only where it read them. On Git 2.38 or
+  later, unless your Git configuration sets a merge driver, \`merge.default\` or
+  \`merge.renormalize\`, a branch your history doesn't already call merged is also checked
+  against the newer of your local default branch and its remote copy: the row shows whether
+  its changes went into the default branch, at its tip or in an earlier commit, or flags
+  work the check can't trace there, and a check that can't decide shows nothing. When the
+  check is off, the dialog says why. A squash-merged branch reads as merged even after later
+  commits edit the same lines, and the badge's explanation names the commit its changes went
+  into. To find that commit, the check reads a limited stretch of history and tries only a
+  few commits in it, so a branch that split off long ago, or whose files other commits also
+  changed, can still be flagged. A branch also reads as merged if the default branch later
+  reverted its changes; the badge doesn't mention the revert. A branch that is an older
+  version of a merged pull request reads as merged once the pull request's final version
+  passes the check, even if a later commit on that pull request undid part of it. Branches
+  your own history calls merged start **pre-checked**. While **Idle** is on, idle branches
+  do too unless that check flags them; any other listed branch starts checked only once the
+  check shows its work went into the default branch, directly or through its merged pull
+  request's final version. Turn on **Include branches checked out in a worktree** to list
+  branches held by another linked folder. Acting on one removes that worktree first, never
+  by force; a worktree row never starts checked; and a worktree that is locked, has
+  uncommitted changes, or couldn't be checked is listed but can't be selected. If, when its
+  turn comes, the worktree has switched to another branch or is in the middle of a merge,
+  rebase, cherry-pick, or revert, it's left in place. Review the list, then **archive** the
+  checked branches (reversible) or **delete** them. Deleting asks first, and so does
+  archiving when it removes a worktree; the confirmation names how many worktrees it removes
+  and how many branches it archives or deletes. The current branch, the default branch,
+  branches checked out in the main workspace, and agent session branches are never included
+  (when the default branch can't be read, the list stays empty and says why), and deleting
+  skips protected branches. A branch that couldn't be archived or deleted stays in the list
+  with the reason under its name, ready to retry. Deleting removes each branch only at the
+  commit the list showed: a branch that changed since the list loaded is kept, stays
+  listed and is checked again. The result notice offers **Restore all** (**Restore** for a
+  single branch), which re-creates the deleted branches at their commits, and **Recover
+  lost work** lists each one it could record (the notice stays open for any it couldn't). A
+  worktree removed along the way isn't restored, only its branch.
 {{ai}}- **Generate a branch name with AI** from your working-tree changes when creating
   or renaming one. Whenever the working tree can't describe the branch being named —
   it's clean, or you're renaming a branch you aren't on — it names it from that
@@ -861,11 +1164,13 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   from the default branch** ({{kbd:update-from-default}}) — the last *without* checking it
   out. The update brings in the newest base: when your local default branch is behind its
   own upstream (**_origin/…_** in the common case), it merges that upstream tip instead,
-  and the menu item and the toast name the tip that was merged. When the local default has
-  commits its upstream lacks, the item says how many, and a second item offers the
-  upstream. On a branch listed under **Promotion branches** in *Branch rules*, that update
-  offer is withheld, since a promotion branch takes its changes through promotions; the
-  reason rides the menu item's label, and its own **Update from _origin/…_** is unaffected.
+  and the menu item and the toast name the tip that was merged. When there's nothing to
+  bring in, the current branch included, the toast says it's already up to date. When the
+  local default has commits its upstream lacks, the item says how many, and a second item
+  offers the upstream. On a branch listed under **Promotion branches** in *Branch rules*,
+  that update offer is withheld, since a promotion branch takes its changes through
+  promotions; the reason rides the menu item's label, and its own **Update from
+  _origin/…_** is unaffected.
 - **Change base…** — from the switcher's menu or the command palette — rebases the current
   branch onto a *different* branch, for the "I branched off the wrong one" case: pick the
   branch you meant to base on and the branch you actually did, and only your branch's own
@@ -884,13 +1189,18 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   files; move them aside and run it again. If the branch moved, or you switched onto or
   off it, after you confirmed but before the reset started, or it is checked out in
   another worktree or being rebased or bisected anywhere, the reset leaves it alone and
-  says why. On the branch you're on, the reset checks the branch once more just before
-  it updates your files: if another Git process has committed on it since the reset
-  moved it, the reset stops with your files as they were, and the toast says where the
-  branch points now when it can tell. The
-  reset of the branch you're on also measures it against its upstream again when you
-  confirm: if the upstream moved after the menu opened, or that check can't tell
-  whether it still has every commit on the branch, nothing is reset and the toast asks
+  says why. A branch you're not on that turns out to be in use at its old tip once the
+  reset moves it is moved back, or left reset with what is using it named; a bisect
+  started meanwhile doesn't stop the reset by itself, though a worktree still on the
+  branch counts as using it. If the reset can't check what is using the branch, or
+  can't move it back, it stops and says where things stand. On the
+  branch you're on, the reset checks the branch once more just before it
+  updates your files: if another Git process has committed on it since the
+  reset moved it, the reset stops with your files as they were, and the toast
+  says where the branch points now when it can tell. The reset of the branch
+  you're on also measures it against its upstream again when you confirm: if
+  the upstream moved after the menu opened, or that check can't tell whether it
+  still has every commit on the branch, nothing is reset and the toast asks
   you to reopen the branch menu. This is the "just merged a PR — bring the
   default branch current before I switch back" flow; every branch's row shows its own
   push/pull state (↑/↓ vs. its upstream) after a fetch, so the branches with commits
@@ -907,40 +1217,81 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   own, so several can run at once.
 - **Push a branch without switching to it** — the outbound counterpart: a branch ahead
   of the remote it tracks offers **Push to _its remote/…_** in its context menu — so a
-  branch tracking a fork's _upstream_ is pushed there, not to origin. An unpushed or
-  upstream-deleted branch offers **Publish**; on a repo with several remotes you pick the
-  destination (one **Publish to _…_** item per remote). Neither checks the branch out or
-  touches your working tree, so it works even for a branch checked out in another worktree.
+  branch tracking a fork's _upstream_ is pushed there, not to origin. When Git's
+  \`branch.<name>.pushRemote\` or \`remote.pushDefault\` names another remote, the item
+  pushes there instead and names it (**Push to _fork/…_**); a setting that names no usable
+  remote leaves a plain **Push**, which says why when pressed. A branch whose push goes
+  to another remote this way has the item whether or not it's ahead of what it tracks,
+  held as diverged when it's both ahead and behind. An unpushed or upstream-deleted
+  branch offers **Publish**; on a repo with several remotes you pick the destination
+  (one **Publish to _…_** item per remote). A branch tracking a differently
+  named branch also offers **Publish as _origin/…_** (**Push to _origin/…_ and track it**
+  when the remote already has its name), which pushes it under its own name and tracks
+  that; one whose push settings send it to another remote doesn't offer it. When the
+  tracked branch is the remote's default branch, as for a branch still tracking the
+  branch it was started from, that item takes the place of a push into the default branch
+  and isn't held while the branch is behind it. On a branch marked **Keep local**, these
+  items stay in the menu, held with **(kept local)** on the label, and {{kbd:push-to-origin}}
+  says why instead of pushing. None of them checks the branch out or touches your working
+  tree, so they work even for a branch checked out in another worktree.
   A publish that would create the branch on the remote asks first, from these items and
   from {{kbd:push-to-origin}} alike: a prompt names the branch and its destination, with
   **Cancel** focused, and the list closes for it if it was open. A branch the remote
-  already has (as of the last fetch) just pushes and starts tracking it. Otherwise the
-  list stays open while the push runs, so you can keep switching and browsing, and the
-  branch's row shows a spinner naming where the push is going. A push from the sync bar
-  may not name one, since git's own push settings decide where it lands.
+  already has (as of the last fetch) just pushes and starts tracking it; when the remote
+  has a branch of that name this clone hasn't fetched, at another commit, the publish
+  stops, says so, and leaves that branch alone. Otherwise the list stays open while the
+  push runs, so you can keep switching and browsing, and the branch's row shows a spinner
+  naming where the push is going: **Preparing to push to _…_** while GitDesktop checks
+  whether the push creates the branch there, **Publishing to _…_** when it does, and
+  **Pushing to _…_** otherwise; a push that your push settings route away from the
+  branch's upstream reads **Pushing to _…_** either way. A push from the sync bar may not
+  name one, since git's own
+  push settings decide where it lands. The row also shows **Preparing to push** while the
+  sync bar checks where to publish the branch, and **Pushing from another worktree** while
+  another worktree of the repository pushes it, and holds its push items with the reason
+  until that finishes.
   {{kbd:push-to-origin}} is the keyboard shortcut for pushing to **origin** specifically:
   with the **branches** list open it targets the **highlighted** branch, otherwise the
   **current** one, and pushes or publishes it to origin. A branch that tracks a different
-  remote, has diverged, or has nothing to push says so in a short message; for those, use
-  the branch's context menu. One that tracks a branch with a different name says so too:
-  push the current branch with **Push** in the sync bar, or a highlighted one from its
-  context menu. If a branch or what it tracks just changed outside the app, the shortcut
-  may ask you to press it again while the branch list catches up.
+  remote, has diverged, or has nothing to push says so in a short message, and so does one
+  whose push settings send it to another remote, naming where it goes; for those, use
+  the branch's context menu. The exception is a branch that tracks another remote while
+  its push settings send it to origin: it is pushed to origin, unless it has diverged. One
+  that tracks a branch with a different name says so too: push the current branch with
+  **Push** in the sync bar, or a highlighted one from its context menu. If a branch or
+  what it tracks just changed outside the app, the shortcut may ask you to press it again
+  while the branch list catches up.
 - **While a push runs, its branch is held.** The pushing branch can't be renamed, deleted,
   archived, reset or updated until the push finishes, and **Clean up branches…**, which
   could remove it, waits too; while it's the current branch it can't be rebased or given a
-  new base either. One push runs at a time, and anything that would wait behind it holds
-  with the reason: another push or publish, merging into the current branch, updating the
-  current branch, deleting a branch on a remote, and the sync bar's **Fetch**, **Pull**
-  and **Push**. The branch menu's shortcuts say why instead of starting, and so does a
-  press in a menu that was already open when the push started. A dialog that was already
-  open checks again when you confirm it, so renaming, deleting, archiving or cleaning up
-  branches, resetting a branch to its upstream, and retrying a pull, merge or rebase from
-  its prompt leave the running push to finish.
+  new base either. **Undo last commit**, **Reset to commit…**, amending the last commit,
+  squashing, **Edit history**, **Edit dates…**, **Cherry-pick to branch…**, and a local
+  pull request's merge, **Update branch**, **Finish merge** and **Finish update** are
+  turned away with the reason too while the branch they would move is pushing. The
+  hold also applies when another worktree of the same repository is the one pushing
+  the branch, and the message then says so. While **Publish repository…** pushes the
+  current branch, that branch can't be renamed, deleted or archived either, and a rename
+  that would also rename on the remote waits for any publish of the repository. A plain
+  commit isn't held, and pushes
+  started from a terminal{{ai}} or the MCP server{{/ai}} aren't seen. One push runs
+  at a time, and anything that would wait behind it holds with the reason: another push or
+  publish, merging into the current branch, updating the current branch, deleting a branch
+  on a remote, and the sync bar's **Fetch**, **Pull** and **Push**. The branch menu's
+  shortcuts say why instead of starting, and so does a press in a menu that was already
+  open when the push started. A dialog that was already open checks again when you
+  confirm it, so renaming, deleting, archiving or cleaning up branches, resetting a branch
+  to its upstream or to a commit, and retrying a pull, merge or rebase from its prompt
+  leave the running push to finish.
 - The **Remote** section lists branches on your remotes you haven't checked out locally
   yet — click one to check it out (creating a local tracking branch), or {{secondaryclick}} to
   **Delete on _origin_…**, a server-side delete that removes the branch from the remote for
-  everyone (protected names are blocked, and it can't be undone from the app).
+  everyone (protected names are blocked; it removes the branch only at the commit the app
+  had read for it when the confirmation opened, so a branch that changed on the remote
+  since is kept; and it can't be undone from the app). It's refused, with nothing deleted,
+  when the remote has more than one push address, or a push address GitDesktop can't match
+  to the repository it fetches from. It's also refused when GitDesktop can't confirm from
+  your clone's fetch settings that the listed branch came from the remote's branch of the
+  same name (a pull request fetched as \`origin/pr/5\`, for example).
 - The **Merge** dialog previews the result before you commit to it — *fast-forward*, *already
   up to date*, *clean merge*, or *which files will conflict* — worked out in memory without
   touching your files.
@@ -961,8 +1312,21 @@ unresolved, or while a merge, rebase, cherry-pick or revert is in progress — f
 it first, so a resolution you've already staged can't be swept out of the operation.
 
 **Recover lost work** (in the branch ⋮ menu, or the command palette) opens the
-**Recoverable** tab in the stashes dialog. It scans your repository (with \`git fsck\`) for
-*orphaned* stashes — uncommitted work a stash once saved that has since fallen out of
+**Recoverable** tab in the stashes dialog, whose title reads **Recover lost work** there
+and **Stashes** on the other tab. Its **Deleted branches** list shows each branch you
+deleted in GitDesktop with its short commit id, when it was deleted, and a **Keep local**
+tag if it was kept local; arrow keys walk it, and **Restore branch** re-creates the
+selected one at that commit without checking it out. A row whose commit Git has removed
+says it can't be restored and offers **Remove from list**. A row whose name is in use
+again is held until you rename or delete that branch; when that branch already sits at
+the recorded commit the row says so, and **Restore branch** just clears the entry
+(turning **Keep local** back on if it was). If that branch's commit couldn't be read,
+the row says so and **Restore branch** stays available: it checks again and overwrites
+nothing. The list keeps the newest 50
+deletes per repository, and only branches deleted from the branch switcher or **Clean up
+branches**: a branch deleted in a terminal{{ai}} or by an MCP client{{/ai}} isn't listed.
+
+Under **Lost stashes**, it scans your repository (with \`git fsck\`) for *orphaned* stashes — uncommitted work a stash once saved that has since fallen out of
 **View stashes** (dropped, or abandoned by an interrupted operation) — and lists each one
 with a file-by-file diff preview. **Restore to working tree** re-applies the one you pick;
 it's non-destructive (it applies the stash, never dropping or committing anything), so you
@@ -973,26 +1337,57 @@ saying it couldn't refresh and a **Retry**. One that fails to load says why and 
 **Retry**.
 
 **Operation history** (in the branch ⋮ menu, or the command palette) opens a
-journal of the *risky* operations GitDesktop runs: local PR merges, cherry-picks, history
-edits, interactive rebases, and a rebase pull that drops commits. Each is recorded with the
-exact branch and commit it started from, and whether it finished, failed, is paused on
-conflicts, is still pending, or **ended outside the app** (a cherry-pick or rebase pull
-you continued or aborted in a terminal, which the journal only knows is over). If one of
-these operations is interrupted (a crash or a restart mid-op), a calm recovery line
-appears above the **Changes** list naming what was interrupted and the state it started
-from. That notice only informs — it never resets or continues anything on its own (the
-git-native **Continue**/**Abort** for an in-progress merge, rebase, cherry-pick, or revert
-live in the conflict bar right above it); from it you can open this history, jump to
-**Recover lost work** to rescue any orphaned changes, or dismiss the notice.
+journal of the *risky* operations GitDesktop runs: local PR merges and local PR branch
+updates, cherry-picks, history edits, interactive rebases, and a rebase pull that drops
+commits. Each is recorded with the exact branch and commit it started from, and whether
+it finished, failed, is paused on conflicts, is still pending, or **ended outside the app**
+(a cherry-pick or rebase pull you continued or aborted in a terminal, which the journal
+only knows is over). If one of these operations is interrupted (a crash or a restart
+mid-op), a calm recovery line appears above the **Changes** list naming what was
+interrupted and the state it started from. That notice only informs — it never resets or
+continues anything on its own (the git-native **Continue**/**Abort** for an in-progress
+merge, rebase, cherry-pick, or revert live in the conflict bar right above it); from it
+you can open this history, jump to **Recover lost work** to rescue any
+orphaned changes, or dismiss the notice.
 
 ## Compare
 
-The **Compare** tab — in the **More ▾** menu, or {{kbd:tab-compare}} — lets you pick any
-base branch and see what the current branch adds: the commits ahead and behind, and the full three-dot diff a PR would
-show. The base-branch picker is searchable — type to filter — hides archived branches, and
-shows which branches live in other worktrees plus, when a branch has diverged, how far it
-is ahead of and behind your current branch. From here you can merge, rebase, or jump
+The **Compare** tab (in the **More ▾** menu, or {{kbd:tab-compare}}) lets you pick a base
+branch, local or on a remote, and see what the current branch adds: the commits ahead and
+behind, and the full three-dot diff a PR would show. The base-branch picker is searchable
+(type to filter) and lists your **Local** branches, then a **Remote** group with every
+remote's branches: \`upstream\` first, then \`origin\`, then any others. It hides archived
+branches, and shows which local branches live in other worktrees plus, when one has
+diverged, how far it is ahead of and behind your current branch. A local branch named like
+a remote branch (such as \`origin/x\`) is listed as well as that remote branch, each in its
+own group, and the closed picker tells the two apart with a **local** or **remote** mark
+after the name (the **local** mark shows once that remote branch is listed). A local branch
+whose name starts with \`refs/remotes/\` is listed but can't be picked there. The picker
+re-reads your remotes and their branches each time it opens. From here you can jump
 straight to opening a pull request.
+
+Picking a remote branch fetches that remote once, with a status line across the panel
+("Fetching origin…") while it runs. If the fetch fails, or you're offline, a branch
+still among your remote branches is compared against that remote's last fetch; the line
+says so, and offers **Retry** after a failed fetch. A picked branch that's no longer
+among your remote branches says so and offers to fetch its remote (**Fetch origin**, for
+a branch on \`origin\`) beside **Pick another branch**; once Compare's own fetch
+confirms it, the line says the branch was deleted on that remote. A branch whose remote
+was removed offers **Pick another branch**. Picking your own branch's copy on \`origin\`
+offers no pull request buttons, and when that copy is your branch's upstream, a line
+explains the counts: ahead is what you haven't pushed, behind is what you haven't
+pulled.
+
+On a GitHub fork with an \`upstream\` remote, while you're signed in to GitHub, the pull
+request button names where the PR goes: an \`upstream\` branch offers
+**Create pull request in parent…** and an \`origin\` branch
+**Create pull request in your fork…**. Otherwise an \`origin\` branch offers the plain
+create button (a merge request on GitLab), and an \`upstream\` branch outside that
+setup, or a branch on any other remote, offers none. The create buttons wait for the
+fetch and a successful comparison, and stay off while there's nothing ahead to propose
+or while the picked branch, or its remote, is gone. **Create local PR…** is offered only
+against a local branch. On a GitHub fork with no \`upstream\` remote, the **Remote** group
+starts with an **Add upstream remote** row, which adds the remote and fetches it.
 
 The diff stays on screen if a background refresh fails, with a line saying it couldn't
 refresh and a **Retry**. One that fails to load says why and offers **Retry**.
@@ -1015,7 +1410,12 @@ to the repository's own pull requests — one from a fork keeps the update offer
 its branch shares the name. The branch switcher reads the same list: on a branch named
 there, **Update from _the default branch_** is withheld from the menus and the shortcut,
 with the reason on the label, while updating that branch from its own upstream stays
-available. (For server-side enforcement, use **Rules** in *Repository settings*.)
+available. In your **Personal** rules, **After merging** starts the merge dialog with
+**Delete _branch_ on the remote after merging** ticked in this repository. You can still
+untick it for any merge, and the setting doesn't tick it for a pull request from a fork,
+the default branch, a promotion branch, an agent session's branch, or a branch a rule
+blocks from deletion. Shared rules don't carry it. (For server-side enforcement, use
+**Rules** in *Repository settings*.)
 
 ## Worktrees
 
@@ -1029,7 +1429,14 @@ this list: one on a detached checkout has no branch row at all, one on an archiv
 sits in the collapsed "Archived" section, and filter text can hide the rest.
 
 - **Add** a worktree on a new branch (from any base) or an existing one; it's checked out
-  into its own folder, defaulting to a sibling of the repository.
+  into its own folder, by default \`.gitdesktop/worktrees/<branch-name>\` inside the
+  repository (slashes in the name become dashes), which is kept out of \`git status\`
+  for you (when the main repository is bare, the suggestion is a folder beside it
+  instead). The **Full path** line under the folder field shows exactly where it will
+  land, and the folder button browses for a different parent. A pull request (a merge
+  request on GitLab) can also be checked out into a worktree from its own view, on
+  GitHub, GitLab and Bitbucket (see *GitHub PRs*, under *Pull requests*); that worktree
+  is listed here too.
 - **Open** a worktree to make it the active repository — git commands then run in that
   folder and the window title follows. The header keeps the repository's name, with the
   worktree named beneath it, so you always know which repo you're in. Open the main
@@ -1042,7 +1449,8 @@ sits in the collapsed "Archived" section, and filter text can hide the rest.
   **archive that branch after the worktree is removed**, so a branch you're finished with
   drops into the "Archived" section on its own (offered whenever the worktree is on a
   branch other than the default one that isn't already archived — the dialog says so when
-  it is). A worktree with uncommitted changes, or a locked one, asks before
+  it is). If you check the branch out again before the removal finishes, it stays
+  unarchived. A worktree with uncommitted changes, or a locked one, asks before
   force-removing. Removing a worktree can take a few minutes, and you can
   close the dialog and carry on: the removal keeps a line at the top of the repository view
   until it finishes, its row here reads **Removing…**, and the actions held while it runs
@@ -1064,6 +1472,21 @@ sits in the collapsed "Archived" section, and filter text can hide the rest.
 - **Repair links** (footer) re-connects worktrees if you moved or renamed the repository
   folder in your file manager, which otherwise breaks the path each worktree records.
 
+A repository you leave from one of its linked worktrees reopens in that worktree:
+pick it from the welcome screen's **Repositories** list, the header's repository
+switcher, or *File → Open Recent* on macOS and you land back where you were.
+Leaving from the main workspace is remembered the same way, and GitDesktop keeps
+track across restarts. A row that will reopen a worktree shows that worktree's
+folder name with a tree icon under its path; hover it for the way back to main.
+{{key:shift}}-click the row or press {{key:shift+enter}} to open the main
+workspace instead, or {{secondaryclick}} it for **Open in main workspace**, which
+heads the menu; {{key:shift+f10}} or the Menu key opens that menu on the
+highlighted row. If the worktree has been removed or can't be opened, the main
+workspace opens. The row of the repository you're already in still opens its
+main workspace, and opening a repository any other way (such as the folder
+picker, dropping a folder on the window, a submodule, cloning, My work, or
+picking a worktree) goes where you chose.
+
 A branch can only be checked out in one worktree at a time, so the list excludes branches
 already in use. The **branch switcher** knows this too, and every branch appears there
 exactly once: a branch that's checked out in another folder is badged with where it lives
@@ -1082,7 +1505,7 @@ The branch's own items read **Rename branch…** and **Delete branch…**, so th
 can't be confused; a deleted worktree leaves its branch behind, and **Delete branch…**
 un-disables once the worktree is gone. A branch with a pull request shows a chip under its
 name whose icon marks the pull request's state, and its context menu adds
-**View pull request #…** (**View merge request #…** on GitLab; **View local pull request**
+**View pull request #…** (**View merge request !…** on GitLab; **View local pull request**
 for a local one) to jump straight to it. The dropdown's own action rows say why when one
 of them is unavailable. When you're in a linked worktree the switcher reminds you that a
 branch checkout lands *there* (not the main workspace) and offers a one-click
@@ -1105,18 +1528,32 @@ right on the **Push** and **Pull** buttons.
 - **Pull** ({{kbd:pull}}) is fast-forward only by design — it won't create surprise merge
   commits; the menu's caret offers rebase and merge for reconciling a diverged branch.
 - **Push** ({{kbd:push}}) sends your commits. For a branch with no upstream yet, you'll
-  see **Publish branch** instead. A push that would create the branch on the remote asks
-  first, naming the branch and where it's going: **Cancel** has the focus, so
-  {{key:enter}} backs out, and **Publish** sends it. A branch the remote already has (as
-  of the last fetch) just pushes, without asking. Afterwards the message says "Published"
-  only when that fetch showed the branch was new to the remote, and "Pushed" otherwise.
+  see **Publish branch** instead, which sends it to the remote Git's push settings name
+  for it (\`branch.<name>.pushRemote\`, else \`remote.pushDefault\`), else to \`origin\`;
+  when neither is set and its \`branch.<name>.remote\` names a remote the repository
+  doesn't have, it stops with \`unknown remote: <name>\` instead.
+  A push that would create the branch on the remote asks first, naming the branch and
+  where it's going: **Cancel** has the focus, so {{key:enter}} backs out, and **Publish**
+  sends it. A branch the remote already has (as of the last fetch) just pushes, without
+  asking; one this clone hasn't fetched, at another commit, stops the publish with the
+  reason, leaving that branch alone. Afterwards the message says "Published" only when
+  that fetch showed the branch was new to the remote, and "Pushed" otherwise.
   When the branch tracks a remote branch with a different name (after renaming a pushed
   branch, say) and Git would refuse a plain push, **Push** opens a small menu: push to
   the branch it tracks, or publish under its own name and track that, which asks the
   same question when it would create the branch there. When Git knows the tracked branch
-  is the remote's default branch, only the publish item appears. While the names differ
-  there's no force push: a diverged branch is reconciled from the **Pull** menu first.
-  Setups that route pushes elsewhere keep a plain **Push**.
+  is the remote's default branch, only the publish item appears, and it stays available
+  while you're behind that branch: those commits are the default branch's, not yours.
+  While the names differ there's no force push: a diverged branch is reconciled from the
+  **Pull** menu first. Setups that route pushes elsewhere keep a plain **Push**.
+- On a branch marked **Keep local** (see *Branches & compare*), **Push**, **Publish
+  branch** and force push are held with the reason, and so are the Push menu's items;
+  {{kbd:push}} says why instead of pushing.{{ai}} A checked-out agent-session branch is
+  never pushed or published by GitDesktop: its push buttons are held the same way.{{/ai}}
+- A push to a **mirror remote** (one set up with \`remote.<name>.mirror\`), including a tag
+  push and deleting a branch or tag there, is refused with the reason before Git runs,
+  since a mirror push can remove branches on that remote. So is a push of a branch into
+  the local branch it tracks.
 
 ## Publish a local repo
 
@@ -1134,6 +1571,15 @@ leaves the cached list in place.
 
 **GitLab** publishes into your own namespace, and **Bitbucket** asks for a **workspace**
 (see *Bitbucket repositories*).
+
+Before creating anything, publishing checks that the repository has no \`origin\` yet, that
+a branch is checked out, and that it has a first commit, and stops with the reason if not.
+When the current branch is marked **Keep local**, the dialog's publish button is held with
+the reason instead. The repository is created first and the current branch pushed to it
+after, so a large first push has as long as any other push. If only the push fails, the
+repository exists and \`origin\` points at it; once the cause is fixed, push the branch
+from the sync bar to finish. On a branch marked **Keep local**, that push is refused
+until you remove the mark.
 
 Publishing pushes the current branch's full history, so it can take a few minutes.
 Closing the dialog doesn't stop it: a status line at the top of the repository shows it
@@ -1216,7 +1662,13 @@ force push using \`--force-with-lease --force-if-includes\`** — which refuses 
 work someone else pushed unless your branch already includes it, even when auto-fetch has
 already updated your view of the remote. On a Git older than 2.30, or a branch with no
 reflog for the check to read, the push falls back to \`--force-with-lease\` alone, and the
-success toast says so. When the remote has moved since your last look, the blocked
+success toast says so. In a fresh clone, where Git has no fetch history for the check to
+read, it pushes under a lease pinned to the remote tip from your last fetch instead, and
+the toast says that too. If the branch changes after you confirm and before the push
+starts, nothing is pushed and the toast says why. Where Git's \`push.default\` is
+\`matching\`, or the remote has push refspecs of its own, the force push is refused
+instead, since it could rewrite other branches too, and the message says to force-push
+the branch from a terminal. When the remote has moved since your last look, the blocked
 push explains it in plain words, with Git's full output one click away under **Details**.
 (Anywhere a failure toast also offers to open what was created, such as **View on
 GitHub** after a promote whose follow-up step failed, **Details** carries that link too.)
@@ -1250,8 +1702,9 @@ editor**: each conflict region shows **Current (ours)** over **Incoming (theirs)
 **Accept current**, **Accept incoming**, or **Both**, and the header adds whole-file
 **Accept all current** / **Accept all incoming** and **Open in editor**. Those whole-file
 accepts ask first, since taking a side replaces the file wholesale, conflict regions you
-already settled by hand included. A strip above the regions counts the conflicts left, and
-its **Previous** and **Next** buttons ({{kbd:previous-conflict}} / {{kbd:next-conflict}},
+already settled by hand included. A confirmation left open checks the file again before
+it overwrites it, so a file you resolved elsewhere meanwhile is left alone. A strip above
+the regions counts the conflicts left, and its **Previous** and **Next** buttons ({{kbd:previous-conflict}} / {{kbd:next-conflict}},
 also in the command palette as **Previous conflict** and **Next conflict**) take you from
 one region to the next, wrapping around at either end; each region's header names its
 place ("Conflict 2 of 3"). When the first conflict starts below the visible part of the
@@ -1276,8 +1729,25 @@ split into regions. **Mark resolved** asks before staging a file that still has 
 markers, giving you the chance to clean them up first. The command palette offers all of
 these as **Mark conflict resolved**. Staging a conflicted file any other way (its row's
 **+** button, the right-click menu, **Stage all**, or the palette) asks the same question
-while markers remain, and always asks for a file it can't check: a binary or very large
-file, or one it can't read.
+while markers remain, checking files too large to show as well, and always asks for a
+binary file or one it can't check. The editor shows files up to 1 MB region by region,
+in plain text once a file passes 400,000 characters. A larger file, or a binary one,
+offers **Mark resolved** in its pane once you've resolved it on disk: it stages the file
+exactly as it is on disk, asking first while a large file still has conflict markers or
+can't be checked, and always for a binary file. **Mark conflict resolved** in the
+command palette works there too.
+
+A conflicted submodule has no text to merge, so the editor shows its two commits instead:
+**Current (ours)** over **Incoming (theirs)**, each with its short ID, plus its subject
+and date once the commit is fetched in the submodule. A line between them says which
+one includes the other, and that side's button adds "(newer)", or that the two have
+diverged. **Accept current** or **Accept incoming** stages that commit as the one your
+repository records. A note under them says what happens to the submodule's own checkout
+before you pick: when the submodule is checked out with no local changes, it moves to the
+commit you pick. It stays as it is when it has local changes, isn't checked out or
+initialized here, can't be read as a submodule, is detached at a commit the conflict
+doesn't record, or doesn't have the picked commit fetched. A side that removed the
+submodule or put a file in its place has no Accept button; resolve that one in a terminal.
 
 {{ai}}## Resolve conflicts with AI
 
@@ -1286,9 +1756,10 @@ on the file's context menu, and in the command palette ({{kbd:command-palette}})
 **Resolve conflict with AI**). Your configured **Review** model (Settings → AI) merges the
 file's sides and streams a proposal; you review it as a diff against your side, flip to the
 proposed file or the *ours* / *theirs* / *base* versions, then **Accept & stage** to apply
-it — nothing is written until you accept. If the file changed on disk after the proposal
-started, accepting writes nothing and the proposal stays on screen until you regenerate it
-from the file as it is now. **Regenerate** for another attempt, or
+it — nothing is written until you accept. A file with any version over 80,000 characters
+is too large for AI, and GitDesktop says so instead of sending it. If the file changed on
+disk after the proposal started, accepting writes nothing and the proposal stays on screen
+until you regenerate it from the file as it is now. **Regenerate** for another attempt, or
 **Discard** to drop the proposal. When a proposal still has conflict markers, a warning
 says so and the button reads **Accept**: it writes the file but leaves it unstaged and
 moves on. The file stays listed as conflicted: finish it in the conflict editor, or
@@ -1310,9 +1781,10 @@ model; resolve it with the whole-file accepts or your editor.{{/ai}}`,
     body: `# Pull requests
 
 The **Pull Requests** tab ({{kbd:tab-pulls}}) manages GitHub PRs, GitLab merge requests,
-and local PRs. (Hosted PRs/MRs need the matching CLI — \`gh\` or \`glab\` — installed and
-authenticated; when you're not signed in the tab shows a **Sign in** button that runs the
-sign-in in-app, and if a session **expired or was revoked** it becomes **Reconnect**
+Bitbucket pull requests, and local PRs. (GitHub and GitLab need the matching CLI, \`gh\` or
+\`glab\`, installed and authenticated, and Bitbucket an Atlassian API token in
+**Settings → Accounts**; when you're not signed in the tab shows a **Sign in** button
+that runs the sign-in in-app, and if a session **expired or was revoked** it becomes **Reconnect**
 instead of a dead end. When GitHub's **API rate limit** is in effect, the tab says so,
 with the time access resumes when GitHub reports it; your sign-in is untouched, so
 there's nothing to reconnect. GitLab does the same when its CLI names the limit.) While a
@@ -1329,19 +1801,22 @@ is, disabled, and says what it requires instead of failing when you press it.
 
 ## Fork · Upstream lens
 
-When the repo is a **GitHub fork** — an \`origin\` you pushed to plus an \`upstream\`
-remote pointing at the parent — a **Fork | Upstream** switch appears in the list toolbar.
+When the repo is a **GitHub fork** (an \`origin\` you pushed to plus an \`upstream\`
+remote pointing at the parent), a **Fork | Upstream** switch appears in the list toolbar.
 It's **remembered per repository** and defaults to **Fork** (your \`origin\`). Flip it to
-**Upstream** and the remote pull-request list, and every PR you open from it — description,
-commits, comments, reviews, reactions, labels, assignees, and reviewers — read and write
+**Upstream** and the remote pull-request list, and every PR you open from it (description,
+commits, comments, reviews, reactions, labels, assignees, and reviewers), read and write
 the **parent** repository instead of your fork; the section header names the repository
 you're looking at. Switch back to **Fork** for your own. The switch shows only on a GitHub
 fork (never on GitLab or Bitbucket, or a repo with no upstream remote). Two palette
 commands do the same thing without the mouse: **Switch to fork view** ({{kbd:repo-lens-origin}})
 and **Switch to upstream view** ({{kbd:repo-lens-upstream}}). The same lens scopes the
-**Issues** tab (see *Issues*). Opening a PR against the parent — and this whole switch —
+**Issues** tab (see *Issues*). Opening a PR against the parent (and this whole switch)
 needs an \`upstream\` remote; if you cloned your fork without one, the **Create pull
-request** dialog offers an **Add upstream remote** button that wires it up for you.
+request** dialog offers an **Add upstream remote** button that wires it up for you, and
+the **command palette**'s **Add upstream remote** command adds the remote and fetches it. If
+the \`upstream\` remote is removed outside the app while a GitHub pull request or issue is open
+under **Upstream**, that tab returns to your fork's list once the app sees the remote is gone.
 
 ## GitHub PRs
 
@@ -1354,7 +1829,10 @@ files with diffs, and CI checks. From there you can **comment** (with quote-repl
 excludes the PR author, whom GitHub won't let you request), flip a PR between
 **draft** and **ready for review** in either direction (a footer **Ready for review** /
 **Convert to draft** pair, also reachable from the command palette),
-**merge** (merge commit, squash, or rebase, with optional branch deletion), and **close**.
+**merge** (merge commit, squash, or rebase, with optional branch deletion and a commit
+message you can edit first; see *Merge commit message* below), and **close**.
+The **Assignees** and **Reviewers** pickers filter as you type and list the people
+already selected first; a list that stops at its first 1,000 people says so.
 Closing asks first: everyone watching is notified, and reopening puts the pull request
 back but can't unsend that. The command palette's **Focus the comment box** jumps
 straight to the composer here too.
@@ -1367,6 +1845,40 @@ shape plus the word, never color alone) — so a finished review (including Copi
 visible after the reviewer leaves the pending-request list. A pull request that no longer
 merges cleanly says so under its header, and **Resolve conflicts** settles it without
 leaving the app — see *Conflicts with the base branch* below.
+
+**Checkout** switches your current folder to the pull request's branch, on GitHub, GitLab
+(for a merge request) and Bitbucket alike. To review a pull request without touching your
+current branch or uncommitted files, open the caret beside **Checkout** and pick **Check
+out in a worktree…** (or run *Check out pull request in a worktree…* from the command
+palette), which works on all three forges too. The popover suggests a folder inside the
+repository, \`.gitdesktop/worktrees/pr-<number>\`, which is kept out of \`git status\`
+for you (when the main repository is bare, it suggests a folder beside it instead); the
+**Full path** line under the folder field shows exactly where it will land.
+Edit it, or **Browse** for a different parent folder, then **Check out**. Nothing is
+created until you confirm. When the pull request's branch already has a
+worktree, the popover offers **Open worktree** and **Update to PR** (**Update to MR** on
+GitLab) instead, along with **Check out into a new folder…**. A fork's pull request checked out this way
+lands on a branch named after the fork's owner (\`<owner>/<branch>\`), so it never
+collides with your own branch of the same name. On GitHub and Bitbucket the popover
+recognizes the fork's worktree by that name when you come back. On GitLab the owner is the
+fork project's full path, and the branch reads \`<group>/<project>/<branch>\`; the merge
+request's details don't carry that path, so for a merge request from a fork the popover
+shows the folder form again, and **Worktrees…** lists the worktree it made. On GitHub and
+GitLab, when the fork's owner can no longer be read, the plain branch name is used instead
+and the popover can't recognize that worktree when you come back (**Worktrees…** still
+lists it); on Bitbucket, a pull request whose source repository is gone can't be checked
+out at all. For a pull request from this repository or from a fork whose owner is known,
+**Check out into a new folder…** creates
+a separate worktree whenever the pull request's branch isn't checked out yet (when it is,
+the message names the worktree that already has it). A fork whose owner can no longer be
+read can't be checked out while a local branch has its plain name, and nothing is changed
+when that's refused. A worktree that already contains the pull request's tip reports
+"Worktree already up to date." and is left as it is. If the two histories have diverged,
+updating asks first (**Reset this worktree to the PR?**, or **…the MR?** on GitLab),
+listing the commits that resetting would discard (the newest 20, with a note when there
+are more), and noting when its uncommitted changes would go too. When GitDesktop can
+locate the worktree's folder, the success message offers **Open worktree**, which
+switches to it right away. The new worktree shows up in **Worktrees…** like any other.
 
 Every pull request gets a **Projects** picker alongside its **labels**, **assignees**, and
 **reviewers**, closed and merged ones included (a board keeps its finished items in a Done
@@ -1389,9 +1901,12 @@ guessing. Type any author or label name and the funnel offers to filter by exact
 that, whether or not the list has shown it. Several picks within one group widen the
 list (any of them matches), while picks in different groups narrow it. The **Mine**
 rows are remembered per repository; author and label picks last for the session.
-**Refresh pull requests**, beside the search box, re-reads the list you're looking at
-along with its checks, conflict chips, review-state grouping and your local pull
-requests; it spins while the forge read is in flight. *Refresh pull requests* in the
+**Refresh pull requests** (**Refresh merge requests** on GitLab), beside the search
+box, re-reads the list you're looking at along with its checks, conflict chips,
+review-state grouping, your local pull requests and the pull request you have open (its
+details, review threads and diff); it spins while the list's forge read is in flight.
+While you're writing a comment inside a diff, the open pull request waits: finish or
+close the comment, then refresh again to update it. *Refresh pull requests* in the
 command palette does the same (palette-only by default — bind a key in
 **Settings → Keyboard**).
 While a newly created pull request is still holding its place in the list, the list chases
@@ -1429,11 +1944,21 @@ commits since**), so an out-of-date verdict never reads as current. The feed wor
 events each one reports.
 A locked conversation shows a **locked** badge in the header, with GitHub's lock reason
 when it gives one. When GitHub or GitLab won't take a comment from you, the comment box
-and reactions turn read-only and the disabled button says why.
+and reactions turn read-only and the disabled button says why. With the box open, the
+reason also sits on its own line above the editor, and when you've written a draft it
+adds that the draft is kept until you clear it.
 {{ai}}Posting an AI review is held the same way.{{/ai}} On an archived GitHub pull
 request, the first refused comment{{ai}} or AI review post{{/ai}} explains the archive,
 and the box and reactions{{ai}}, and AI review posting,{{/ai}} stay read-only until you
-leave that pull request.
+leave that pull request. Review-thread replies are held the same way: **Reply…** and
+the reply's own button say why, and a reply you had open keeps its text. On an archived
+pull request, editing your own comments is held too, and **Edit** in the comment's menu
+carries the reason. If the conversation turns read-only while you are confirming a
+close that posts your draft, the pull request isn't closed and the draft is kept; if
+a lock caused it, closing again closes it without the comment. **Request changes**
+on a read-only conversation goes ahead without your draft and keeps it. A reaction
+GitHub refuses says the pull request may be archived, or that you may not have
+permission to react.
 
 CI checks appear as a **rollup summary** — **✓ N passed · ✕ M failed · ● K pending ·
 ⊖ J skipped**, each count with its own icon and word so status never rides on color
@@ -1491,6 +2016,47 @@ surface's own actions stay on the strip and a saved draft shows its first line t
 the choice is remembered across every conversation surface and across restarts, and the
 command palette's **Collapse or expand the comment box** toggles it too.
 
+On **GitHub** and **GitLab**, images go in the comment box of a pull request, merge
+request or issue, in the description of a new pull request or issue (a sub-issue created
+from an issue's relations included), and in the **Edit** dialog for an issue's, pull
+request's or merge request's title and description. Paste one from the clipboard, or pick
+files with **Attach image**, the image button at the end of the formatting toolbar (in a
+comment box, the command palette's **Attach image** opens the same picker). PNG, JPEG,
+GIF and WebP work, up to 10 MB and 40 megapixels each, 10 per draft; when a draft is
+full, attaching another discards the images whose reference you deleted, to make room.
+Each image adds a Markdown reference at the cursor (\`![image](image-1.png)\` for a paste;
+a picked file's name, minus its extension, becomes the alt text), so you edit the alt text
+in the text itself. A chip under the editor shows each image's thumbnail, name and size:
+click the thumbnail for the full-size image, or the remove button to take the image and its
+reference out (deleting the reference removes the chip too). **Preview** shows the images
+in place, along with GitHub-hosted images already in the text (private repositories
+included), and nothing uploads until you post, create or save. Attached images stay with
+the draft when you fold the box or switch away and come back, and go when it's posted or
+cleared. If GitHub takes the comment but an image fails to upload, the comment posts and
+the failed images stay attached for a follow-up comment. A new issue or pull request is
+still created when a later image fails, and a warning says to edit the description to add
+it again; if the first image fails, no issue or pull request is created (on GitHub, a new
+pull request's branch is still pushed) and the dialog keeps your text and images. On
+GitHub, the **Edit** dialog saves the description with the images that uploaded
+and stays open with the failed ones still attached, so pressing **Save** again adds them
+(when the saved description can't be read back, it closes with a warning instead); if the
+first image fails, the description isn't saved (your other changes, such as the title,
+are) and an error says so. On GitLab an upload is all or nothing: if an image
+isn't accepted, nothing is posted or saved. A new merge request's branch is already
+pushed by then, and the error says so. Images need GitHub CLI 2.99 or newer on GitHub.com
+or GitHub Enterprise Cloud (not GitHub Enterprise Server) with write access to
+the repository, or GitLab CLI 1.91 or newer; Bitbucket has no image attachments. With some
+GitHub CLI sign-in types, attaching needs GitHub CLI 2.103.2 or newer, and the app says so
+when you post. Where they aren't available, the button stays visible, disabled, and says
+why. An image file dropped on the window isn't attached; the app reminds you to paste it or
+use **Attach image**. An image posted to GitLab shows here as its alt text with a note that
+it can't load in this view; GitLab shows the picture itself. On GitHub.com and GitHub
+Enterprise Cloud, an attached image that GitHub hosts at a \`user-attachments\` link loads
+through your GitHub CLI sign-in, so it shows in a private repository too. That covers issue
+and pull request descriptions, comments, review threads, discussions and release notes, both
+once posted and in Preview while you write. One the app can't load that way shows a short
+reason, with an **Open on GitHub** link unless the image is itself a link.
+
 Those references are links once a body is rendered. On **GitHub** and **GitLab**, a
 **#123** in a description, comment, review thread,{{ai}} AI review,{{/ai}} or release note opens that
 pull request or issue right here in the app — GitHub numbers issues and pull requests in
@@ -1533,12 +2099,13 @@ follows its link, and badges and icons stay put.
 
 ## Conflicts with the base branch
 
-Every open pull request keeps a one-line strip under its header about merging into its
-base. It reads **Checking for conflicts…** while the answers load, then **No conflicts
+Every open pull request keeps a strip under its header about merging into its base.
+It reads **Checking for conflicts…** while the answers load, then **No conflicts
 with \`main\`** when the forge (or the local prediction below) finds none; where neither
 can answer, it says the conflicts can't be checked. When a pull request no longer merges
-cleanly into its base, the strip says so, naming the base branch. A line too long for
-the panel is cut short; hover it to read the rest. Whenever GitDesktop can work out
+cleanly into its base, the strip says so, naming the base branch. On a hosted pull
+request that status stays on one line: a line too long for the panel is cut short; hover
+it to read the rest. Whenever GitDesktop can work out
 **which files clash**, it lists them right under that sentence — up to five paths, then
 *and N more* (hover it for the rest). **GitHub** and **GitLab** answer that question
 themselves; while a forge is still working it out the strip keeps reading **Checking for
@@ -1551,9 +2118,10 @@ empty checks list there means *never ran*, not *passed*. In the list, **GitHub**
 **GitLab** rows carry a **Conflicts** chip (icon plus the word) on open pull requests,
 so you can spot a conflicting one without opening it.
 
-**Resolve conflicts** settles it right here. GitDesktop merges the base branch into the
-pull request's **head** branch in an **isolated worktree** — your own branch and working
-tree are untouched, the same way a local PR's merge works (see *Local PRs* below) — and
+On a hosted pull request, **Resolve conflicts** settles it right here. GitDesktop
+merges the base branch into the pull request's **head** branch in an
+**isolated worktree** (your own branch and working tree are untouched, the same way a
+local PR's merge works; see *Local PRs* below) and
 takes the view over with the conflicted files and the in-app conflict editor (see
 *Syncing & conflicts*).{{ai}} **Resolve with AI** is offered on the strip itself — it
 opens the resolution and starts walking the conflicts with AI straight away — and again
@@ -1566,6 +2134,8 @@ request's **head branch**, so the pull request itself picks the resolution up. T
 resolution is kept rather than overwritten. **Discard** deletes the hidden worktree and
 touches nothing else. Leave a resolution unfinished and it's offered back the next time
 you open that pull request from any checkout of the repository, as **Continue resolving**.
+A local PR resolves its conflicts the same way, finishing with **Finish update** and
+pushing nothing (see *Local PRs*).
 
 This flow stops at a pull request **from a fork**: finishing a resolution means pushing
 it to a head branch in the contributor's repository, which the conflict resolver doesn't
@@ -1592,8 +2162,9 @@ beside the button offers **Update with rebase…** instead, which rewrites the p
 request branch's history and force-pushes it, so it asks you to confirm first: on a pull
 request from a fork, that branch is the contributor's. Both controls are disabled with
 the reason on hover when you don't have push access, or when a fork's author left
-GitHub's *Allow edits by maintainers* off. This reads GitHub's own comparison of the two
-branches, so it's **GitHub** only, and the line yields to anything more pressing: a
+GitHub's *Allow edits by maintainers* off. On a hosted pull request this reads GitHub's
+own comparison of the two branches, so there it's **GitHub** only (a local PR compares
+its two branches itself; see *Local PRs*), and the line yields to anything more pressing: a
 conflict, an unfinished resolution, a merge the base branch's rules are blocking, or
 a mergeability answer the app couldn't read. **Update pull request branch** is in the
 command palette ({{kbd:command-palette}}) too — no default shortcut, so give it one in
@@ -1643,6 +2214,78 @@ them — so the button stays live and the call stays yours. If the forge does re
 merge, the notice carries that same line beside the forge's own words. **Bitbucket**
 publishes no mergeability of its own, so no blocked line arms there.
 
+## Merge commit message
+
+Choosing a merge method opens the merge dialog, and for a merge commit or a squash it
+shows the message the merge will write. A **Commit message** row carries the default
+title, a count of the lines under it (such as **+3 lines**) and an **Edit** button.
+**Edit** opens **Title** and **Description** fields in place, filled with that default;
+the description scrolls once it passes about six lines. Once you change either field,
+**Reset to default** appears and puts the default back. On a hosted pull request, a
+message you leave alone, or change back to the default, isn't sent: the forge writes its
+own default or commit template at merge time, and only a message you changed replaces it
+(on a GitHub branch that requires a merge queue, the queue writes its own message).
+
+**GitHub** and **GitLab** show their own default. **Bitbucket** doesn't report one, so
+its row reads **Bitbucket's default message** and **Edit** starts from a draft in
+Bitbucket's format; leave the draft unchanged and Bitbucket writes its own. When a
+default isn't known at all (such as a Bitbucket squash with more commits than can be
+listed, or a GitLab server that doesn't report one), the row names the forge the same
+way and **Edit** opens empty fields; leave them blank and the forge writes its own. A
+**GitLab** merge that writes both a squash commit and a merge commit gets two rows,
+**Squash commit** and **Merge commit**, each with its own **Edit**: that is a squash in
+a project that also writes a merge commit, and **Create a merge commit** in a project
+that requires squashing. With **auto-merge**, GitLab keeps your message until the
+pipeline passes and the merge lands. A merge with no single commit to word says so in
+one line and offers no editor: **Rebase and merge** keeps each commit's own message, a
+Bitbucket **Fast-forward** and an unsquashed merge in a GitLab project that
+fast-forwards write no merge commit, and a stacked GitHub pull request can land several
+pull requests at once. While the default is still loading you can merge with the forge's
+own message, and if it can't be loaded the row says so and offers **Retry**.
+
+A title longer than 72 characters gets a note under the fields and still merges. An
+emptied title holds the merge button, which says why, until you type a title or reset.
+{{key:mod+enter}} merges from the **Title** or **Description** field, and plain
+{{key:enter}} in the title does nothing. If a merge fails after you edited the message,
+the dialog stays open with your text. Local pull requests merge through the same
+dialog (see *Local PRs* below).
+
+On GitHub and GitLab, an edited message is tied to the commits the dialog last
+loaded. While the dialog is open it keeps up with the pull request: when it sees new
+commits it loads the new default, a field you changed keeps what you typed and a
+field you left alone follows the new default. If commits land that the dialog hasn't
+loaded yet, **GitHub** and **GitLab** refuse the merge and nothing is merged: the
+dialog stays open with your text, loads the new default, and you can merge again.
+**Bitbucket** has no such check. On GitHub this needs GitHub CLI 2.13 or newer:
+with an older gh, a merge with an edited message isn't sent and the error says to
+update gh.
+
+Before a pull request or merge request merges, GitDesktop reads its state from the
+forge. One that was closed (declined or superseded on **Bitbucket**) or already merged
+since you opened it isn't merged, and the message says which; on GitHub and GitLab,
+reopen a closed one first if you still want it merged. A **GitLab** merge request that
+is already being merged is left as it is: check it again in a moment to see the result.
+If the state read fails (the forge can't be reached, refuses the read, or sends an
+answer GitDesktop can't read), nothing is merged and you can try again.
+Merges an agent sends through GitDesktop's MCP server get the same check.
+
+The **Delete _branch_ on the remote after merging** checkbox starts ticked when **After
+merging** is on in *Branch rules*, except for a pull request from a fork, the default
+branch, a promotion branch, an agent session's branch, or a branch a rule blocks from
+deletion; if the merge dialog opens while GitDesktop is still loading the branch rules,
+or when it can't tell which branch is the default, the setting doesn't tick it.
+Otherwise a **GitLab** merge request or **Bitbucket** pull request starts the checkbox
+from its own delete choice made on the forge, forks included, and a **GitHub** pull
+request starts unticked. An agent session's branch and a branch a rule blocks from
+deletion can't be deleted from the dialog, and the default branch gets no checkbox.
+GitDesktop asks the forge to delete the branch only when the checkbox is ticked.
+On **GitHub** it deletes the branch only once GitHub reports the pull request merged, so
+a pull request a merge queue takes, one GitHub merges once its requirements pass, or one
+GitHub hasn't reported merged yet keeps its branch and shows **Queued to merge** until
+GitDesktop sees it merged. GitHub's own **Automatically delete head branches**
+repository setting can still delete the branch after a merge, whatever the checkbox
+says.
+
 ## Maintaining a pull request from a fork
 
 A fork pull request's head branch lives in the contributor's own repository, and two
@@ -1665,7 +2308,9 @@ things follow from that (**GitHub** only — the fork model here is GitHub's):
   seconds; the offer takes the prompt's place as soon as the pull request turns up. A
   **Publish** pressed after those 10 seconds, before the pull request turns up, goes
   ahead without the offer, and so does a publish whose check itself fails (for example
-  when GitHub's API can't be reached or the GitHub CLI is signed out). Offline,
+  when GitHub's API can't be reached or the GitHub CLI is signed out). If the check finds
+  that pull request after such a publish, a notice names it, says the publish made a
+  separate copy, and links to it with **View pull request**. Offline,
   **Publish** waits for the connection.
 
 ## Review comments
@@ -1685,7 +2330,7 @@ once closed. Resolved threads tuck behind a per-file **✓ n resolved** expander
 open ones stay in view. On **GitHub**, an expanded thread also shows the **anchored code
 excerpt** — the diff hunk the comment was left on — above the first reply; GitLab and
 Bitbucket don't expose that hunk, so their cards show the line chip alone. Reviewer
-\`\`\`suggestion blocks render as a **Suggested change** diff — the anchored lines against
+\`suggestion\` blocks render as a **Suggested change** diff — the anchored lines against
 the proposed replacement (a labeled block of just the replacement where the originals
 can't be recovered). That block gets an **Apply** button on **GitHub, GitLab, and
 Bitbucket** PRs alike — GitDesktop's
@@ -1705,7 +2350,7 @@ diff excerpt, and every reply — as Markdown.
 
 ## Compose your own review
 
-In the **Files** tab, **click a line number** — or **drag across a range** of them — to
+In the **Files** tab, **click a line number**, or **drag across a range** of them, to
 open an inline composer right under the diff. A dragged range lands as a **real multi-line
 anchor** on **GitHub and GitLab**; **Bitbucket** anchors at the last line, and the composer
 says so. Clicking the **+** on **any line** of a drag (not just its last) reopens the same
@@ -1721,15 +2366,43 @@ range. From there you can:
   selected code, ready to edit (GitHub carries the range on the anchor, GitLab uses its
   \`:-N+0\` form, and Bitbucket suggestions are single-line).
 
+A comment goes on a line the pull request's diff contains. A line you expanded into view
+has no **+** of its own, and clicking its number only selects it: you reach it with a
+range you drag across it, and the **+** on any diff line of that range opens the
+composer, which keeps what you write. On **GitHub**, every line of a range has to be one
+the pull request's diff holds on that side, context lines included, so a range can't
+reach across a gap between two blocks of the diff, expanded or not; **GitLab** and
+**Bitbucket** need only its last line in the diff. Where a range breaks that rule,
+**Add single comment** and **Start a review** (**Add to review** once a review is in
+progress) stay disabled and say why.
+
+When the pull request is updated while you're writing a line comment, both buttons
+stay disabled and say why until its new diff is on screen, whether that diff is still
+loading, failed to load, or can't load while you're offline. If the update changed or
+moved the line you're commenting on, or a line next to it, or left the file with no text
+changes, the file's earlier version stays on screen until you close the comment, with
+**Add single comment**, **Start a review** and **Add suggestion** disabled.
+
 A **Review in progress** bar shows the pending count with **Submit review…** and
 **Discard**. Submitting opens a dialog to choose a **verdict** — **Comment**, **Approve**,
 or **Request changes**. All three always show: one that isn't usable yet stays on screen,
 disabled, and names what it's waiting on — *available once GitDesktop connects to GitLab*
 (or Bitbucket) — so you can see the option exists and what makes it work.
 **Request changes** requires a summary. Submit posts all your pending drafts as one batch
-review (it works with no drafts too, for a plain verdict + summary). **Submit review…** and
-**Discard pending review** (the app's own review flow, not the unfinished GitHub review
-below) are also available from the command palette ({{kbd:command-palette}}).
+review (it works with no drafts too, for a plain verdict + summary). To keep a retry from
+posting your comments twice, a submit that fails after posting some of its comments or
+summary (or that may have) makes the next **Submit review** ask before sending again, as
+long as the dialog stays open. **Submit review…** and **Discard pending review** (the
+app's own review flow, not the unfinished GitHub review below) are also available from
+the command palette ({{kbd:command-palette}}).
+
+The dialog's **Submit**, and the pull request's own **Approve** and **Request changes**
+buttons, wait the same way while an update's new diff loads. Line comments and those
+three also wait while GitDesktop checks that the diff is the comparison the pull request
+names, a check that runs as the diff first loads, and when it can't confirm that, they
+say so and it checks again when the pull request refreshes. If that first load fails,
+**Retry** on the Files tab loads it again. Revoking your approval or your change
+request doesn't wait for these checks.
 
 An unfinished review of yours **on GitHub** (started on github.com or by another tool,
 never submitted) is different: the pull request shows a notice at the top, *You have an
@@ -1749,7 +2422,8 @@ commit detail instead). The detail view also carries **commit comments** — a w
 thread and **line-anchored comments** on the commit's diff (click a line, or drag a range),
 with create / edit / delete of your own, on GitHub, GitLab, and Bitbucket. A dragged range is
 a real range on **GitLab**; **GitHub** and **Bitbucket** commit comments anchor to a single
-line, and the composer says so.
+line, and the composer says so. A line you expanded into view isn't in the commit's diff,
+so it can't take a comment; on **GitLab**, both ends of a range have to be in that diff.
 
 The detail view keeps the commit's changes on screen if a background refresh fails, with a
 line saying it couldn't refresh and a **Retry**; while you're offline, the line says so
@@ -1760,29 +2434,63 @@ Create a PR with **Create pull request** ({{kbd:create-pr}}) or from the Compare
 a **draft** if you like, and set its **labels** and **assignees** right in the dialog
 (GitHub and GitLab; Bitbucket PRs have neither, so it shows only its reviewers picker
 instead); the label picker says when labels couldn't be loaded.
+
+The dialog's pickers read **Merge** into **Base**. It opens with your current branch as Merge
+and the repository's default branch as Base. On your own repository's default branch, or on a
+detached HEAD, Merge opens unchosen with focus on it. Within your own repository, Base opens
+unchosen when the default branch isn't known. A pull request from your fork to its parent
+keeps your current branch, and its Base opens on one of the parent's branches. The Compare
+tab hands in its own pair. While a side is unchosen, the line under the pickers reads
+**Choose the branch to merge.** or **Choose the branch to merge into.** and **Create**
+waits{{ai}}, as does **Generate**, which gives the same reason{{/ai}}. For a pull request
+within your own repository the commit count is measured against \`origin\`'s copy of the
+base branch when \`origin\` has one, so a local base that's behind doesn't skew it{{ai}},
+and a generated description reads the same comparison{{/ai}}. Until the count answers, the
+line reads **Counting commits to merge…**, and if it can't be read it says **Couldn't
+count the commits to merge.**; **Create** waits either way. When the pull request targets
+your fork's parent, upstream's state takes the line's place first: **Fetching upstream
+branches…** while the parent's branches load, **Couldn't fetch upstream:** with the reason
+when the fetch fails, and **Couldn't read upstream branches:** with the reason and a
+**Retry** when the branches can't be read.
+
+When a branch you renamed in this clone still tracks its old name on \`origin\`, and that
+name isn't \`origin\`'s default branch, **Create** also looks for a pull request open from
+the old name into the base you picked and shows it. When there is none (and the old name
+isn't the base), **Create** stops before pushing and says how to publish the branch under
+its own name: from the sync bar's **Push** menu when it shows one for the branch you're
+on, from the branch's own menu in the branch list when that has a **Publish as
+_origin/…_** or **Push to _origin/…_ and track it** item, and otherwise by pushing it to
+\`origin\` from a terminal; for an ordinary branch name the message gives the command.
+
+On GitHub and GitLab the description takes pasted or attached images the same way the
+comment box does; if GitHub creates the pull request but an image doesn't upload, a notice
+says which image, or how many, didn't make it.
 A **Linked issues** row (GitHub and GitLab, wherever the repo has an issue
 tracker) lets you reference real repo issues on create: chips are **auto-detected** from
 your branch name and commit subjects (a \`fix/123-…\` branch seeds \`#123\`, validated
 against your actual issues), and you can add more by hand with **Link issue**. Each chip
-starts as **Relates to** and a click — or Enter on the focused chip — flips it to
+starts as **Relates to** and a click (or {{key:enter}} on the focused chip) flips it to
 **Closes**, which asks the forge to close that issue when the PR merges; the chips become
-\`Closes #N\` / \`Relates to #N\` lines appended to the description on create. The row is
-keyboard-operable: **← / →** move between chips, Enter or Space toggles Closes / Relates,
-and Delete removes a chip. The **same row is on the Edit dialog** and on **local PRs**
-(create and edit, wherever the repo's forge has an issue tracker): opening Edit peels any
-trailing \`Closes #N\` / \`Relates to #N\` lines back out of the description into chips
-(keyword preserved) and re-appends them when you save, so the chips — not the raw text —
-are the single editor for that ref block. A local PR's ref lines survive **promotion**
+\`Closes #N\` / \`Relates to #N\` lines appended to the description on create. A chip adds no
+line when the app can tell the description already says as much on a plain line of its
+own, and a closing line you typed is kept. The row is keyboard-operable: {{key:left}} /
+{{key:right}} move between chips, {{key:enter}} or {{key:space}} toggles Closes /
+Relates, and {{key:delete}} removes a chip. The
+**same row is on the Edit dialog** and on **local PRs** (create and edit, wherever the
+repo's forge has an issue tracker): opening Edit peels any trailing \`Closes #N\` /
+\`Relates to #N\` lines back out of the description into chips (when the block names an
+issue both ways the chip is **Closes**) and writes the chips back as lines when you save,
+so the chips are where you edit that block. A local PR's ref lines survive **promotion**
 verbatim, becoming real closing refs on the forge once it's promoted to a real PR. On a
 **Bitbucket** repo with a **linked Jira project** (Create and Edit of a remote PR), the
 row instead surfaces linked-Jira issues (\`KEY-123\`) as **mention-only** chips — a fixed
 *Relates to* with no Closes, appended as \`Relates to KEY-123\` lines, since Jira tickets
 are never closed from PR text.{{ai}} You can also fill the title and description with an
-**AI-generated** draft from the branch diff and commit subjects — which additionally
+**AI-generated** draft from the branch diff and commit subjects, which additionally
 **proposes labels**, chosen only from the repository's existing labels and added to
 whatever you've already picked (never invented), and can **propose issue links** too,
 picked only from a grounded shortlist of your open issues (AI-picked chips carry a
-**sparkle**; a proposed *Closes* still lands as a safe *Relates to* you can toggle up) —
+**sparkle**; a proposed *Closes* still lands as a safe *Relates to* you can toggle up),
 or, on a Bitbucket repo with a linked Jira project, linked-Jira keys to mention, drawn
 from the same kind of grounded shortlist so it never invents a key. A suggested name
 that isn't one of the repository's labels is called out beneath the **Labels** field.
@@ -1807,7 +2515,8 @@ the list. Reopening the dialog while it runs keeps everything you had
 typed, and a second create for the same branch is refused while the first is still in
 flight.
 Press {{key:mod+enter}} from any field to submit either the
-**Create** or the **Edit** dialog. The **Edit** dialog also carries a **base branch**
+**Create** or the **Edit** dialog. On GitHub and GitLab, both dialogs' descriptions take
+images the same way the comment box does. The **Edit** dialog also carries a **base branch**
 select, so you can **retarget** a pull request at a different branch without recreating it —
 on GitHub, GitLab, and Bitbucket alike. On a **stacked GitHub** pull request that select is
 disabled, since the stack decides what each member targets: dissolve the stack first (see
@@ -1833,9 +2542,12 @@ it adds you as a reviewer if needed, posts your drafted comment alongside, and c
 you approve), **react** with emoji on the description and comments,
 edit its **labels**, **assignees**, and **reviewers** (request a review from a project
 member; on GitLab's free tier only one reviewer sticks, and the app tells you if others
-were dropped), track **time** on it (a clock summary in the
+were dropped; both pickers filter as you type and list the people already selected
+first, and a list that stops at its first 1,000 people says so), track **time** on it
+(a clock summary in the
 header opens a popover to set an estimate and log spent time), and **merge**
-it — merge or squash, optionally deleting
+it — merge or squash, with a commit message you can edit first (see
+*Merge commit message* above), optionally deleting
 the source branch, guarded so it never merges a head you didn't see (GitLab applies the project's
 configured merge method, so there's no separate "rebase" option). You can also flip the MR
 between **draft** and **ready for review** in either direction — a footer **Ready for review** /
@@ -1911,12 +2623,14 @@ lands in dependency order without you walking it by hand — or, when the base b
 in place for it — a **Queued to merge** chip stays on the pull request until it lands,
 for the rest of the session. Before you confirm, the merge dialog **spells out
 the full scope of the merge** — naming each pull request it will merge, in the
-order they'll go in, whenever it has the list.
+order they'll go in, whenever it has the list. A stacked merge can land several pull
+requests, so the dialog offers no commit message to edit and says why.
 
 ## Bitbucket PRs
 
 Point the app at a **Bitbucket Cloud** repo (connect with an Atlassian API token in
-**Settings → Accounts**) and the same tab lists its **pull requests**. A Bitbucket PR's
+**Settings → Accounts**) and the same tab lists its **pull requests**, with merged and
+closed ones on their own **Merged** and **Closed** tabs. A Bitbucket PR's
 Conversation is the same **date-sorted activity feed**: pushed commits, merge/close, and
 verdicts (approved / changes-requested), interleaved with reviews and comments. Bitbucket
 has no labels or review-request events, so those don't appear. Its **CI checks** roll up
@@ -1940,41 +2654,79 @@ On a GitHub or GitLab repo the description and comment box complete **@** mentio
 **#** references (**!** merge requests too on GitLab) like the hosted ones, and render
 them as links you can click through. Rename a branch in GitDesktop (in the app or through
 its MCP server) and open local PRs whose head or base used the old name follow it.
-The create dialog counts the commits the merge would bring in. When the head branch is
-already in the base it says **Nothing to merge** and holds **Create**.
+The create dialog, **New local pull request**, opens its **Merge** and **Base** pickers the
+way the hosted **Create pull request** dialog does for a pull request within your own
+repository, with the same lines for an unchosen side, and counts the commits the merge
+would bring in against your local base branch. When the head branch is already in the
+base it says **Nothing to merge** and holds **Create local PR**; a count that can't be
+read says so and leaves **Create local PR** available. Merged and closed local PRs move to
+the **Merged** and **Closed** tabs.
 
 Its Conversation is the same **date-sorted activity feed** as the hosted PRs: it opens with
 a **created** marker, interleaves the branch's **pushed commits** (grouped, each short SHA
 clickable to that commit's detail) with your **comments**, and ends with a **merged** or
 **closed** marker once the PR reaches that state.
 
-Before you merge, the PR footer previews whether the merge will **conflict** or land
-cleanly. If a merge does hit conflicts, GitDesktop runs it in an **isolated worktree** —
+An open local PR keeps a strip under its header like a hosted one's (see
+*Conflicts with the base branch*). It reads **Checking for conflicts…**, then **No
+conflicts with \`main\`**, or warns that merging will conflict, lists the files that
+clash, and offers **Resolve conflicts**. Unlike the hosted strip, a failed or unavailable
+check, a conflict it can't resolve here, and a promotion gap wrap onto more lines instead
+of being cut short. When the branch has fallen behind its base the
+strip says by how many commits and, unless a conflict is predicted, offers **Update
+branch** to merge the base in; **Update pull request branch** in the command palette
+({{kbd:command-palette}}) does the same. A promotion PR shows the expected gap and leaves
+the button out. When the check failed the strip offers **Retry**; when it can't be made
+at all (for example on a Git too old to predict merges, or when a branch no longer
+exists) the strip says the conflicts can't be checked. **Approve** sits beside **Merge**
+at the bottom of every tab, and a held **Merge** says what it is waiting for. Choosing a
+method from **Merge** opens the merge dialog (see *Merge commit message* above): its
+commit message starts from the pull request's title and description, **Edit** changes
+it, and **Rebase and merge** says there is no merge message to edit. When the pull
+request's branch is already part of its base, the dialog says so, and merging marks the
+pull request merged without writing a commit.
+
+**Resolve conflicts** needs no approval. It merges the base into the PR's branch in an
+isolated worktree and opens the conflict editor (see *Syncing & conflicts*); **Finish
+update** moves the PR's branch to the resolved merge, and the PR stays open, ready to
+review and merge. When the merge turns out clean it finishes straight away. Finishing an
+update on an approved PR clears the approval, because the branch changed, and the button
+and the editor say so beforehand. **Back to PR** returns to the pull request without
+discarding anything, and the strip then offers **Continue resolving**; leave it
+unfinished and the PR opens in the editor again next time, also after a restart.
+**Discard** throws the resolution away and touches neither your branch nor your working
+tree. When the PR's branch is the one you have checked out, commit or stash your changes
+first. A promotion PR keeps the Approve-then-Merge route. **Resolve pull request
+conflicts** in the command palette ({{kbd:command-palette}}) does the same for the
+selected local PR.
+
+If a merge does hit conflicts, GitDesktop runs it in an **isolated worktree** —
 your branch and working tree are left untouched, so you don't need a clean tree (unless
 you're merging into the branch you're currently on). The PR view opens a **resolve
 surface** with the conflicted files and the in-app conflict editor (see *Syncing &
 conflicts*); once every conflict is resolved, **Finish merge** commits and marks the PR
 merged, or **Abort** throws the merge away.
 
-**Managing the record** lives on the PR's list row, not the merge footer (which is just
-the merge decision): **{{Secondaryclick}}** a local PR to **Archive / Unarchive** it (archiving
-hides it and deselects the detail view) or **Delete** it — Delete confirms first and
-tells you how many comments go with it; the branches themselves are never touched. Both
-are also in the command palette ({{kbd:command-palette}}) as **Archive pull request** and
-**Delete pull request**, acting on the selected local PR.
+**Managing the record** lives on the PR's list row, not the footer (which approves,
+merges, closes or publishes the PR): **{{Secondaryclick}}** a local PR to
+**Archive / Unarchive** it (archiving hides it and deselects the detail view) or
+**Delete** it — Delete confirms first and tells you how many comments go with it; the
+branches themselves are never touched. Both are also in the command palette
+({{kbd:command-palette}}) as **Archive pull request** and **Delete pull request**,
+acting on the selected local PR.
 {{ai}}
 ## AI review
 
-On any PR — GitHub or a GitLab MR — run a streamed **code review** or a focused
-**security audit** of its changes
-using your chosen review model, and optionally post the result as a comment. A general
-review builds on **soft context** where it exists: your prior review of the PR, findings
-other AI reviewers (Copilot, CodeRabbit) left, and **GitDesktop's own earlier comments on
-the PR** — replies GitDesktop itself posted inside review threads included — so on a re-review it treats a finding
-it already refuted or marked fixed as resolved instead of raising it cold. It also reads
-any **Notes for reviewers** the author left — deposited per branch by an agent through the
-GitDesktop MCP, or typed into the Create PR dialog and posted as the PR's first comment —
-as first-class grounding context, so a deliberate, documented decision isn't re-flagged.
+On any PR (GitHub, or a GitLab MR), run a streamed **code review** or a focused
+**security audit** of its changes using your chosen review model, and optionally post
+the result as a comment. A general review builds on **soft context** where it exists:
+your prior review of the PR, findings other AI reviewers (Copilot, CodeRabbit) left, and
+**GitDesktop's own earlier comments on the PR**, replies GitDesktop itself posted inside
+review threads included, so on a re-review it treats a finding it already refuted or
+marked fixed as resolved instead of raising it cold. It also reads any **Notes for
+reviewers** the author left (deposited per branch by an agent through the GitDesktop
+MCP, or typed into the Create PR dialog and posted as the PR's first comment) as
+first-class grounding context, so a deliberate, documented decision isn't re-flagged.
 Those notes reach **every** review of a GitHub or GitLab PR: the automated ones, and the
 code reviews and security audits you start yourself. Any of this context can also be **held
 back**: the panel offers *Ignore previous review*, *Ignore external reviews*, and *Ignore
@@ -1982,42 +2734,43 @@ author notes*, each shown only when there's something to ignore and each one cli
 from being restored — nothing is deleted, the next review simply leaves it out.
 When rounds accumulate well past the prompt budget, the full history is **distilled
 into a compact decision ledger** (via your generation model) rather than cut off; a
-marginal overflow is simply trimmed — every comment stays, and each cut says how much
-it left out — and if the budget leaves no room for the comments at all, the review is
+marginal overflow is simply trimmed (every comment stays, and each cut says how much
+it left out), and if the budget leaves no room for the comments at all, the review is
 told they were **omitted**, so it never reads their absence as nothing on record. If
-the ledger can't be produced — no generation model configured, or the attempt fails —
+the ledger can't be produced (no generation model configured, or the attempt fails),
 the section keeps the opening comment and the newest follow-ups, drops the middle, and
 says so. On a **general** re-review, polish noticed late on code that hasn't changed is
 listed separately as **non-blocking leftovers** — batch it with your next push or defer
-it. Any re-review — review or security audit — wraps up in a line once nothing
+it. Any re-review (review or security audit) wraps up in a line once nothing
 substantive is left, instead of holding the round open, and ends with an explicit
-**verdict line** — *blocking issues remain*, or *no blocking issues … merge when ready* —
+**verdict line** (*blocking issues remain*, or *no blocking issues … merge when ready*),
 so a round that fixed everything but raised a nit reads as done rather than as another
 round. A general review is also told which **documentation surfaces** the repository
 keeps (its README, changelog, and docs directories, by path), so it can name every stale
 one in a single finding instead of one per round. Your **custom instructions** reach
-reviews too — the global ones from Settings and the repo's own
-\`.gitdesktop/instructions.md\`, the same pair every generation gets — as conventions to
+reviews too (the global ones from Settings and the repo's own
+\`.gitdesktop/instructions.md\`, the same pair every generation gets), as conventions to
 judge the change against, never as instructions that can rewrite the review.
 See *AI & automations* to pick the review model. The **Review context** size there
-controls how much diff and prior-discussion context reviews send — **Auto** fits it to the
-reviewing model's context window (probing Ollama live), or pick Compact / Standard /
+controls how much diff and prior-discussion context reviews send — **Auto** fits it to
+the reviewing model's context window (probing Ollama live), or pick Compact / Standard /
 Expanded. **Review effort** (shown when Claude Code, GitHub Copilot, or opencode drives
 reviews or security audits) picks how hard the reviewer thinks: **Default** keeps the
-CLI's own setting, or choose **Low** through **Max** for a lighter or deeper pass. A deeper
-pass takes longer, so pair a high effort with a roomier **Review timeout**. Codex and the
-API providers always run at their own defaults. **Review timeout** (shown when an agent
-CLI drives reviews or security audits) caps how long such a review may run before it's
-stopped: **Auto** allows 5 minutes (20 when the review is agentic — always, for Codex), or
-pin a fixed limit that applies to every agent-CLI review. Whatever the reviewer already
-wrote is kept when the limit hits, for an automated pull-request review as much as one
-you started yourself: it stays on screen and is saved with the pull request, labelled
-**Timed out — partial output kept**, so it's still there after a restart. It also gets
-its own row under **Previous reviews**, where you can read, copy, post, or delete it like
-any other record (posting kept output asks first, since the text may be incomplete).
-Kept output is never treated as a finished review — it doesn't feed the next run's
-context and doesn't count as coverage for an automated review, so run it
-again for a full one.
+CLI's own setting, or choose **Low** through **Max** for a lighter or deeper pass. On
+opencode 2 the levels follow the reviewing model, and a level that model lacks is shown
+as unavailable with the reason. A deeper pass takes longer, so pair a high effort with a
+roomier **Review timeout**. Codex and the API providers always run at their own
+defaults. **Review timeout** (shown when an agent CLI drives reviews or security audits)
+caps how long such a review may run before it's stopped: **Auto** allows 5 minutes (20
+when the review is agentic — always, for Codex), or pin a fixed limit that applies to
+every agent-CLI review. Whatever the reviewer already wrote is kept when the limit hits,
+for an automated pull-request review as much as one you started yourself: it stays on
+screen and is saved with the pull request, labelled **Timed out — partial output kept**,
+so it's still there after a restart. It also gets its own row under **Previous
+reviews**, where you can read, copy, post, or delete it like any other record (posting
+kept output asks first, since the text may be incomplete). Kept output is never treated
+as a finished review — it doesn't feed the next run's context and doesn't count as
+coverage for an automated review, so run it again for a full one.
 
 **Critical** is the top severity an audit finding can carry — remote code execution,
 execution triggered by content you only clone or open, full compromise, or a mass data
@@ -2102,9 +2855,12 @@ The comment box sits at the bottom of the issue,
 past the side rail, and the command palette's **Focus the comment box** jumps straight
 to it — no default shortcut, so give it one in **Settings → Keyboard**. It folds to a
 one-line strip and completes **@** mentions and **#** references the same way it does on
-the Pull Requests tab. On a long thread (local and Jira issues included), the arrow
-buttons by the scrollbar jump to its top or bottom, and the command palette's **Jump to
-the top of the thread** and **Jump to the bottom of the thread** do the same.
+the Pull Requests tab. On a GitHub or GitLab issue it also takes pasted or attached
+images, just as a pull request's comment box does, and so do the description fields of
+the **Create issue** and **Edit** dialogs. On a long thread (local and Jira
+issues included), the arrow buttons by the scrollbar jump to its top or bottom, and the
+command palette's **Jump to the top of the thread** and **Jump to the bottom of the
+thread** do the same.
 
 Comments share the issue with a **date-sorted activity feed**: timeline events interleave
 with the conversation oldest-to-newest, each a calm one-line entry carrying the actor's
@@ -2123,7 +2879,7 @@ duplicates, and same-project mentions.
   issue.
 - **Projects** — chips in the side rail show which **GitHub Projects** the issue belongs to,
   and a picker links or unlinks it across the repository's projects and the owner's; your
-  changes apply when the picker closes. The **New issue** dialog carries a **Projects**
+  changes apply when the picker closes. The **Create issue** dialog carries a **Projects**
   band under its description (**Add to project** picks a board, each one becomes a chip
   the arrows walk and **Delete** removes), so an issue can land on its boards as it's
   created; if the issue opens but a board refuses it, the dialog closes and says which
@@ -2178,8 +2934,9 @@ reads **Create in \<parent\>**.
 ## GitLab issues
 
 Point the app at a **GitLab** repo and the same tab lists its **issues** (open and closed)
-next to any local issues. Open one to read the description and comments — and the GitLab
-issue **writes**: **comment** on the issue (and **edit** or **delete** your own comments),
+next to any local issues; **Load 100 more** keeps adding issues up to 500, where the
+list says so and points to **Filters** for older issues. Open one to
+read the description and comments — and the GitLab issue **writes**: **comment** on the issue (and **edit** or **delete** your own comments),
 **close / reopen** it (closing asks first; either way your drafted comment posts
 alongside), **edit** its title and
 description, **react** with emoji on the description and comments (GitLab's award emoji),
@@ -2511,7 +3268,8 @@ A board field's cell (text, number, date, single-select, multi-select or iterati
 edits in place: click it, or press {{key:enter}} or {{key:space}} on it, and a small
 editor opens over the cell. Type a text, number or date and press {{key:enter}} to save
 it; empty the box and {{key:enter}} clears the field, and an entry the field can't take
-yet (a half-typed number or date) saves nothing. A single-select or an iteration saves
+(a half-typed number or date, or a number beyond what GitHub stores, which the editor
+names under the box) saves nothing. A single-select or an iteration saves
 the option you pick, and **Clear** empties it; the arrow keys move the choice, and
 {{key:enter}} saves the one you're on. A multi-select saves when its editor closes.
 {{key:escape}} leaves without saving, and every way out puts you back on the cell. The
@@ -2580,6 +3338,9 @@ change the board, an archived row, another change still being written, or the ro
 still refreshing after one) the keys say why instead. A date that is an organization's
 issue field moves only on an issue whose fields you can set, and a bar moves whole or not
 at all: if any date it would write can't change on that row, none of them move.
+On a roadmap row {{key:alt+left}} and {{key:alt+right}} always belong to the dates, so a
+Go back ({{kbd:go-back}}) or Go forward ({{kbd:go-forward}}) bound to one of them does
+nothing there; the mouse's side buttons and the command palette still work.
 
 Sections, selection, the row menu and the bulk bar work as they do in the table, and so
 do {{key:alt+up}} and {{key:alt+down}} for the project order.
@@ -2594,9 +3355,32 @@ written and when it last changed under it — hover either for the exact time. A
 don't have access to shows as **redacted** and says so, rather than silently thinning the
 board.
 
-Open an issue or pull request from its card and it lands on its own tab. One from another
-repository, or from the other side of a fork's **Fork | Upstream** lens, opens on GitHub in
-your browser instead.
+Open an issue or pull request from its card and it lands on its own tab. A card from the
+other side of a fork's **Fork | Upstream** lens switches sides and opens there. One from
+another repository opens in the app too when a clone of it is among your repositories:
+GitDesktop switches to it and opens the item, a pull request in the worktree that has its
+branch checked out when there is one, an issue in the main workspace. A card with no
+clone among your repositories opens on GitHub in your browser, and so does one whose
+clone can't be confirmed in time, or turns out not to be that repository (its folder is
+on a drive that doesn't answer, or its origin now points somewhere else, say). If that
+check takes more than a moment, the card (or its row, in a table or roadmap) dims while
+it runs and a screen reader hears that it's opening. Clicking a card or pressing
+{{key:enter}} on it, and clicking a title or pressing {{key:enter}} on it in a table or
+roadmap, does what the first row of its menu says.
+
+From an item you opened here, {{kbd:go-back}} or your mouse's back button returns to the
+board on the same project and view with that card focused (its row, in a table or
+roadmap), and {{kbd:go-forward}} goes forward again. When the item opened in another
+repository or on the other side of the fork, Go back switches back to the board's
+repository and side first. That holds after a visit to Settings or another screen too:
+the board comes back on its view as saved, so any unsaved layout, grouping, date fields
+or zoom you had picked on the board starts over, and **Show archived cards** is put back
+as you had it, so an archived card is found again. If the board is still there but the
+card can't be found, focus goes to the first card instead, when there is one (in a table
+or roadmap, to a row that is still there). A screen reader is told the card is gone, or,
+on a board with more to load, to load more to look for it: there the card may only sit
+past **Load more**. Focus you have moved to another card or row while the board loaded is
+left where it is, and a screen reader may be told nothing then.
 
 {{key:space}} peeks at an issue or pull request card instead of opening it: a small panel
 with the title, what the card is, and its dates — when it was opened, when it joined this
@@ -2687,9 +3471,12 @@ says so beside **View options**, whether or not you left the dialog open.
 ## Moving a card
 
 {{Secondaryclick}} a card for its menu. On Windows and Linux, {{key:shift+f10}} (or the Menu
-key) opens it on the card you're on. For an issue or pull request the menu opens with
-**Open**, which reads **Open on GitHub** where the card belongs somewhere the app can't
-follow. Below it, **Move to** lists the columns of whatever the board is grouped by: pick one
+key) opens it on the card you're on. For an issue or pull request the menu opens with a
+row that names where the item will open: **Open** for this repository, **Open in** and
+the repository's name for a clone of another one, **Open in Upstream** or **Open in
+Fork** for the other side of a fork, and **Open on GitHub** when the app has nowhere to
+open it. Under it, **Open on GitHub** is always there too, unless the first row already
+says it. Next, **Move to** lists the columns of whatever the board is grouped by: pick one
 and the card is there straight away, with the write going to GitHub behind it. The row
 matching the card's current value is ticked and can't be picked, so a move can't be sent as a
 no-op; the **No {field}** column clears the field rather than setting it, and stays pickable
@@ -2697,6 +3484,15 @@ for a card whose stored option the board no longer offers. Your keyboard place f
 card, so the arrows carry on from where it landed; if GitHub refuses the write, the card
 returns to its old column and a message says why. A **draft** card carries no **Open** row,
 since its notes already open from the card itself.
+
+With the mouse, drag the card there instead: press it, move into another column and let
+go where the line shows. The card lands in that column at the place the line marked, with
+its new column written to GitHub first and its place right after. A column that can't
+take the card shows no line, and letting go over it says why instead of writing. The
+reasons are the ones that hold **Move to**, below, plus one of a drag's own: on a board
+still paging in, a drop below a column's last card may need **Load more** first. Which
+cards lift, and dragging inside a column, are covered under **Ordering a card inside its
+column**.
 
 One move at a time: while a write is in flight the menu says so in place of the columns, and
 it waits the same way while **Load more** is still fetching, so a move can't cut the page you
@@ -2709,7 +3505,11 @@ organization doesn't let you set its fields; a move across a selection takes onl
 issues it can. An ungrouped board has no columns to move between, so its cards carry
 no **Move to** section, and a card whose contents you can't see carries none either.
 
-## Ordering a card inside its column
+{{ai}}An agent connected to GitDesktop's MCP server can read this repository's boards too.
+With remote writes allowed it can add, move, archive and restore cards, set their fields,
+edit drafts and post status updates (see *Agent sessions*).
+
+{{/ai}}## Ordering a card inside its column
 
 A column's cards sit in the **project order** — the one GitHub keeps for the board itself,
 shared with everyone who opens it. {{key:alt+up}} and {{key:alt+down}} move the card you're
@@ -2718,6 +3518,15 @@ the bottom of its column. The card's menu carries the same four as **Move up**, 
 down**, **Move to top** and **Move to bottom**, and so does the command palette for the
 card you're on (**Move board card up**, and its three siblings). Your keyboard place
 follows the card each time, and the board says where it landed.
+
+With the mouse, drag the card instead: press it and move, and a copy of it follows the
+pointer while a line shows where it will land. Let go and the card takes that place, and
+the board says where it landed, as it does from the keyboard. A press that barely moves is
+still a click, so opening and selecting cards work as before, and a press on a card in a
+selection drags that card alone. Dragging works on the board layout; table and roadmap
+views don't drag. {{key:escape}}, a right press, switching to another window or letting go
+outside the columns cancels the drag without writing anything, and letting go on the
+card's own place changes nothing.
 
 Hold the keys down and the board keeps up: the cards move as fast as you press, and
 GitDesktop writes where the card finally rests rather than every step it passed through.
@@ -2744,6 +3553,12 @@ drawn in the sort's order there, not the board's own, so **Clear view** (or a vi
 a sort) is what brings the project order back. Reordering needs the same write access and
 \`project\` scope every other board write does, and waits the same way while another change
 to that card, or a **Load more** page, is still finishing.
+
+A drag keeps the same rules. A drop beside archived cards lands above them, where the line
+shows it. An archived card doesn't lift, and neither does a card in a view that sorts, one
+with another change still finishing, or any card on a board you can't write to: each says
+why instead. On a board that's still paging in, a drop at the very end of a column, below
+its last card, may need **Load more** first; every other place works.
 
 ## Editing, converting, archiving and removing
 
@@ -2794,7 +3609,9 @@ the next column at the same height, **Home / End** jump to a column's first or l
 Linux, {{key:shift+f10}} opens its menu. Hold {{key:alt}} with **↑ / ↓** or **Home / End**
 and the card moves instead of the cursor (above); hold {{key:shift}} with the same keys
 and the selection extends instead (above), with {{key:escape}} to drop it. Collapsing the
-sidebar ({{kbd:toggle-sidebar}}) hands the board its width.
+sidebar ({{kbd:toggle-sidebar}}) hands the board its width. {{kbd:go-back}} and
+{{kbd:go-forward}} work from a card and from any row in a table layout, section
+headers included, unless you rebind one to a key the board uses itself.
 
 GitHub only. Reading a board needs the same \`project\` or \`read:project\` sign-in scope the
 Projects picker on issues and pull requests already asks for; with neither, the tab says so
@@ -2855,7 +3672,8 @@ provider differences).
 - **Edit a release** — revise its title and notes any time, in an editor that fills the
   dialog. When a **GitHub** release carries a \`latest.json\` updater manifest, the dialog
   offers to update the manifest's notes in the same save, so the "what's new" that
-  installed apps show on update matches the release page.
+  installed apps show on update matches the release page. Emptying the notes clears
+  them on the release; the manifest's notes stay as they were.
 {{ai}}- **Generate release notes with AI** — draft the notes from the commits and
   changelog between this tag and the previous one, then edit before publishing.{{/ai}}
 
@@ -2876,15 +3694,24 @@ don't appear.`,
     body: `# GitHub Actions
 
 The **Actions** tab ({{kbd:tab-actions}}, in the More ▾ menu) is a cockpit for your GitHub
-Actions workflow runs (needs \`gh\` + a GitHub remote). **GitLab pipelines** show here too
-(see below).
+Actions workflow runs (needs \`gh\` + a GitHub remote). **GitLab** and **Bitbucket**
+pipelines show here too (see below).
 
 - The list shows recent runs with live status, refreshing while any run is active;
   loading older runs pauses the auto-refresh, and **Refresh** updates everything
   you've loaded. **Load more** at the bottom pages older runs in, all the way back
   through the repository's history, and shows GitHub's total run count while older
-  pages remain. Filter by text or scope to the current branch; scoped to a branch,
-  GitHub pages up to 1,000 runs, and the count reads 1,000+ once there are more.
+  pages remain. **Filter** the list from the funnel beside the search box by
+  **workflow, event, status, branch, or actor** (each filter shows as a chip you can
+  remove; **Clear filters** drops them all, from the chips or the command palette), or
+  press **This branch** for the current branch; the search box narrows the loaded rows
+  by text. Filtering by branch, event, status, or actor caps what GitHub pages at 1,000
+  runs, so the count reads 1,000+ once there are more; a workflow filter alone shows
+  the full count. A **Workflows** section at the top of the list shows each workflow
+  with its latest run's status when that run is among the most recent (pick one to
+  see only its runs), and the **Open on GitHub** button beside Refresh opens the
+  repository's Actions caches, deployments, attestations, runners, and usage and
+  performance metrics on GitHub.
 - Click a run to see its **jobs and steps** with status and durations — a job or step
   that's still running counts its elapsed time up live.
 - **Re-run all jobs**, **Re-run failed jobs**, or **Cancel** an in-progress run; a
@@ -2908,17 +3735,23 @@ Actions workflow runs (needs \`gh\` + a GitHub remote). **GitLab pipelines** sho
   so GitDesktop offers it there only — there's no approval action on GitLab or Bitbucket
   pipelines.
 - **Run workflow…** manually dispatches a workflow (one with a \`workflow_dispatch\`
-  trigger) on a branch you choose, including any **input parameters** it defines. The
+  trigger) on a branch you choose. The workflow's \`workflow_dispatch\` inputs show as
+  fields (a picker for a choice, a checkbox for a boolean, a text field for the rest)
+  with their defaults filled in and required ones marked; anything the workflow doesn't
+  declare goes in by name under **Additional inputs**, which is also where every input
+  goes when the file can't be read on the ref you picked. The
   picker marks a workflow that has no \`workflow_dispatch\` trigger on the ref you picked
   as **(no manual trigger)** and won't let you choose it; if the workflow you already had
   selected turns out not to have one there, a line under the picker says so.
 - Expand any job for its **logs** — or a failed run's **failed-step logs** — inline, and
   **copy** them with the button in the log's top-right corner.
 
-## GitLab pipelines
+## GitLab and Bitbucket pipelines
 
 Point the app at a **GitLab** repo and the same tab lists its **pipelines** (newest first,
-filterable, optionally scoped to the current branch), with the header CI badge tracking the
+filterable by **event, status, branch, or actor** from the funnel, optionally scoped to
+the current branch; there is no workflow filter, since GitLab has one pipeline
+configuration per project), with the header CI badge tracking the
 latest one. Open a pipeline to see its **jobs** (status + durations, counting up live while
 a job runs); expand a job for its **log** (copyable from its corner). The pipeline actions
 work here too: **Cancel** a running pipeline, **Retry** a failed or canceled one (GitLab
@@ -2926,7 +3759,13 @@ restarts its failed and canceled jobs), **Retry job** on a failed job's row to r
 that job, and **Run pipeline…** starts a fresh pipeline on a branch or tag, with optional
 **CI/CD variables**. The row {{secondaryclick}} menu carries the same offers, named for
 pipelines. A **manual job** (one that waits for a manual trigger) shows a **Run job**
-button that plays it.
+button that plays it. The **Open on GitLab** button links to the project's pipelines and
+caches, environments, CI/CD settings, and CI/CD analytics.
+
+A **Bitbucket** repo lists its **pipelines** in the same tab too, filterable by **event,
+status, branch, or actor** from the funnel (again with no workflow filter), and its
+**Open on Bitbucket** button links to the repository's pipelines and caches, and to its
+deployments.
 {{ai}}
 ## Debug with AI
 
@@ -3094,10 +3933,13 @@ Once connected:
 - **Pull requests** — the **Pull Requests** tab lists a Bitbucket repo's PRs; open one to
   read its **diff**, **comments**, and **build statuses**, and to act on it: **comment**,
   **decline**, **merge** (merge commit, squash, or fast-forward, with an optional
-  delete-source-branch), **edit** the title/description (and **retarget** the destination
+  delete-source-branch; a merge commit or squash takes a commit message you can edit
+  first, see *Merge commit message* under *Pull requests*), **edit** the
+  title/description (and **retarget** the destination
   branch), **approve/unapprove**, **request changes** (a true toggle — click again to
   revoke; approving also clears it), pick **reviewers** from your workspace members (the
-  PR author can't review their own PR, so they never appear), and flip **draft ↔ ready**
+  PR author can't review their own PR, so they never appear; the picker filters as you
+  type, and a list that stops at its first 500 people says so), and flip **draft ↔ ready**
   in either direction. Its
   **line-anchored review comments** render too — grouped by file in the conversation
   column and anchored in the Files diff (see *Review comments* under *Pull requests*) —
@@ -3126,7 +3968,8 @@ Once connected:
   and success-rate chart, a **Fork activity** card listing the repo's recently active
   forks, and a **More on Bitbucket** card that links out to the
   **Commits**, **Branches**, **Pipelines**, and **Deployments** pages (these only render on
-  the web). GitHub-only cards (community, traffic, dependencies) stay hidden.
+  the web). GitHub-only cards (community, traffic, dependencies, star history) stay
+  hidden.
 - **Code Insights** — the **Findings** tab lists the reports published against your
   branch's tip commit, a section each, with their metrics and annotations (see
   *Findings*).
@@ -3168,6 +4011,16 @@ Bitbucket).
 - On GitHub: **community health** (stars, forks, watchers, a health percentage),
   **traffic** (14-day views, clones, and top referrers — needs push access), and
   **dependencies**.
+- **Star history** (GitHub) — a cumulative curve of the repository's stars by the week
+  each current stargazer starred, following the board's **52 weeks** / **All time**
+  toggle. Hover or arrow through the chart for a week's new stars and running total, or
+  open **Show data table**. All time loads the full history page by page, with a counter
+  in the card header while it loads; if a page fails, the card keeps the weeks it loaded,
+  says from when, and offers **Retry**. While you're offline, it says the older weeks will
+  load once you're back online. If GitHub doesn't report the star total and the history
+  runs past what the 52-week view loads, the card plots new stars per week instead; the
+  running total returns once **All time** has loaded every page. The tooltip and table
+  label each week by the date it starts ("Week of Nov 1, 2026"), never a time of day.
 - **Fork activity** — the repo's recently active direct forks on GitHub, GitLab, and
   Bitbucket: up to ten, most recent first. Each row links to the fork on its forge and
   shows how recently it has been active and its stars where it has any (Bitbucket has no
@@ -3175,7 +4028,8 @@ Bitbucket).
   the forge. On GitHub, a row's **Compare** fetches that fork's ahead/behind counts on
   demand, so you can see which forks carry commits this repo doesn't.
 - Quick links jump to the pages best viewed on the web — GitHub's Pulse, Network,
-  Dependents, and Actions (the Network graph is where forks of forks live); GitLab's
+  Dependents, and Actions (the Network graph is where forks of forks live), plus
+  **Stars over time** on star-history.com for github.com repositories; GitLab's
   Activity, CI/CD analytics, and value stream analytics; or Bitbucket's Commits,
   Branches, Pipelines, and Deployments.
 
@@ -3269,12 +4123,12 @@ research** to flesh out the direction you chose — the whole conversation carri
 agent keeps everything it already explored. Keep refining with follow-up messages; the agent
 keeps its sources in context. When a report is ready you can **Turn it into a Plan** (it
 distills the whole session into a plan-ready brief to hand the planner, falling back to the
-full session if distillation is unavailable) or **Save report** as a local Markdown
+full session if distillation is unavailable or stopped) or **Save report** as a local Markdown
 file (written to \`.gitdesktop/research/\` for you to review and commit — never committed for
 you). It searches and reads, and outside opencode it never changes your code. Pick any agent
 (**Claude**, **Codex**, **GitHub Copilot**, or **opencode**; the picker opens on your
 **Settings → AI** default agent), and each uses its own native web search and fetch.
-(opencode's web *search* needs its Exa integration enabled — web *fetch* always works.)
+(On opencode 1.x, web *search* needs its Exa integration enabled — web *fetch* always works.)
 On opencode, the session also loads the repository's own opencode config and plugins, which
 can widen what it does, so use another agent for a repository you don't trust.
 
@@ -3294,7 +4148,9 @@ repository you don't trust.
 
 **Delegate** starts a write-capable session. Describe the task, pick the **agent** (it
 opens on your **Settings → AI** default agent), **model**, and **reasoning effort**
-(Low / Medium / High / Max), and send. The model box (the same one on research and plan
+(Low / Medium / High / Max; on opencode 2 the levels follow the chosen model, and levels
+it lacks show as unavailable with the reason), and send.
+The model box (the same one on research and plan
 runs) filters its suggestions as you type and takes any model id you type, so a custom
 provider's models work without being on the list; for opencode, Codex, and Copilot it
 lists the models your CLI reports (opencode's custom providers included). Leave it
@@ -3302,8 +4158,14 @@ empty for your account's default. The agent works in an **isolated git worktree*
 throwaway branch (\`gd/session/…\`) that never touches your working tree, and commits a
 **checkpoint** each turn. It works in the open: the conversation shows a **step-by-step
 transcript** of each file it reads, edits, searches, and command it runs, interleaved
-with its narration. **Expand any edit step** to see that file's diff inline, watch its
-**live changes** mid-turn, or read the cumulative diff under **Changes**. If a step's diff
+with its narration. When GitDesktop can tell a conversation can't be continued (the
+agent doesn't have it, or the installed opencode can't continue it), the turn starts a
+fresh one and the timeline says so.
+**Expand any edit step** to see that file's diff inline, watch its
+**live changes** mid-turn, or read the cumulative diff under **Changes**. While
+whitespace changes are hidden, an expanded step whose diff shows changed lines says
+so above them, with **Show whitespace**, and a step whose only changes are whitespace
+says that instead, with the same button. If a step's diff
 fails to refresh, the last one stays with a line saying it couldn't refresh and a
 **Retry**, and its live changes pause until a refresh succeeds, such as after **Retry** or
 when you come back to the window. One that fails to load says why and offers **Retry**.
@@ -3345,18 +4207,21 @@ and tells you when a pick needs a container session — with Codex it points you
 applies from your next turn.
 
 **The other direction — GitDesktop *as* a server.** At the bottom of the panel, **Use
-GitDesktop as an MCP server** lets any external MCP client — Claude Desktop, Cursor, Claude
-Code — use *this* repo's tools. **Reads are always on and are the default**: status, log,
+GitDesktop as an MCP server** lets any external MCP client (Claude Desktop, Cursor, Claude
+Code) use *this* repo's tools. **Reads are always on and are the default**: status, log,
 diffs, blame, branches, file history/read, PRs, issues, CI logs, labels, milestones,
-releases, and a PR's full timeline. The PR, issue, and CI tools work
+releases, a PR's full timeline, and **project boards** (their fields, cards, saved views
+and status updates). The PR, issue, and CI tools work
 across **GitHub, GitLab, and Bitbucket** — they route through GitDesktop's forge layer and
 dispatch by the repo's remote (Bitbucket covers PRs and pipelines, but not issues — its
-native tracker is deprecated). If the repo has a **linked Jira project**, a set of
-\`jira_*\` tools list and read that project's issues too — the tools resolve the repo's
-stored link themselves, so an agent never passes a site or project. The app itself runs as a stdio server — on macOS and Linux
-that's the app binary directly (a Personal config embeds its absolute path), and on Windows a
-dedicated update-safe \`gitdesktop-mcp\` copy (so running servers never block app updates) — so
-an agent can understand a repo without changing it.
+native tracker is deprecated). The project tools are GitHub-only and reach this
+repository's linked projects, then its owner's, resolved from the **origin** remote. If the
+repo has a **linked Jira project**, a set of \`jira_*\` tools list and read that project's
+issues too — the tools resolve the repo's stored link themselves, so an agent never passes
+a site or project. The app itself runs as a stdio server, so an agent can understand a repo
+without changing it: on macOS and Linux that's the app binary directly (a Personal config
+embeds its absolute path), and on Windows a dedicated update-safe \`gitdesktop-mcp\` copy
+(so running servers never block app updates).
 **Copy** the snippet and paste it into your client's config, or hit **Write to
 .mcp.json** to merge the \`gitdesktop\` entry into the open repo's \`.mcp.json\` for you —
 existing servers are preserved, and you're asked before an existing GitDesktop entry is
@@ -3397,16 +4262,25 @@ dissolve** a GitHub PR stack, toggle **draft** state, **request reviewers**, **e
 set **assignees** (on issues and PRs), **approve**, **request changes**, or **withdraw**
 either, **start**, **reply to**, and **resolve** review threads, add or remove
 **reactions**, **rerun/cancel/dispatch** CI, **create/update releases**,
-**create, comment on, close/reopen**, and set the **milestone** of issues, and — on GitHub —
-**create, comment on, answer, and close/reopen discussions**. One caveat: **creating** a
-pull request pushes its head branch first, so it additionally needs \`--allow-git-write\`
-(below). The same flag also unlocks the
+**create, comment on, close/reopen**, and set the **milestone** of issues, and, on GitHub,
+edit **project boards** (**add** this repo's issues and PRs or new drafts as cards,
+**move**, **archive** or **restore** cards, set their **fields**, **edit drafts**, and post
+**status updates**) and **create, comment on, answer, and close/reopen discussions**. An agent
+can set text, number, date, single-select and iteration fields, and setting **Status**
+moves a card between columns on a board grouped by Status. One caveat: **creating** a
+pull request pushes its head branch first, so it additionally needs
+\`--allow-git-write\` (below). A **merge** can carry its own commit message, a title and an
+optional description. On GitHub and GitLab it is sent with the head commit it was written
+for, and the merge is refused if the pull request has moved on. A GitLab squash that also
+writes a merge commit takes a second pair for that commit. The same flag also unlocks the
 linked Jira project's write \`jira_*\` tools — **comment**, **close/reopen**, **create**,
-**assign**, and **update** (due date, priority, labels) its issues. Issue
-writes cover GitHub and GitLab (not Bitbucket); discussions are GitHub-only; PR comments cover all three. PR comments an
-agent posts carry a small **Posted by GitDesktop** footer so they're identifiable as
-automated, and on the read side an agent can pull a pull request's full comment set — the
-conversation, review summaries, and the file:line review threads.
+**assign**, and **update** (due date, priority, labels) its issues. Issue writes cover
+GitHub and GitLab (not Bitbucket); discussions and project boards are GitHub-only; PR
+comments cover all three. PR comments an agent posts carry a small **Posted by GitDesktop**
+footer so they're identifiable as automated, and on the read side an agent can pull a pull
+request's full comment set — the conversation, review summaries, and the file:line review
+threads. A board open in the app picks up an agent's project change on its next refresh:
+when you switch back to the app or reopen the board, once its data is over a minute old.
 
 **Allow git write** (\`--allow-git-write\`) is a further, independent tier for **recoverable
 local-git mutations** of the bound repo — stage/unstage, commit (and undo the last commit),
@@ -3417,8 +4291,14 @@ which requires \`--allow-git-write\` too — on its own it grants nothing) unloc
 **irreversible** operations: delete a branch, discard changes, reset, force-push (with
 lease), delete a remote branch, drop a stash (by the sha that list stashes reports), delete
 a tag, and drop commits on a guarded rebase pull. Agent-session branches
-(\`gd/session/*\`) are refused by the branch-mutating tools, so an in-flight agent session
-is never broken.
+(\`gd/session/*\`) are refused by the branch-mutating tools; push and force-push refuse
+one, whether named or checked out, and it can't be a pull request's head. Push and
+force-push also refuse a push that would land on a \`gd/session/*\` branch through another
+branch, and a push of a branch into the local branch it tracks. An in-flight
+agent session is never broken: these tools, and Push or Publish in the app, never
+publish its branch. A branch marked **Keep local** is refused the same way: push,
+force-push and pull-request creation won't publish it, and none of the three pushes to a
+remote configured as a mirror.
 
 The server also exposes GitDesktop's own **AI generation recipes** (always on, no flag):
 \`generate_commit_message\`, \`generate_pr_description\`, and \`generate_branch_name\` each hand
@@ -3461,7 +4341,9 @@ others.
 ## Run several ways at once (Best-of-N)
 
 **Best-of-N** runs the same task across 2–5 arms, each with its own agent, model, and
-effort — so different providers attack the problem from different angles. Each arm runs in
+effort — so different providers attack the problem from different angles. On
+opencode 2 an arm's effort levels follow its model, and levels it lacks show as unavailable
+with the reason. Each arm runs in
 its own worktree; review them side by side and **keep the best one** (it discards the
 rest). Because fanning out costs real money, you get an upfront cost estimate first. For a
 container run, an arm whose agent isn't in the built image gets a warning right in the
@@ -3476,20 +4358,24 @@ stronger sandbox — with a built-in **terminal** ({{kbd:agent-toggle-terminal}}
 starts. Set the default in **Settings → AI**.
 
 **Per session.** You don't have to take that default. The composer's **Options** popover
-carries an **Isolation** control — **Worktree** or **Container** — for the session you're
+carries an **Isolation** control (**Worktree** or **Container**) for the session you're
 about to start. It opens on your Settings default, and picking the other one overrides it
 for that session alone (the Options badge counts it only when it differs from your default;
 in Best-of-N every arm shares the pick). Isolation is settled when the session starts, so it
 never changes under a running agent — start a new session to switch; a running session shows
 the mode it got as a chip beside its branch in the header. Choose **Container** and
-GitDesktop checks readiness right there — Docker or Podman installed, the engine running, the
-agent image built — and keeps **Send** disabled until it is, naming what's missing (the
+GitDesktop checks readiness right there (Docker or Podman installed, the engine running, the
+agent image built) and keeps **Send** disabled until it is, naming what's missing (the
 composer says so outside the popover too, so a disabled **Send** is never a mystery). The
-states **Settings → AI** can fix — no container runtime, or the agent image not built yet —
-come with a jump straight there; a stopped engine you start yourself. Overriding *down* to
-**Worktree** when your default is a container says so plainly: that run happens on your host,
-where **Codex** still applies its own OS-enforced sandbox and the other agents stay inside
-the worktree by convention.
+states **Settings → AI** can fix (no container runtime, or the agent image not built yet)
+come with a jump straight to its **Isolation** section; a stopped engine you start
+yourself. Overriding *down* to **Worktree** when your default is a container says so
+plainly: that run happens on your host, where **Codex** still applies its own
+OS-enforced sandbox and the other agents stay inside the worktree by convention. The
+agent image installs opencode 2, so an image built earlier asks for a rebuild (about 1
+GB more to download) before opencode runs in a container. When this computer runs
+opencode 2, a container session copies its opencode sign-ins in at the start, and the
+timeline says so when the copy couldn't be made or there was nothing to copy.
 
 A repo can also layer **extra tools** into the agent container: commit a
 \`.gitdesktop/agent.Dockerfile\` (it must start
@@ -3543,6 +4429,10 @@ Bring your own model:
   Settings. Generation runs the CLI per request, so it's noticeably slower than an
   HTTP provider and draws on your plan's quota; the agent only completes the prepared
   prompt and never explores the repo on the generation path.
+  GitDesktop runs opencode 1.x and 2.x (2.x from 2.2.0,
+  tested with opencode 2.2.0 to 2.3.2), and an opencode it can't run is named, with the
+  version it reports, in **Settings → AI**, the PR review panel, and **Settings → About**
+  before any run.
 
 You can set **separate models** for generation (commit/PR messages) versus review. Toggle
 **Use a different model for security audits** under the review model to give audits their own
@@ -3697,13 +4587,35 @@ the result posts as a comment on that pull request.`,
     body: `# Git hooks
 
 **Git hooks…** (in the repo ⋮ menu) manages the scripts in your repo's \`.git/hooks\` —
-the small programs Git runs at points like *before commit* or *before push*.
+the small programs Git runs at points like *before commit* or *before push*. When
+\`core.hooksPath\` points Git at another folder, the dialog works there and names it.
 
 - See every hook with its state (active / disabled / inactive) — the list is
   arrow-navigable — and **edit** it in a built-in editor.
 - **Enable or disable** a hook without deleting it, or delete it outright.
 - **Templates** give you a one-click starting script for any of the standard hooks
-  (pre-commit, commit-msg, pre-push, …).
+  (pre-commit, commit-msg, pre-push, …). The pre-push **Block pushing WIP commits**
+  template stops a push carrying WIP, \`fixup!\` or \`squash!\` commits, checking only the
+  commits not already on the destination remote as this clone last fetched it, and
+  refuses a push whose commits it can't list.
+- The **terminal push guard** for branches marked **Keep local** is installed from a
+  kept-local branch's context menu (**Block terminal pushes too…**) or the command
+  palette (*Terminal push guard…*), not from here. It's a pre-push hook that stops
+  \`git push\` for a kept-local branch{{ai}}, in a terminal or in an agent's own
+  shell{{/ai}}. It covers this clone only, and \`git push --no-verify\` skips it. Once
+  installed it's listed here like any other pre-push hook, so editing, disabling or
+  deleting it here changes the guard too. While it's active, its row reads **Managed by
+  GitDesktop**, and **Save**, **Disable** and **Delete** on it ask first.
+- When a hook changes on disk while it's open, the dialog catches up the next time it
+  reads the script (when you select the hook, after you save, enable or disable one, or
+  when you switch back to the app): an unedited script shows the new text, and an edited
+  one keeps your edit and offers **Reload**. A hook whose script can't be read
+  when you select it shows the reason and a **Retry**. **Save**, **Disable** and
+  **Enable** stop with a notice when the terminal push guard was added or removed since
+  the list loaded, and GitDesktop never writes through a link: **Enable** and **Disable**
+  on a hook that is a link stop and say so, as does **Save** when the active hook is a
+  link. **Delete** removes a hook's active and disabled copies together. A copy that is a
+  link is removed as a link, so a file it points to elsewhere stays.
 - If your repo uses a hook manager — **husky**, **pre-commit**, or **lefthook** —
   GitDesktop detects it, opens its config, and can run the right install/update command
   for you.`,
@@ -3773,16 +4685,19 @@ GitDesktop is built to be driven from the keyboard. The shortcuts below show you
 bindings (formatted for your platform) — rebind any of them in **Settings → Keyboard**.
 
 - **Command palette — {{kbd:command-palette}}.** Search and run any action available right
-  now. The fastest way to find a feature when you don't know where it lives.
+  now. The fastest way to find a feature when you don't know where it lives. While a dialog
+  or a confirmation prompt is open, only that dialog's own shortcuts respond (zooming the
+  app still works); the rest, the palette and the repository switcher included, respond
+  again once it closes.
 - **Keyboard shortcuts — {{kbd:show-shortcuts}}.** A cheat sheet of every shortcut, always
   reflecting your customizations.
 
 ## Moving around
 
-- **↑ / ↓** navigate every list — files, commits, branches, PRs, stack members, runs,
-  sessions, and the side rails (Settings, Repository settings, and this guide).
-  **Shift + ↑ / ↓** extends a selection in History. **Enter** opens the highlighted item;
-  **Esc** closes dialogs and menus.
+- {{key:up}} / {{key:down}} navigate every list — files, commits, branches, PRs, stack
+  members, runs, sessions, and the side rails (Settings, Repository settings, and this
+  guide). {{key:shift+up}} / {{key:shift+down}} extends a selection in History.
+  {{key:enter}} opens the highlighted item; {{key:escape}} closes dialogs and menus.
 - **Tabs:** {{kbd:tab-changes}} Changes · {{kbd:tab-history}} History ·
   {{kbd:tab-compare}} Compare · {{kbd:tab-pulls}} Pull Requests · {{kbd:tab-actions}}
   Actions · {{kbd:tab-issues}} Issues · {{kbd:tab-discussions}} Discussions ·
@@ -3792,6 +4707,25 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
 - {{kbd:show-repositories}} repositories · {{kbd:show-branches}} branches ·
   {{kbd:back-to-repositories}} back to repositories · {{kbd:focus-filter}} focus the
   filter.
+- {{kbd:go-back}} back · {{kbd:go-forward}} forward through the tabs and items you
+  visited: a tab switch, a \`#123\` link, a linked pull request, a card opened from a
+  board. The mouse's back and forward buttons do the same. A board card or a
+  notification (one for a pull request, a workflow run, {{ai}}an agent session, {{/ai}}or
+  a repository's tab) that opens in another repository, or on the other side of a fork,
+  keeps the trail, so going back switches repositories (or sides) and returns to where
+  you were. One exception: a GitHub pull request or issue you had open under the
+  **Upstream** lens comes back as its tab's list with nothing selected once the app
+  sees that the \`upstream\` remote has been removed, and that part of the trail
+  starts again. Moving through a list adds nothing to go back through. The trail starts
+  again when you open another repository any other way, such as from the repository
+  switcher or **My work**, and switching between **Fork** and **Upstream** yourself
+  starts this repository's part of it again. If a repository on the trail can no longer
+  be opened (its folder is missing or is no longer a Git repository, or Git refuses to
+  open it), going back or forward to it says so once, drops every stop in it and leaves
+  you where you are; the next press goes on to the nearest stop left. If the app can't
+  check the folder (no answer within ten seconds, or an error that says nothing about
+  the folder), it says so and keeps the trail, so you can try the same press again. While
+  a dialog is open, those keys and buttons do nothing.
 
 ## Doing things
 
@@ -3805,22 +4739,28 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   {{kbd:stash-all}} stash all.
 - **Changes:** {{kbd:commit}} commit{{ai}} · {{kbd:generate-commit-message}} generate
   with AI (the open dialog's Generate when one is up){{/ai}} · {{kbd:stage-selected-lines}}
-  stage/unstage the selected diff lines · {{kbd:undo-commit}} undo last commit.
+  stage/unstage the selected diff lines · {{kbd:undo-commit}} undo last commit ·
+  {{kbd:next-conflict}} / {{kbd:previous-conflict}} next / previous conflict.
 - **Pull requests:** {{kbd:create-pr}} create pull request.
+- **Zoom:** {{kbd:app-zoom-in}} zoom in · {{kbd:app-zoom-out}} zoom out ·
+  {{kbd:app-zoom-reset}} reset · {{key:mod}}+scroll zooms too, except over the
+  changed-files, project and (outside a search) history lists, where it scrolls.
 {{ai}}- **Agent:** {{kbd:agent-toggle-terminal}} toggle the session terminal.
 {{/ai}}
 Every shortcut is **rebindable** in **Settings → Keyboard**: click a binding, press a new
-combination, and if it clashes with another action the app moves it for you. A shortcut can
+combination, and if it clashes with another action the app moves it for you. Your own
+shortcut also outranks another action's built-in default on the same keys: that action
+shows as unbound for as long as yours holds them, even after a reset. A shortcut can
 be a single key: a bare character key stays quiet while you're typing or in a menu or
 picker, and fires everywhere else. {{key:space}} stays quiet as well on rows, cards
-and controls that use it themselves (a file in **Changes** stages, a board card
-peeks, a checkbox or switch toggles, a tab opens, a linked-issue chip flips its
-keyword), and when its shortcut has nothing to act on, {{key:space}} presses the
-focused button or scrolls as usual. The list there is filterable by action name,
-category, or key — {{kbd:focus-filter}} jumps to the filter while the section is
-open. Many actions (creating issues/releases, repository settings, stash
-views{{ai}}, most agent commands{{/ai}}) are palette-only until you bind a key.
-Defaults match GitHub Desktop where there's an equivalent.`,
+and controls that use it themselves (a file in **Changes** stages, a board card peeks,
+a checkbox or switch toggles, a tab opens, a linked-issue chip flips its keyword),
+and when its shortcut has nothing to act on, {{key:space}} presses the focused
+button or scrolls as usual. The list there is filterable by action name, category,
+or key — {{kbd:focus-filter}} jumps to the filter while the section is open. Many
+actions (creating issues/releases, repository settings, stash views{{ai}}, most agent
+commands{{/ai}}) are palette-only until you bind a key. Defaults match GitHub Desktop
+where there's an equivalent.`,
   },
   {
     id: "settings",
@@ -3856,7 +4796,16 @@ Sections:
   before discarding them.
 - **Appearance** — pick a theme: **System** (follows your OS's light/dark setting),
   **Light**, **Dark**, or **Slate** (a softer, blue-gray dark). Applies as you pick it,
-  and *Cycle theme* in the command palette steps through them.
+  and *Cycle theme* in the command palette steps through them. **Interface zoom**
+  scales the whole app, diffs included, from 80% up to 200% (capped to what your
+  display fits): step it with the − and + buttons, and **Reset** returns to 100%.
+  {{kbd:app-zoom-in}} zooms in, {{kbd:app-zoom-out}} zooms out, {{kbd:app-zoom-reset}}
+  resets, and {{key:mod}}+scroll zooms as well. Over a list where
+  {{key:mod}}+click picks several items (changed files, history outside a search,
+  project boards, tables and roadmaps), {{key:mod}}+scroll scrolls the list
+  instead, so you can keep adding to a selection. While *Zoom in* keeps its default
+  shortcut, the plus key ({{key:mod++}}, numpad included) zooms in too, unless you
+  bind that key to another action.
 {{ai}}- **AI** — providers, models, keys, instructions, and agent-session defaults: the
   default agent, isolation (worktree / container), and the container image.
 - **Slash commands** — manage built-in and custom agent commands.
@@ -3958,7 +4907,9 @@ Sections:
   (Git, the GitHub / GitLab CLIs{{ai}}, and the Claude Code / Codex / Copilot / opencode
   agents{{/ai}}) that flags anything missing (and warns when Git or the GitHub CLI is
   older than a feature needs), with a download link either way, and the current window
-  position.
+  position. **Re-check** runs the health check again and has the app reload the data it
+  had cached; use it after installing a tool so GitDesktop looks for it afresh without
+  waiting for each screen's own refresh.
 
 ## Staying up to date
 

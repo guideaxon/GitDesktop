@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{AppError, AppResult};
+use crate::forge::{timed_out_write, LandedWrite};
 use crate::github::gh_unreadable;
 use crate::github::issue::repo_owner_name;
-use crate::github::project::build_edit_projects_mutation;
+use crate::github::project::{build_edit_projects_mutation, created_from_reply};
 use crate::github::project_items::{
     board_item_selection, parse_board_item, parse_content, BoardItem, BoardItemContent,
     DRAFT_CONTENT_SELECTION,
@@ -104,8 +105,10 @@ pub(super) fn bulk_outcomes(item_ids: &[String]) -> AppResult<BulkItemOutcomes> 
     })
 }
 
+/// One bulk document's answer. A timed-out document is the generic may-have-landed hedge
+/// for every item it carried; the documents before it keep their own outcomes.
 fn bulk_response(output: AppResult<GhOutput>) -> AppResult<Value> {
-    let output = output?;
+    let output = output.map_err(|e| timed_out_write(e, "GitHub", LandedWrite::Changed))?;
     let parsed = serde_json::from_slice::<Value>(&output.stdout);
     // gh exits nonzero on per-alias GraphQL errors; stdout still carries landed writes.
     if output.code != 0 {
@@ -180,8 +183,11 @@ fn apply_bulk_response(
                     .is_none()
                 {
                     error.get_or_insert_with(|| {
-                        gh_unreadable("the project item update", format!("missing id at {pointer}"))
-                            .to_string()
+                        gh_unreadable(
+                            "the project item update",
+                            format!("missing id at {pointer}"),
+                        )
+                        .to_string()
                     });
                 }
             }
@@ -205,9 +211,8 @@ where
     Fut: std::future::Future<Output = AppResult<GhOutput>>,
 {
     for mut document in documents {
-        let response = bulk_response(
-            request(std::mem::take(&mut document.args), document.input.take()).await,
-        );
+        let response =
+            bulk_response(request(std::mem::take(&mut document.args), document.input.take()).await);
         apply_bulk_response(&mut outcomes, &document, response, map_error);
     }
     outcomes
@@ -222,7 +227,9 @@ pub(super) async fn run_bulk_documents(
     run_bulk_documents_with(outcomes, documents, map_error, |args, input| async move {
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         match input {
-            Some(input) => run_gh_input_raw(Some(repo_path), &args, &input, GH_NETWORK_TIMEOUT).await,
+            Some(input) => {
+                run_gh_input_raw(Some(repo_path), &args, &input, GH_NETWORK_TIMEOUT).await
+            }
             None => run_gh_raw(Some(repo_path), &args, GH_NETWORK_TIMEOUT).await,
         }
     })
@@ -293,6 +300,7 @@ const ADD_ITEM_POINTER: &str = "/data/addProjectV2ItemById/item";
 const CONVERT_POINTER: &str = "/data/convertProjectV2DraftIssueItemToIssue/item";
 const UPDATE_DRAFT_POINTER: &str = "/data/updateProjectV2DraftIssue/draftIssue";
 const ARCHIVE_POINTER: &str = "/data/archiveProjectV2Item";
+const ARCHIVE_SURFACE: &str = "the archived project item";
 const UNARCHIVE_POINTER: &str = "/data/unarchiveProjectV2Item";
 const REMOVE_POINTER: &str = "/data/deleteProjectV2Item";
 const ORDER_POINTER: &str = "/data/updateProjectV2ItemPosition/items";
@@ -321,7 +329,10 @@ fn build_bulk_item_documents(
         .map(|(chunk, ids)| {
             let mut declarations = vec!["$projectId:ID!".into()];
             let mut args = vec![
-                "api".into(), "graphql".into(), "-f".into(), format!("projectId={project_id}"),
+                "api".into(),
+                "graphql".into(),
+                "-f".into(),
+                format!("projectId={project_id}"),
             ];
             let mut parts = Vec::new();
             let mut item_indices = Vec::new();
@@ -360,7 +371,8 @@ fn item_edits_scope_error(e: AppError) -> AppError {
     map_scope_error(e, PROJECT_READ_SCOPE, ITEM_EDITS_SCOPE_HINT)
 }
 
-pub(super) const GRAPHQL_INPUT_ARGS: [&str; 6] = ["api", "graphql", "--method", "POST", "--input", "-"];
+pub(super) const GRAPHQL_INPUT_ARGS: [&str; 6] =
+    ["api", "graphql", "--method", "POST", "--input", "-"];
 
 // Stdin keeps bodies, titles, search text, and batched documents outside Windows'
 // command-line limit. JSON variables preserve strings without gh's -F coercion.
@@ -423,8 +435,46 @@ fn update_draft_input(
     } else {
         ("", "")
     };
-    let document = format!("mutation($draftIssueId:ID!,$title:String!,$body:String!{declaration}){{ updateProjectV2DraftIssue(input:{{draftIssueId:$draftIssueId,title:$title,body:$body{field}}}){{ draftIssue{{ __typename {DRAFT_CONTENT_SELECTION} }} }} }}");
+    let document = update_draft_document(
+        &format!(",$title:String!,$body:String!{declaration}"),
+        &format!(",title:$title,body:$body{field}"),
+    );
     graphql_input(&document, variables)
+}
+
+/// The draft-update mutation over the given variable declarations and input fields,
+/// each after the draft id's own.
+fn update_draft_document(declarations: &str, fields: &str) -> String {
+    format!("mutation($draftIssueId:ID!{declarations}){{ updateProjectV2DraftIssue(input:{{draftIssueId:$draftIssueId{fields}}}){{ draftIssue{{ __typename {DRAFT_CONTENT_SELECTION} }} }} }}")
+}
+
+/// A draft update naming only the fields the caller passed: an omitted title or body
+/// is left out of the request, never written back from a read that can lag a write.
+/// Naming neither is refused, so no request is built that edits nothing.
+fn update_draft_fields_input(
+    draft_id: &str,
+    title: Option<&str>,
+    body: Option<&str>,
+) -> AppResult<String> {
+    if title.is_none() && body.is_none() {
+        return Err(AppError::InvalidArgument(
+            "A draft edit needs a title, a body, or both".into(),
+        ));
+    }
+    let mut variables = json!({"draftIssueId": draft_id});
+    let mut declarations = String::new();
+    let mut fields = String::new();
+    for (name, value) in [("title", title), ("body", body)] {
+        if let Some(value) = value {
+            variables[name] = json!(value);
+            declarations.push_str(&format!(",${name}:String!"));
+            fields.push_str(&format!(",{name}:${name}"));
+        }
+    }
+    Ok(graphql_input(
+        &update_draft_document(&declarations, &fields),
+        variables,
+    ))
 }
 
 fn assignee_lookup_input(logins: &[String]) -> AppResult<Option<String>> {
@@ -462,13 +512,12 @@ fn parse_assignee_ids(value: &Value, logins: &[String]) -> AppResult<Vec<String>
         .iter()
         .enumerate()
         .map(|(index, login)| {
-            response_id(value, &format!("/data/u{index}/id"), "the draft assignees")
-                .map_err(|_| {
-                    gh_unreadable(
-                        "the draft assignees",
-                        format!("could not resolve assignee '{login}'"),
-                    )
-                })
+            response_id(value, &format!("/data/u{index}/id"), "the draft assignees").map_err(|_| {
+                gh_unreadable(
+                    "the draft assignees",
+                    format!("could not resolve assignee '{login}'"),
+                )
+            })
         })
         .collect()
 }
@@ -483,6 +532,32 @@ async fn request(repo_path: &str, input: &str, surface: &str) -> AppResult<Value
     )
     .await?;
     serde_json::from_str(&out.stdout_lossy())
+        .map_err(|e| gh_unreadable(surface, format!("could not parse the response: {e}")))
+}
+
+/// A board write's exit-0 stdout, unparsed: a timeout is the may-have-landed hedge for
+/// `landed`, then the scope hint. `request` stays the reads' own runner.
+async fn write_reply(repo_path: &str, input: &str, landed: LandedWrite) -> AppResult<String> {
+    let out = run_gh_input(
+        Some(repo_path),
+        &GRAPHQL_INPUT_ARGS,
+        input,
+        GH_NETWORK_TIMEOUT,
+    )
+    .await
+    .map_err(|e| item_edits_scope_error(timed_out_write(e, "GitHub", landed)))?;
+    Ok(out.stdout_lossy())
+}
+
+/// [`write_reply`] parsed; a create reads its reply through `created_from_reply` instead.
+async fn write_request(
+    repo_path: &str,
+    input: &str,
+    surface: &str,
+    landed: LandedWrite,
+) -> AppResult<Value> {
+    let reply = write_reply(repo_path, input, landed).await?;
+    serde_json::from_str(&reply)
         .map_err(|e| gh_unreadable(surface, format!("could not parse the response: {e}")))
 }
 
@@ -608,7 +683,10 @@ fn parse_board_order(value: &Value) -> AppResult<BoardOrder> {
     let page: Page =
         serde_json::from_value(value.pointer(ORDER_POINTER).cloned().unwrap_or(Value::Null))
             .map_err(|e| {
-                gh_unreadable("the board's new order", format!("could not parse items: {e}"))
+                gh_unreadable(
+                    "the board's new order",
+                    format!("could not parse items: {e}"),
+                )
             })?;
     let nodes = page.nodes.unwrap_or_default();
     // A full page counts as possibly more whatever `totalCount` says: that count can
@@ -660,6 +738,24 @@ fn require_payload(value: &Value, pointer: &str, surface: &str) -> AppResult<()>
     }
 }
 
+/// The archive mutation's answer as the MCP archive tool reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveAnswer {
+    Archived,
+    /// GitHub's answer for a card already archived: the payload key present and null
+    /// (measured: `{"data":{"archiveProjectV2Item":null}}`).
+    AlreadyArchived,
+}
+
+/// Only that explicit null reads as already archived; a missing key, a null or missing
+/// `data`, or any other non-object payload stays `require_payload`'s error.
+pub(crate) fn archive_answer(value: &Value) -> AppResult<ArchiveAnswer> {
+    if value.pointer(ARCHIVE_POINTER).is_some_and(Value::is_null) {
+        return Ok(ArchiveAnswer::AlreadyArchived);
+    }
+    require_payload(value, ARCHIVE_POINTER, ARCHIVE_SURFACE).map(|()| ArchiveAnswer::Archived)
+}
+
 #[tauri::command]
 pub async fn gh_search_board_candidates(
     repo_path: String,
@@ -683,14 +779,15 @@ pub async fn gh_add_draft_item(
     title: String,
     body: String,
 ) -> AppResult<BoardItem> {
-    let value = request(
+    let reply = write_reply(
         &repo_path,
         &draft_input(&project_id, &title, &body),
-        "the new project draft",
+        LandedWrite::Created("draft"),
     )
-    .await
-    .map_err(item_edits_scope_error)?;
-    response_item(&value, DRAFT_POINTER, "the new project draft")
+    .await?;
+    created_from_reply(&reply, "draft", |value| {
+        response_item(value, DRAFT_POINTER, "the new project draft")
+    })
 }
 
 #[tauri::command]
@@ -703,10 +800,11 @@ pub async fn gh_add_board_item(
         &add_item_mutation(),
         json!({"projectId": project_id, "contentId": content_id}),
     );
-    let value = request(&repo_path, &input, "the added project item")
-        .await
-        .map_err(item_edits_scope_error)?;
-    response_item(&value, ADD_ITEM_POINTER, "the added project item")
+    let landed = LandedWrite::Created("project item");
+    let reply = write_reply(&repo_path, &input, landed).await?;
+    created_from_reply(&reply, "project item", |value| {
+        response_item(value, ADD_ITEM_POINTER, "the added project item")
+    })
 }
 
 #[tauri::command]
@@ -729,9 +827,22 @@ pub async fn gh_update_draft_item(
         None
     };
     let input = update_draft_input(&draft_id, &title, &body, assignee_ids.as_deref());
-    let value = request(&repo_path, &input, "the updated draft")
-        .await
-        .map_err(item_edits_scope_error)?;
+    let landed = LandedWrite::Saved("draft");
+    let value = write_request(&repo_path, &input, "the updated draft", landed).await?;
+    parse_updated_draft(&value)
+}
+
+/// The MCP draft edit: sends only the named title and/or body and never touches
+/// assignees. A call naming neither is refused before the network.
+pub(crate) async fn update_draft_fields(
+    repo_path: String,
+    draft_id: String,
+    title: Option<String>,
+    body: Option<String>,
+) -> AppResult<BoardItemContent> {
+    let input = update_draft_fields_input(&draft_id, title.as_deref(), body.as_deref())?;
+    let landed = LandedWrite::Saved("draft");
+    let value = write_request(&repo_path, &input, "the updated draft", landed).await?;
     parse_updated_draft(&value)
 }
 
@@ -754,9 +865,10 @@ pub async fn gh_convert_draft_item(
         &convert_mutation(),
         json!({"itemId": item_id, "repositoryId": repository_id}),
     );
-    let result = request(&repo_path, &input, "the converted draft").await;
+    let landed = LandedWrite::Changed;
+    let result = write_request(&repo_path, &input, "the converted draft", landed).await;
     invalidate_repo_meta_after(&format!("{owner}/{name}"), &result);
-    let value = result.map_err(item_edits_scope_error)?;
+    let value = result?;
     parse_converted(&value)
 }
 
@@ -766,14 +878,27 @@ pub async fn gh_archive_board_item(
     project_id: String,
     item_id: String,
 ) -> AppResult<()> {
+    let value = archive_request(&repo_path, &project_id, &item_id).await?;
+    require_payload(&value, ARCHIVE_POINTER, ARCHIVE_SURFACE)
+}
+
+/// The MCP archive: the same request, answered through `archive_answer` so an already
+/// archived card is an outcome, not an error. The app's command keeps its error.
+pub(crate) async fn archive_board_item(
+    repo_path: String,
+    project_id: String,
+    item_id: String,
+) -> AppResult<ArchiveAnswer> {
+    let value = archive_request(&repo_path, &project_id, &item_id).await?;
+    archive_answer(&value)
+}
+
+async fn archive_request(repo_path: &str, project_id: &str, item_id: &str) -> AppResult<Value> {
     let input = graphql_input(
         ARCHIVE_MUTATION,
         json!({"projectId": project_id, "itemId": item_id}),
     );
-    let value = request(&repo_path, &input, "the archived project item")
-        .await
-        .map_err(item_edits_scope_error)?;
-    require_payload(&value, ARCHIVE_POINTER, "the archived project item")
+    write_request(repo_path, &input, ARCHIVE_SURFACE, LandedWrite::Changed).await
 }
 
 /// Duplicate ids execute as separate aliases and retain separate outcomes in input order.
@@ -784,7 +909,8 @@ pub async fn gh_archive_board_items(
     item_ids: Vec<String>,
 ) -> AppResult<BulkItemOutcomes> {
     let outcomes = bulk_outcomes(&item_ids)?;
-    let documents = build_bulk_item_documents(&project_id, &item_ids, ARCHIVE_MUTATION, "/item/id")?;
+    let documents =
+        build_bulk_item_documents(&project_id, &item_ids, ARCHIVE_MUTATION, "/item/id")?;
     Ok(run_bulk_documents(&repo_path, outcomes, documents, map_bulk_item_error).await)
 }
 
@@ -798,9 +924,8 @@ pub async fn gh_unarchive_board_item(
         UNARCHIVE_MUTATION,
         json!({"projectId": project_id, "itemId": item_id}),
     );
-    let value = request(&repo_path, &input, "the unarchived project item")
-        .await
-        .map_err(item_edits_scope_error)?;
+    let landed = LandedWrite::Changed;
+    let value = write_request(&repo_path, &input, "the unarchived project item", landed).await?;
     require_payload(&value, UNARCHIVE_POINTER, "the unarchived project item")
 }
 
@@ -812,7 +937,8 @@ pub async fn gh_unarchive_board_items(
     item_ids: Vec<String>,
 ) -> AppResult<BulkItemOutcomes> {
     let outcomes = bulk_outcomes(&item_ids)?;
-    let documents = build_bulk_item_documents(&project_id, &item_ids, UNARCHIVE_MUTATION, "/item/id")?;
+    let documents =
+        build_bulk_item_documents(&project_id, &item_ids, UNARCHIVE_MUTATION, "/item/id")?;
     Ok(run_bulk_documents(&repo_path, outcomes, documents, map_bulk_item_error).await)
 }
 
@@ -826,9 +952,8 @@ pub async fn gh_remove_board_item(
         REMOVE_MUTATION,
         json!({"projectId": project_id, "itemId": item_id}),
     );
-    let value = request(&repo_path, &input, "the removed project item")
-        .await
-        .map_err(item_edits_scope_error)?;
+    let landed = LandedWrite::Changed;
+    let value = write_request(&repo_path, &input, "the removed project item", landed).await?;
     require_payload(&value, REMOVE_POINTER, "the removed project item")
 }
 
@@ -840,7 +965,8 @@ pub async fn gh_remove_board_items(
     item_ids: Vec<String>,
 ) -> AppResult<BulkItemOutcomes> {
     let outcomes = bulk_outcomes(&item_ids)?;
-    let documents = build_bulk_item_documents(&project_id, &item_ids, REMOVE_MUTATION, "/deletedItemId")?;
+    let documents =
+        build_bulk_item_documents(&project_id, &item_ids, REMOVE_MUTATION, "/deletedItemId")?;
     Ok(run_bulk_documents(&repo_path, outcomes, documents, map_bulk_item_error).await)
 }
 
@@ -852,9 +978,8 @@ pub async fn gh_set_item_position(
     after_id: Option<String>,
 ) -> AppResult<BoardOrder> {
     let input = position_input(&project_id, &item_id, after_id.as_deref());
-    let value = request(&repo_path, &input, "the board's new order")
-        .await
-        .map_err(item_edits_scope_error)?;
+    let landed = LandedWrite::Changed;
+    let value = write_request(&repo_path, &input, "the board's new order", landed).await?;
     parse_board_order(&value)
 }
 
@@ -876,14 +1001,14 @@ pub async fn gh_add_issue_to_projects(
     let value = request(&repo_path, &input, "the issue to add to projects").await?;
     let issue_id = response_id(&value, ISSUE_ID_POINTER, "the issue to add to projects")?;
     let document = build_edit_projects_mutation(&issue_id, &add_project_ids, &[])?;
-    request(
+    let reply = write_reply(
         &repo_path,
         &graphql_input(&document, json!({})),
-        "the added project memberships",
+        LandedWrite::Created("project item"),
     )
-    .await
-    .map_err(item_edits_scope_error)?;
-    Ok(())
+    .await?;
+    // Nothing is read from the reply: only one that isn't JSON leaves the add unproven.
+    created_from_reply(&reply, "project item", |_| Ok(()))
 }
 
 #[cfg(test)]
@@ -914,10 +1039,23 @@ mod tests {
             for (count, sizes) in [(1, vec![1]), (25, vec![25]), (26, vec![25, 1])] {
                 let ids: Vec<_> = (0..count).map(|n| format!("PVTI_{n}")).collect();
                 let docs = build_bulk_item_documents("PVT_p", &ids, mutation, "/item/id").unwrap();
-                assert_eq!(docs.iter().map(|doc| doc.item_indices.len()).collect::<Vec<_>>(), sizes);
-                assert_eq!(docs.iter().flat_map(|doc| doc.item_indices.iter().copied()).collect::<Vec<_>>(), (0..count).collect::<Vec<_>>());
+                assert_eq!(
+                    docs.iter()
+                        .map(|doc| doc.item_indices.len())
+                        .collect::<Vec<_>>(),
+                    sizes
+                );
+                assert_eq!(
+                    docs.iter()
+                        .flat_map(|doc| doc.item_indices.iter().copied())
+                        .collect::<Vec<_>>(),
+                    (0..count).collect::<Vec<_>>()
+                );
                 for doc in docs {
-                    assert_eq!(doc.args.last().unwrap().matches("(input:").count(), doc.item_indices.len());
+                    assert_eq!(
+                        doc.args.last().unwrap().matches("(input:").count(),
+                        doc.item_indices.len()
+                    );
                 }
             }
             assert!(build_bulk_item_documents("PVT_p", &[], mutation, "/item/id").is_err());
@@ -927,7 +1065,11 @@ mod tests {
     #[test]
     fn bulk_item_partial_errors_preserve_order_duplicates_and_wire_keys() {
         let ids = vec!["PVTI_z".into(), "PVTI_a".into(), "PVTI_z".into()];
-        for (mutation, pointer) in [(ARCHIVE_MUTATION, "/item/id"), (UNARCHIVE_MUTATION, "/item/id"), (REMOVE_MUTATION, "/deletedItemId")] {
+        for (mutation, pointer) in [
+            (ARCHIVE_MUTATION, "/item/id"),
+            (UNARCHIVE_MUTATION, "/item/id"),
+            (REMOVE_MUTATION, "/deletedItemId"),
+        ] {
             let docs = build_bulk_item_documents("PVT_p", &ids, mutation, pointer).unwrap();
             for path in [json!(["a1", "item"]), json!(["alias_1"])] {
                 let value = json!({"data":{
@@ -939,23 +1081,32 @@ mod tests {
                     stdout: serde_json::to_vec(&value).unwrap(),
                     stderr: "gh: forbidden".into(),
                     code: 1,
-                })).unwrap();
+                }))
+                .unwrap();
                 let mut outcomes = bulk_outcomes(&ids).unwrap();
                 apply_bulk_response(&mut outcomes, &docs[0], Ok(response), map_bulk_item_error);
-                assert_eq!(serde_json::to_value(outcomes).unwrap(), json!({"outcomes":[
-                    {"itemId":"PVTI_z","error":null},
-                    {"itemId":"PVTI_a","error":"forbidden"},
-                    {"itemId":"PVTI_z","error":null}
-                ]}));
+                assert_eq!(
+                    serde_json::to_value(outcomes).unwrap(),
+                    json!({"outcomes":[
+                        {"itemId":"PVTI_z","error":null},
+                        {"itemId":"PVTI_a","error":"forbidden"},
+                        {"itemId":"PVTI_z","error":null}
+                    ]})
+                );
             }
         }
     }
 
     #[test]
     fn bulk_item_ids_are_variables_for_all_legal_chars_and_hostile_text() {
-        for id in ["ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.=+/", "\"} mutation { hostile }", "@file"] {
+        for id in [
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.=+/",
+            "\"} mutation { hostile }",
+            "@file",
+        ] {
             let ids = vec![id.into(), id.into()];
-            let docs = build_bulk_item_documents(id, &ids, REMOVE_MUTATION, "/deletedItemId").unwrap();
+            let docs =
+                build_bulk_item_documents(id, &ids, REMOVE_MUTATION, "/deletedItemId").unwrap();
             assert_eq!(docs[0].item_indices, [0, 1]);
             for key in ["projectId", "itemId0", "itemId1"] {
                 assert!(docs[0].args.contains(&format!("{key}={id}")));
@@ -967,40 +1118,125 @@ mod tests {
     #[tokio::test]
     async fn bulk_item_transport_failure_marks_only_its_chunk_and_continues() {
         let ids: Vec<_> = (0..51).map(|n| format!("PVTI_{n}")).collect();
-        let docs = build_bulk_item_documents("PVT_p", &ids, REMOVE_MUTATION, "/deletedItemId").unwrap();
+        let docs =
+            build_bulk_item_documents("PVT_p", &ids, REMOVE_MUTATION, "/deletedItemId").unwrap();
         let mut calls = 0;
-        let outcomes = run_bulk_documents_with(bulk_outcomes(&ids).unwrap(), docs, map_bulk_item_error, |_, input| {
-            assert!(input.is_none());
-            let call = calls;
-            calls += 1;
-            std::future::ready(if call == 1 {
-                Err(AppError::Gh("gh: connection reset".into()))
-            } else {
-                let mut data = json!({});
-                for n in 0..if call == 0 { 25 } else { 1 } {
-                    data[format!("a{n}")] = json!({"deletedItemId":"PVTI_ok"});
-                }
-                Ok(GhOutput { stdout: serde_json::to_vec(&json!({"data":data})).unwrap(), stderr: String::new(), code: 0 })
-            })
-        }).await;
+        let outcomes = run_bulk_documents_with(
+            bulk_outcomes(&ids).unwrap(),
+            docs,
+            map_bulk_item_error,
+            |_, input| {
+                assert!(input.is_none());
+                let call = calls;
+                calls += 1;
+                std::future::ready(if call == 1 {
+                    Err(AppError::Gh("gh: connection reset".into()))
+                } else {
+                    let mut data = json!({});
+                    for n in 0..if call == 0 { 25 } else { 1 } {
+                        data[format!("a{n}")] = json!({"deletedItemId":"PVTI_ok"});
+                    }
+                    Ok(GhOutput {
+                        stdout: serde_json::to_vec(&json!({"data":data})).unwrap(),
+                        stderr: String::new(),
+                        code: 0,
+                    })
+                })
+            },
+        )
+        .await;
         assert_eq!(calls, 3);
         for (n, outcome) in outcomes.outcomes.iter().enumerate() {
             assert_eq!(outcome.item_id, ids[n]);
-            assert_eq!(outcome.error.as_deref(), (25..50).contains(&n).then_some("connection reset"));
+            assert_eq!(
+                outcome.error.as_deref(),
+                (25..50).contains(&n).then_some("connection reset")
+            );
+        }
+    }
+
+    /// A timed-out document is the generic hedge for each of its items, one item or several;
+    /// the document that answered first keeps its own outcomes.
+    #[tokio::test]
+    async fn a_timed_out_bulk_document_may_have_landed_for_its_items() {
+        let hedge = crate::forge::write_timed_out("GitHub", LandedWrite::Changed, 120).to_string();
+        assert_eq!(
+            bulk_response(Err(AppError::Timeout(120)))
+                .unwrap_err()
+                .to_string(),
+            hedge
+        );
+        for total in [26, 30] {
+            let ids: Vec<_> = (0..total).map(|n| format!("PVTI_{n}")).collect();
+            let docs = build_bulk_item_documents("PVT_p", &ids, REMOVE_MUTATION, "/deletedItemId")
+                .unwrap();
+            let mut calls = 0;
+            let outcomes = run_bulk_documents_with(
+                bulk_outcomes(&ids).unwrap(),
+                docs,
+                map_bulk_item_error,
+                |_, _| {
+                    let call = calls;
+                    calls += 1;
+                    std::future::ready(if call == 1 {
+                        Err(AppError::Timeout(120))
+                    } else {
+                        let mut data = json!({});
+                        for n in 0..25 {
+                            data[format!("a{n}")] = json!({"deletedItemId":"PVTI_ok"});
+                        }
+                        Ok(GhOutput {
+                            stdout: serde_json::to_vec(&json!({"data":data})).unwrap(),
+                            stderr: String::new(),
+                            code: 0,
+                        })
+                    })
+                },
+            )
+            .await;
+            assert_eq!(calls, 2);
+            for (n, outcome) in outcomes.outcomes.iter().enumerate() {
+                assert_eq!(
+                    outcome.error.as_deref(),
+                    (n >= 25).then_some(hedge.as_str()),
+                    "{total}: {n}"
+                );
+            }
         }
     }
 
     #[test]
     fn bulk_errors_fail_closed_on_missing_payloads_and_unscoped_errors() {
         let ids = vec!["PVTI_z".into(), "PVTI_a".into()];
-        let docs = build_bulk_item_documents("PVT_p", &ids, REMOVE_MUTATION, "/deletedItemId").unwrap();
-        for response in [json!({"data":{"a0":{"deletedItemId":""}}}), json!({"errors":[{"message":"denied"}]})] {
+        let docs =
+            build_bulk_item_documents("PVT_p", &ids, REMOVE_MUTATION, "/deletedItemId").unwrap();
+        for response in [
+            json!({"data":{"a0":{"deletedItemId":""}}}),
+            json!({"errors":[{"message":"denied"}]}),
+        ] {
             let mut outcomes = bulk_outcomes(&ids).unwrap();
             apply_bulk_response(&mut outcomes, &docs[0], Ok(response), map_bulk_item_error);
-            assert!(outcomes.outcomes.iter().all(|outcome| outcome.error.is_some()));
+            assert!(outcomes
+                .outcomes
+                .iter()
+                .all(|outcome| outcome.error.is_some()));
         }
-        assert_eq!(bulk_response(Ok(GhOutput { stdout: b"not json".to_vec(), stderr: "gh: offline".into(), code: 1 })).unwrap_err().to_string(), "gh: offline");
-        assert!(bulk_response(Ok(GhOutput { stdout: b"not json".to_vec(), stderr: String::new(), code: 0 })).is_err());
+        assert_eq!(
+            bulk_response(Ok(GhOutput {
+                stdout: b"not json".to_vec(),
+                stderr: "gh: offline".into(),
+                code: 1
+            }))
+            .unwrap_err()
+            .to_string(),
+            "gh: offline"
+        );
+        assert!(bulk_response(Ok(GhOutput {
+            stdout: b"not json".to_vec(),
+            stderr: String::new(),
+            code: 0
+        }))
+        .is_err());
     }
 
     #[test]
@@ -1013,18 +1249,35 @@ mod tests {
             aliases: vec![AliasPayload::at("/projectV2Item/id"); 2],
         };
         let mut outcomes = bulk_outcomes(&ids).unwrap();
-        apply_bulk_response(&mut outcomes, &document, Ok(json!({"errors":[
-            {"path":["a1"],"message":"first"},
-            {"path":["a0"],"message":"second"}
-        ]})), map_bulk_item_error);
+        apply_bulk_response(
+            &mut outcomes,
+            &document,
+            Ok(json!({"errors":[
+                {"path":["a1"],"message":"first"},
+                {"path":["a0"],"message":"second"}
+            ]})),
+            map_bulk_item_error,
+        );
         assert_eq!(outcomes.outcomes[0].error.as_deref(), Some("first"));
     }
 
     #[tokio::test]
     async fn empty_bulk_item_commands_reject_before_network() {
-        assert!(gh_archive_board_items("missing".into(), "PVT_p".into(), vec![]).await.is_err());
-        assert!(gh_unarchive_board_items("missing".into(), "PVT_p".into(), vec![]).await.is_err());
-        assert!(gh_remove_board_items("missing".into(), "PVT_p".into(), vec![]).await.is_err());
+        assert!(
+            gh_archive_board_items("missing".into(), "PVT_p".into(), vec![])
+                .await
+                .is_err()
+        );
+        assert!(
+            gh_unarchive_board_items("missing".into(), "PVT_p".into(), vec![])
+                .await
+                .is_err()
+        );
+        assert!(
+            gh_remove_board_items("missing".into(), "PVT_p".into(), vec![])
+                .await
+                .is_err()
+        );
     }
 
     fn issue(reason: Value) -> Value {
@@ -1065,7 +1318,15 @@ mod tests {
             let wire = serde_json::to_value(parse_updated_draft(&value).unwrap()).unwrap();
             assert_keys(
                 wire.clone(),
-                &["kind", "id", "title", "body", "assignees", "createdAt", "updatedAt"],
+                &[
+                    "kind",
+                    "id",
+                    "title",
+                    "body",
+                    "assignees",
+                    "createdAt",
+                    "updatedAt",
+                ],
             );
             assert_eq!(wire["kind"], "draft");
             assert_eq!(wire["id"], "DI_one");
@@ -1083,8 +1344,11 @@ mod tests {
                 Some(&ids),
             ))
             .unwrap();
-            assert_eq!(input["variables"], json!({"draftIssueId":"DI_one",
-                "title":wire["title"], "body":wire["body"], "assigneeIds":ids}));
+            assert_eq!(
+                input["variables"],
+                json!({"draftIssueId":"DI_one",
+                "title":wire["title"], "body":wire["body"], "assigneeIds":ids})
+            );
             let added = parse_board_item(board_item("DRAFT_ISSUE", content)).unwrap();
             assert_eq!(serde_json::to_value(added.content).unwrap(), wire);
         }
@@ -1110,12 +1374,96 @@ mod tests {
 
         let logins = Vec::new();
         assert!(assignee_lookup_input(&logins).unwrap().is_none());
-        let input: Value = serde_json::from_str(&update_draft_input(
-            "DI_one", "Title", "Body", Some(&[]),
-        ))
-        .unwrap();
+        let input: Value =
+            serde_json::from_str(&update_draft_input("DI_one", "Title", "Body", Some(&[])))
+                .unwrap();
         assert_eq!(input["variables"]["assigneeIds"], json!([]));
-        assert!(input["query"].as_str().unwrap().contains("assigneeIds:$assigneeIds"));
+        assert!(input["query"]
+            .as_str()
+            .unwrap()
+            .contains("assigneeIds:$assigneeIds"));
+    }
+
+    /// True when a draft-update input declares and sends exactly the draft id plus
+    /// `named`, and never assignees.
+    fn sends_only(input: &str, named: &[&str]) -> bool {
+        let payload: Value = serde_json::from_str(input).unwrap();
+        let document = payload["query"].as_str().unwrap();
+        let mut sent: Vec<&str> = payload["variables"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        sent.sort_unstable();
+        let mut expected: Vec<&str> = named.iter().copied().chain(["draftIssueId"]).collect();
+        expected.sort_unstable();
+        sent == expected
+            && ["title", "body", "assigneeIds"].iter().all(|name| {
+                document.contains(&format!("${name}:")) == named.contains(name)
+                    && document.contains(&format!("{name}:${name}")) == named.contains(name)
+            })
+    }
+
+    #[test]
+    fn draft_title_edit_sends_no_body() {
+        let input = update_draft_fields_input("DI_one", Some("New title"), None).unwrap();
+        assert!(sends_only(&input, &["title"]));
+        let payload: Value = serde_json::from_str(&input).unwrap();
+        assert_eq!(
+            payload["variables"],
+            json!({"draftIssueId":"DI_one", "title":"New title"}),
+        );
+        let document = payload["query"].as_str().unwrap();
+        assert_eq!(
+            document,
+            format!("mutation($draftIssueId:ID!,$title:String!){{ updateProjectV2DraftIssue(input:{{draftIssueId:$draftIssueId,title:$title}}){{ draftIssue{{ __typename {DRAFT_CONTENT_SELECTION} }} }} }}"),
+        );
+        assert_pointer(document, UPDATE_DRAFT_POINTER);
+        // Negative control: the app's builder always sends both, so it fails the check.
+        assert!(!sends_only(
+            &update_draft_input("DI_one", "New title", "Read body", None),
+            &["title"],
+        ));
+    }
+
+    #[test]
+    fn draft_body_edit_sends_no_title() {
+        for body in ["New body", ""] {
+            let input = update_draft_fields_input("DI_one", None, Some(body)).unwrap();
+            assert!(sends_only(&input, &["body"]), "{body:?}");
+            let payload: Value = serde_json::from_str(&input).unwrap();
+            assert_eq!(
+                payload["variables"],
+                json!({"draftIssueId":"DI_one", "body":body}),
+            );
+        }
+        let both = update_draft_fields_input("DI_one", Some("T"), Some("B")).unwrap();
+        assert!(sends_only(&both, &["title", "body"]));
+        assert!(!sends_only(
+            &update_draft_input("DI_one", "Read title", "New body", None),
+            &["body"],
+        ));
+        let hostile = "@file\n\"a&b\"\\path";
+        let payload: Value = serde_json::from_str(
+            &update_draft_fields_input("DI_one", Some(hostile), Some(hostile)).unwrap(),
+        )
+        .unwrap();
+        assert!(!payload["query"].as_str().unwrap().contains(hostile));
+        assert_eq!(payload["variables"]["title"], json!(hostile));
+        assert_eq!(payload["variables"]["body"], json!(hostile));
+    }
+
+    #[tokio::test]
+    async fn draft_field_edits_naming_neither_are_refused_before_the_network() {
+        assert!(matches!(
+            update_draft_fields_input("DI_one", None, None),
+            Err(AppError::InvalidArgument(_))
+        ));
+        let result = update_draft_fields("missing-repo".into(), "DI_one".into(), None, None).await;
+        assert!(matches!(result, Err(AppError::InvalidArgument(_))));
+        // Negative control: an empty body is a named field, so it builds a request.
+        assert!(update_draft_fields_input("DI_one", None, Some("")).is_ok());
     }
 
     #[test]
@@ -1129,7 +1477,10 @@ mod tests {
             document,
             "query($l0:String!,$l1:String!){ u0:user(login:$l0){id} u1:user(login:$l1){id}  }",
         );
-        assert_eq!(input["variables"], json!({"l0":"Octo-cat2", "l1":"alice_acme"}));
+        assert_eq!(
+            input["variables"],
+            json!({"l0":"Octo-cat2", "l1":"alice_acme"})
+        );
         for login in &logins {
             assert!(!document.contains(login));
             assert!(GRAPHQL_INPUT_ARGS.iter().all(|arg| !arg.contains(login)));
@@ -1139,13 +1490,14 @@ mod tests {
             ["api", "graphql", "--method", "POST", "--input", "-"],
         );
         let value = json!({"data":{"u0":{"id":"U_one"},"u1":{"id":"U_two"}}});
-        assert_eq!(parse_assignee_ids(&value, &logins).unwrap(), ["U_one", "U_two"]);
+        assert_eq!(
+            parse_assignee_ids(&value, &logins).unwrap(),
+            ["U_one", "U_two"]
+        );
         for user in [Value::Null, json!({}), json!({"id":" "})] {
-            let error = parse_assignee_ids(
-                &json!({"data":{"u0":{"id":"U_one"},"u1":user}}),
-                &logins,
-            )
-            .unwrap_err();
+            let error =
+                parse_assignee_ids(&json!({"data":{"u0":{"id":"U_one"},"u1":user}}), &logins)
+                    .unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "Couldn't read the draft assignees from GitHub.\ncould not resolve assignee 'alice_acme'",
@@ -1378,12 +1730,20 @@ mod tests {
         assert!(POSITION_MUTATION.contains("items(first:100)"));
         assert!(POSITION_MUTATION.contains("afterId:$afterId"));
         assert!(!POSITION_MUTATION.contains("orderBy"));
-        for doc in [convert_mutation().as_str(), ARCHIVE_MUTATION, REMOVE_MUTATION] {
+        for doc in [
+            convert_mutation().as_str(),
+            ARCHIVE_MUTATION,
+            REMOVE_MUTATION,
+        ] {
             assert!(doc.contains("itemId:$itemId"));
             assert!(!doc.contains("draftIssueId"));
         }
         assert!(!add_draft_mutation().contains("assigneeIds"));
-        for doc in [add_draft_mutation(), add_item_mutation(), convert_mutation()] {
+        for doc in [
+            add_draft_mutation(),
+            add_item_mutation(),
+            convert_mutation(),
+        ] {
             assert!(doc.contains(&board_item_selection(true)));
         }
         let update: Value =
@@ -1608,8 +1968,7 @@ mod tests {
                 "addProjectV2ItemById": {"item": node}
             }});
             let wire =
-                serde_json::to_value(response_item(&value, pointer, surface).unwrap())
-                    .unwrap();
+                serde_json::to_value(response_item(&value, pointer, surface).unwrap()).unwrap();
             assert_eq!(wire["itemId"], "PVTI_one");
             assert_eq!(wire["addedAt"], "2026-09-16T12:00:00Z");
             assert_eq!(wire["content"]["createdAt"], "2026-09-15T12:00:00Z");
@@ -1721,6 +2080,36 @@ mod tests {
         for pointer in [ARCHIVE_POINTER, UNARCHIVE_POINTER, REMOVE_POINTER] {
             assert!(require_payload(&value, pointer, "the project item").is_ok());
             assert!(require_payload(&Value::Null, pointer, "the project item").is_err());
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_null_archive_payload_reads_as_already_archived() {
+        let archived = json!({"data":{"archiveProjectV2Item":{"item":{"id":"PVTI_one"}}}});
+        assert_eq!(archive_answer(&archived).unwrap(), ArchiveAnswer::Archived);
+        let null = json!({"data":{"archiveProjectV2Item":null}});
+        assert_eq!(
+            archive_answer(&null).unwrap(),
+            ArchiveAnswer::AlreadyArchived
+        );
+        // The app's command still refuses the null answer, with its own message.
+        let app = require_payload(&null, ARCHIVE_POINTER, ARCHIVE_SURFACE).unwrap_err();
+        assert_eq!(
+            app.to_string(),
+            "Couldn't read the archived project item from GitHub.\n\
+             missing payload at /data/archiveProjectV2Item"
+        );
+        // Unreadable answers stay that same error.
+        for unreadable in [
+            json!({"data":{}}),
+            json!({"data":null}),
+            json!({}),
+            json!({"data":{"archiveProjectV2Item":"PVTI_one"}}),
+            json!({"data":{"archiveProjectV2Item":[]}}),
+            json!({"data":{"unarchiveProjectV2Item":null}}),
+        ] {
+            let err = archive_answer(&unreadable).unwrap_err();
+            assert_eq!(err.to_string(), app.to_string(), "{unreadable}");
         }
     }
 

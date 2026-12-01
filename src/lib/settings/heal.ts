@@ -8,6 +8,7 @@ import { REVIEW_EFFORTS } from "@/lib/ai/review-effort";
 import { REVIEW_TIMEOUTS } from "@/lib/ai/review-timeout";
 import type { AiSettings } from "@/lib/ai/types";
 import type { ThemeSetting } from "@/lib/theme";
+import { healZoom, ZOOM_DEFAULT } from "@/lib/zoom/steps";
 import type {
   AppSettings,
   ChannelPrefs,
@@ -120,6 +121,9 @@ export const DIFF_VIEW_MODES = ["unified", "split"] as const;
 /** The layouts offered in the Changes panel's view toggle. */
 export const CHANGES_VIEW_MODES = ["list", "tree"] as const;
 
+/** The commit orders offered by the Edit history dialog's header toggle. */
+export const EDIT_HISTORY_ORDERS = ["newest-first", "oldest-first"] as const;
+
 export const DEFAULT_SETTINGS: AppSettings = {
   ai: {
     provider: "anthropic",
@@ -193,8 +197,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   mcpServers: [],
   recentRepos: [],
   theme: "system",
+  zoom: ZOOM_DEFAULT,
   diffViewMode: "unified",
+  diffHideWhitespace: false,
   changesViewMode: "list",
+  editHistoryOrder: "newest-first",
   collapsedConversationSections: [],
   commentComposerCollapsed: false,
   diffFileListCollapsed: false,
@@ -420,15 +427,24 @@ function healEnumerated(settings: AppSettings): AppSettings {
       DEFAULT_SETTINGS.autoFetchInterval,
     ),
     theme: pick(settings.theme, THEMES, DEFAULT_SETTINGS.theme),
+    zoom: healZoom(settings.zoom),
     diffViewMode: pick(
       settings.diffViewMode,
       DIFF_VIEW_MODES,
       DEFAULT_SETTINGS.diffViewMode,
     ),
+    // Only a real `true` counts: a truthy junk value would silently turn
+    // staging off in the Changes diff.
+    diffHideWhitespace: settings.diffHideWhitespace === true,
     changesViewMode: pick(
       settings.changesViewMode,
       CHANGES_VIEW_MODES,
       DEFAULT_SETTINGS.changesViewMode,
+    ),
+    editHistoryOrder: pick(
+      settings.editHistoryOrder,
+      EDIT_HISTORY_ORDERS,
+      DEFAULT_SETTINGS.editHistoryOrder,
     ),
     // A corrupt container is passed through, never substituted: every writer in the
     // serialized RMW chain re-reads through loadSettings, so a stand-in [] would
@@ -494,6 +510,16 @@ export function healLoadedSettings(
 export interface SettingsSeedClient {
   setQueryData(queryKey: readonly unknown[], data: AppSettings): unknown;
   invalidateQueries(filters: { queryKey: readonly unknown[] }): Promise<void>;
+  getQueryCache(): {
+    find(filters: { queryKey: readonly unknown[]; exact: true }): unknown;
+    subscribe(
+      listener: (event: {
+        type: string;
+        query: unknown;
+        action?: { type: string; manual?: boolean };
+      }) => void,
+    ): () => void;
+  };
 }
 
 /** What a settings write's `onMutate` hands its `onSuccess`. */
@@ -506,30 +532,89 @@ export interface SettingsSeedContext {
  *  setBitbucketTokenExpiresAt, raw persistRepoOwners calls) don't stamp it and rely
  *  on their call sites' invalidate. */
 let started = 0;
+/** Writes started whose success or failure hasn't run yet. */
+const unsettled = new Set<number>();
+/** True while a superseded success's re-read is still owed. */
+let reconcileOwed = false;
+/** Bumped by each superseded success, so a re-read retires only the debts owed
+ *  when it started. */
+let owedGen = 0;
+
+/** Retires this write from {@link unsettled}; true when a newer write is still
+ *  unsettled. */
+function settleAndCheckNewer(ctx: SettingsSeedContext | undefined): boolean {
+  const seq = ctx?.seq ?? 0;
+  unsettled.delete(seq);
+  for (const s of unsettled) if (s > seq) return true;
+  return false;
+}
 
 /**
  * Every settings mutation's callbacks. `onMutate` stamps the write's start
- * synchronously; `onSuccess` seeds the cache with the write's committed (healed)
- * snapshot unless a newer settings write has started since, whose optimistic patch
- * or own seed must win. The invalidate follows in the same synchronous block: its
- * `cancelRefetch` drops an older in-flight read that would land pre-write data
- * over the seed, its refetch reconciles a skipped seed, and returning its promise
- * holds `mutateAsync` until that refetch settles.
+ * synchronously. A success superseded by a newer settings write never seeds and
+ * owes a re-read instead, since the unserialized read could land over a newer
+ * write's optimistic patch. Every settle, success or failure, pays an owed re-read
+ * (unreturned) once no write newer than itself is unsettled, and the debt stands
+ * until a re-read actually lands, so the next settle pays again. The latest write
+ * seeds its committed (healed) snapshot, then invalidates in the same synchronous
+ * block: `cancelRefetch` drops an older in-flight read that would land pre-write
+ * data over the seed, and returning its promise holds `mutateAsync` until that
+ * refetch settles.
  */
 export function settingsSeedCallbacks(
   client: SettingsSeedClient,
   key: readonly unknown[],
 ) {
+  const payOwedUnlessNewer = (newer: boolean) => {
+    if (!reconcileOwed || newer) return;
+    const cache = client.getQueryCache();
+    const query = cache.find({ queryKey: key, exact: true });
+    if (query === undefined) {
+      reconcileOwed = false;
+      return;
+    }
+    // Only a FETCHED success retires the debt: the invalidate resolves just
+    // the same when a cancel (a whitespace flip's) reverts the read to the old
+    // data or the read fails, and a patch's `manual` success is no read.
+    const paying = owedGen;
+    const stop = cache.subscribe((event) => {
+      if (event.query !== query || event.type !== "updated") return;
+      if (event.action?.type === "success" && !event.action.manual) {
+        if (owedGen === paying) reconcileOwed = false;
+        stop();
+      }
+    });
+    // Not returned: a failed write's rollback must not wait behind the read.
+    void client.invalidateQueries({ queryKey: key }).finally(stop);
+  };
   return {
-    onMutate: (): SettingsSeedContext => ({ seq: ++started }),
+    onMutate: (): SettingsSeedContext => {
+      const seq = ++started;
+      unsettled.add(seq);
+      return { seq };
+    },
     onSuccess: (
       committed: AppSettings | null,
       _variables: unknown,
       ctx: SettingsSeedContext | undefined,
     ) => {
-      if (committed && ctx?.seq === started)
-        client.setQueryData(key, committed);
+      const newer = settleAndCheckNewer(ctx);
+      if (ctx?.seq !== started) {
+        owedGen++;
+        reconcileOwed = true;
+        payOwedUnlessNewer(newer);
+        return;
+      }
+      reconcileOwed = false;
+      if (committed) client.setQueryData(key, committed);
       return client.invalidateQueries({ queryKey: key });
+    },
+    onError: (
+      _error: unknown,
+      _variables: unknown,
+      ctx: SettingsSeedContext | undefined,
+    ) => {
+      payOwedUnlessNewer(settleAndCheckNewer(ctx));
     },
   };
 }

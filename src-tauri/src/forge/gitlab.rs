@@ -23,18 +23,20 @@ use crate::forge::glab::{
 use crate::forge::model::{
     namespace_set, Capabilities, CompletedReviewerOut, ForgeForkActivity, ForgeForkEntry,
     ForgeForkResult, ForgeRepo, ForgeRepoList, ForgeSearchList, ForgeSearchRepo, ForgeStatus,
-    ForgeTimelineEventOut, ForgeUserRef, Implemented, Provider, RemoteListFilter,
+    ForgeTimelineEventOut, ForgeUserList, ForgeUserRef, Implemented, Provider, RemoteListFilter,
 };
 use crate::forge::my_work::{
     merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MyWorkPage, MY_WORK_LIMIT,
 };
+use crate::forge::pr_content::{head_proof_verdict, HeadProof};
 use crate::forge::session::{classify_glab_failure_for_host, mask_host_tokens, GlabFailure};
-use crate::forge::{
-    c_quote_label, c_quote_path, cap_readme, validate_owner, validate_repo_name, FORK_LIST_CAP,
-    FORK_POLL_ATTEMPTS, FORK_POLL_DELAY, README_CANDIDATES,
-};
 use crate::forge::Forge;
-use crate::github::actions::{CiRunPage, RunDetail, RunJob, WorkflowRun};
+use crate::forge::{
+    c_quote_label, c_quote_path, cap_readme, paren_parts, validate_owner, validate_repo_name,
+    IssueCloseOutcome, IssueReopenOutcome, LandedWrite, FORK_LIST_CAP, FORK_POLL_ATTEMPTS,
+    FORK_POLL_DELAY, README_CANDIDATES,
+};
+use crate::github::actions::{CiRunPage, RunDetail, RunFilters, RunJob, WorkflowRun};
 use crate::github::issue::{IssueDetails, IssueInfo, IssueReactions, Milestone, Reaction};
 use crate::github::pr::{
     comments_or_unknown, read_or_unknown, ApprovalState, CommitCommentOut, DraftCommentIn,
@@ -239,13 +241,12 @@ pub async fn list_repos() -> AppResult<ForgeRepoList> {
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let projects: Vec<GlabProject> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "your projects",
-                format!("could not parse your GitLab projects: {e}"),
-            )
-        })?;
+    let projects: Vec<GlabProject> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "your projects",
+            format!("could not parse your GitLab projects: {e}"),
+        )
+    })?;
     Ok(ForgeRepoList {
         // A GitLab username IS the personal namespace's full path. Groups you own are a
         // separate namespace and aren't resolved here, so Fork still shows on those.
@@ -261,7 +262,9 @@ pub async fn list_repos() -> AppResult<ForgeRepoList> {
 pub async fn owned_namespaces() -> AppResult<Vec<String>> {
     // A GitLab username IS the personal namespace's full path. Groups you own are a
     // separate namespace and aren't resolved here, so Fork still shows on those.
-    Ok(namespace_set([viewer_username(&account_hostname().await).await]))
+    Ok(namespace_set([
+        viewer_username(&account_hostname().await).await
+    ]))
 }
 
 // ── My work (cross-repo inbox) ────────────────────────────────────────────────
@@ -399,13 +402,12 @@ async fn my_work_leg(
     is_pull_request: bool,
 ) -> AppResult<MyWorkLeg> {
     let out = run_glab_api_for_host(hostname, &[endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let raw: Vec<serde_json::Value> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "your work items",
-                format!("could not parse your GitLab work items: {e}"),
-            )
-        })?;
+    let raw: Vec<serde_json::Value> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "your work items",
+            format!("could not parse your GitLab work items: {e}"),
+        )
+    })?;
     let capped = raw.len() >= GITLAB_MY_WORK_PER_PAGE;
     Ok(MyWorkLeg {
         items: raw
@@ -430,13 +432,12 @@ async fn my_work_for_host(hostname: &str) -> AppResult<Vec<MyWorkLeg>> {
     // their timeout — not the short probe timeout `viewer_username` uses, which
     // can afford to fail open.
     let out = run_glab_api_for_host(hostname, &["user"], GLAB_NETWORK_TIMEOUT).await?;
-    let user: GlabUser = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "your identity",
-                format!("could not read your GitLab identity: {e}"),
-            )
-        })?;
+    let user: GlabUser = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "your identity",
+            format!("could not read your GitLab identity: {e}"),
+        )
+    })?;
     // Fails this HOST rather than skipping it: the instance answered, so its items
     // are real and their loss must show up as `truncated`, not vanish silently.
     let reviewer = reviewer_filter(&user.username)?;
@@ -538,13 +539,12 @@ pub async fn pr_head_ref(repo_path: &str, number: u64) -> AppResult<PrHeadRef> {
     let path = project_path(repo_path).await?;
     let endpoint = format!("projects/{}/merge_requests/{number}", encode_project(&path));
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the merge request branch",
-                format!("could not parse the MR head branch: {e}"),
-            )
-        })?;
+    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the merge request branch",
+            format!("could not parse the MR head branch: {e}"),
+        )
+    })?;
     let source = value
         .get("source_project_id")
         .and_then(serde_json::Value::as_u64);
@@ -562,6 +562,116 @@ pub async fn pr_head_ref(repo_path: &str, number: u64) -> AppResult<PrHeadRef> {
             _ => String::new(),
         },
     })
+}
+
+/// The native checkout's fresh read of a merge request: its head branch and whether
+/// the source project is the target's. Fork-ness is proven from both project ids, and
+/// a fork's owner is its source project's full path (only a 404 there, or a source id
+/// GitLab nulled, reads ownerless).
+pub(crate) async fn mr_checkout_source(
+    repo_path: &str,
+    number: u64,
+) -> AppResult<crate::git::pr_checkout::PrCheckoutSource> {
+    let path = project_path(repo_path).await?;
+    let endpoint = format!("projects/{}/merge_requests/{number}", encode_project(&path));
+    let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
+    let (head, source, target) = mr_checkout_fields(&out.stdout_lossy())?;
+    let (fork, lookup) = mr_fork_routing(source, target);
+    let owner = match lookup {
+        Some(source) => {
+            let project = format!("projects/{source}");
+            let out =
+                run_glab_raw(Some(repo_path), &["api", &project], GLAB_NETWORK_TIMEOUT).await?;
+            source_project_owner(out.code, &out.stdout_lossy(), &out.stderr)?
+        }
+        None => None,
+    };
+    Ok(mr_checkout_source_from(head, fork, owner, number))
+}
+
+/// Whether the merge request crosses projects, and the source project whose path
+/// names its owner. GitLab nulls the source id when the fork is deleted: that is a
+/// cross-project MR with no owner to look up, its head ref still on the target.
+fn mr_fork_routing(source: Option<u64>, target: u64) -> (bool, Option<u64>) {
+    match source {
+        Some(s) if s == target => (false, None),
+        Some(s) => (true, Some(s)),
+        None => (true, None),
+    }
+}
+
+/// A GitLab source: the target project's merge-request head ref, from origin. Same-repo
+/// is proven by equal project ids, so it is exactly `!fork`.
+fn mr_checkout_source_from(
+    head: String,
+    fork: bool,
+    owner: Option<String>,
+    number: u64,
+) -> crate::git::pr_checkout::PrCheckoutSource {
+    use crate::git::pr_checkout::{FetchFrom, PrCheckoutSource, SourceRef};
+    PrCheckoutSource {
+        head,
+        fork,
+        same_repo: !fork,
+        owner,
+        from: FetchFrom::Remote("origin"),
+        source_ref: SourceRef::MergeRequestHead(number),
+    }
+}
+
+/// The checkout's fields of a merge request body: the trimmed head branch and the
+/// source and target project ids. Any of them missing or unreadable refuses, so
+/// fork-ness is never defaulted; only an explicit null source id reads as None.
+fn mr_checkout_fields(body: &str) -> AppResult<(String, Option<u64>, u64)> {
+    let what = "the merge request's branch";
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| gl_unreadable(what, format!("could not parse the merge request: {e}")))?;
+    let head = value
+        .get("source_branch")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| gl_unreadable(what, "the merge request has no source branch".into()))?;
+    let id = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| gl_unreadable(what, format!("the merge request has no {key}")))
+    };
+    let source = match value.get("source_project_id") {
+        Some(serde_json::Value::Null) => None,
+        _ => Some(id("source_project_id")?),
+    };
+    Ok((head.to_string(), source, id("target_project_id")?))
+}
+
+/// A fork's owner from its source project read: the project's full path, or None
+/// only when GitLab answered 404. Rate limits, auth and network failures stay errors.
+fn source_project_owner(code: i32, stdout: &str, stderr: &str) -> AppResult<Option<String>> {
+    let what = "the merge request's source project";
+    if code != 0 {
+        if glab_output_is_404(stderr, stdout) {
+            return Ok(None);
+        }
+        let detail = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        return Err(AppError::Glab(gl_error_message(
+            &format!("Couldn't read {what} from GitLab."),
+            mask_host_tokens(detail.trim()),
+        )));
+    }
+    let value: serde_json::Value = serde_json::from_str(stdout)
+        .map_err(|e| gl_unreadable(what, format!("could not parse the project: {e}")))?;
+    value
+        .get("path_with_namespace")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| Some(p.to_string()))
+        .ok_or_else(|| gl_unreadable(what, "the project has no path_with_namespace".into()))
 }
 
 /// The one-shot `git -c` credential entries that let a network op on a private
@@ -666,13 +776,15 @@ fn project_path_from_url(url: &str) -> AppResult<String> {
     })
 }
 
-/// Map GitLab's MR state onto the neutral `"OPEN"/"CLOSED"/"MERGED"` the frontend
-/// expects (it treats `locked` like closed).
+/// Map GitLab's MR state onto the neutral `"OPEN"/"CLOSED"/"MERGED"/"MERGING"`. Read by
+/// `from_glab_mr`'s rows (the list legs request opened/closed/merged, never locked), the
+/// MR detail read and `merge_state_from`; `locked` (a merge running) is never closed.
 fn map_mr_state(state: &str) -> String {
     match state {
         "opened" => "OPEN".to_string(),
         "merged" => "MERGED".to_string(),
-        "closed" | "locked" => "CLOSED".to_string(),
+        "closed" => "CLOSED".to_string(),
+        "locked" => "MERGING".to_string(),
         other => other.to_ascii_uppercase(),
     }
 }
@@ -687,6 +799,12 @@ where
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// A PR/MR's delete-source-branch flag, read from a field kept as raw JSON so a
+/// non-boolean value reads as unknown instead of failing the whole detail parse.
+pub(crate) fn delete_flag(raw: Option<&serde_json::Value>) -> Option<bool> {
+    raw.and_then(serde_json::Value::as_bool)
 }
 
 /// A GitLab user as embedded in MR/note payloads.
@@ -715,12 +833,15 @@ struct GlabMr {
     labels: Vec<String>,
     #[serde(default)]
     created_at: String,
-    /// The head/target projects. Differing ids mean a fork MR; `None` on either
-    /// side leaves `cross_repository` false rather than guessing.
+    /// The head/target projects, read through `mr_cross_repository`: differing ids,
+    /// or a nulled source beside a target, mean a fork MR.
     #[serde(default)]
     source_project_id: Option<u64>,
     #[serde(default)]
     target_project_id: Option<u64>,
+    /// The MR's head commit; "" when the payload omits it or sends null.
+    #[serde(default, deserialize_with = "null_to_default")]
+    sha: String,
 }
 
 fn from_glab_mr(m: GlabMr) -> PrInfo {
@@ -739,19 +860,14 @@ fn from_glab_mr(m: GlabMr) -> PrInfo {
             .map(|name| PrListLabel { name })
             .collect(),
         created_at: m.created_at,
-        // GitLab queries CI by MR iid (headPipeline), never by SHA — leave it empty.
-        head_sha: String::new(),
+        // Branch cleanup's merged-MR head hint; CI still queries by MR iid, never this.
+        head_sha: m.sha,
         // GitLab has no stack object; chains are inferred over a whole open list
         // (see `infer_mr_stacks`), which a single MR can't do. That inference is pure
         // over rows already in hand — it has no probe to fail, so never unknown.
         stack: None,
         stack_unknown: false,
-        // A fork MR lives in a different project; either id missing leaves this
-        // false rather than guessing a fork the resolve flow would then refuse.
-        cross_repository: match (m.source_project_id, m.target_project_id) {
-            (Some(src), Some(tgt)) => src != tgt,
-            _ => false,
-        },
+        cross_repository: mr_cross_repository(m.source_project_id, m.target_project_id),
     }
 }
 
@@ -866,21 +982,17 @@ fn apply_mr_stacks(prs: &mut [PrInfo]) {
     let rows: Vec<(u64, &str, &str)> = prs
         .iter()
         .filter(|p| !p.cross_repository)
-        .map(|p| {
-            (
-                p.number,
-                p.head_ref_name.as_str(),
-                p.base_ref_name.as_str(),
-            )
-        })
+        .map(|p| (p.number, p.head_ref_name.as_str(), p.base_ref_name.as_str()))
         .collect();
     let stacks = infer_mr_stacks(&rows);
     for pr in prs.iter_mut() {
-        pr.stack = stacks.get(&pr.number).map(|(id, position, size)| PrStackInfo {
-            id: id.clone(),
-            position: *position,
-            size: *size,
-        });
+        pr.stack = stacks
+            .get(&pr.number)
+            .map(|(id, position, size)| PrStackInfo {
+                id: id.clone(),
+                position: *position,
+                size: *size,
+            });
     }
 }
 
@@ -1682,7 +1794,7 @@ pub async fn list_prs_page(
 
 /// The PR-list state's GitLab server states. `locked` is never requested: GitLab's
 /// `state=closed` omits locked MRs, so a transiently locked MR (which
-/// [`map_mr_state`] renders as CLOSED) is absent from the unmerged list by design.
+/// [`map_mr_state`] renders as MERGING) is absent from the unmerged list by design.
 fn mr_list_states(state: &str) -> AppResult<&'static [&'static str]> {
     match state {
         "open" => Ok(&["opened"]),
@@ -1824,18 +1936,325 @@ pub async fn prs_for_branch(repo_path: &str, head: &str) -> AppResult<Vec<PrInfo
     }
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!(
-        "projects/{enc}/merge_requests?source_branch={}&state=opened&per_page=100",
+        "projects/{enc}/merge_requests?source_branch={}&state=opened&per_page={SOURCE_BRANCH_PAGE}",
         encode_query_value(head)
     );
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let mrs: Vec<GlabMr> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "merge requests",
-                format!("could not parse GitLab merge requests: {e}"),
-            )
-        })?;
+    let mrs: Vec<GlabMr> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "merge requests",
+            format!("could not parse GitLab merge requests: {e}"),
+        )
+    })?;
     Ok(mrs.into_iter().map(from_glab_mr).collect())
+}
+
+/// The fork fields of `projects/<origin>`: this project's id, and the parent embed GitLab
+/// sends for a fork (null otherwise), read loosely so its own shape is checked below.
+#[derive(Deserialize)]
+struct GlabForkIds {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    forked_from_project: Option<serde_json::Value>,
+    /// Sent only for a fork, which keeps it when the parent embed is withheld from an
+    /// account that can't read the parent. Only its presence is read, so any shape parses.
+    #[serde(default)]
+    mr_default_target_self: Option<serde_json::Value>,
+}
+
+/// An MR row of the parent-scope read, every field tolerant so one odd row is dropped
+/// alone; a row without an `iid` or a `source_project_id` can't be shown as this fork's.
+#[derive(Deserialize)]
+struct GlabParentMr {
+    #[serde(default)]
+    iid: Option<u64>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    web_url: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    title: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    draft: bool,
+    #[serde(default, deserialize_with = "null_to_default")]
+    source_branch: String,
+    #[serde(default)]
+    source_project_id: Option<u64>,
+}
+
+/// A fork's `(own id, parent id, parent full path)`: `Ok(None)` when origin is not a fork, an
+/// `Err` when this project's id or the parent's id or path is missing, or when a fork's
+/// parent embed is absent or null (a parent this account can't read). Pure.
+fn gl_fork_parent(project: &GlabForkIds) -> AppResult<Option<(u64, u64, String)>> {
+    let Some(parent) = project
+        .forked_from_project
+        .as_ref()
+        .filter(|v| !v.is_null())
+    else {
+        if project
+            .mr_default_target_self
+            .as_ref()
+            .is_some_and(|v| !v.is_null())
+        {
+            return Err(AppError::Glab(
+                "Couldn't read which project this fork was forked from.".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let parent_id = parent.get("id").and_then(serde_json::Value::as_u64);
+    let parent_path = parent
+        .get("path_with_namespace")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty());
+    match (project.id, parent_id, parent_path) {
+        (Some(own), Some(id), Some(path)) => Ok(Some((own, id, path.to_string()))),
+        _ => Err(AppError::Glab(
+            "Couldn't read which project this fork was forked from.".into(),
+        )),
+    }
+}
+
+/// Rows per page of the `source_branch` merge request reads.
+pub(crate) const SOURCE_BRANCH_PAGE: usize = 100;
+
+/// Open MRs in the project origin was forked from whose source branch is `head` on THIS
+/// fork. Not a fork: none.
+pub(crate) async fn parent_open_mrs(
+    repo_path: &str,
+    head: &str,
+) -> AppResult<crate::forge::ScopeRead> {
+    if head.is_empty() || head.starts_with('-') {
+        return Err(AppError::InvalidArgument(format!("invalid branch: {head}")));
+    }
+    let enc = encode_project(&project_path(repo_path).await?);
+    let out = run_glab(
+        Some(repo_path),
+        &["api", &format!("projects/{enc}")],
+        GLAB_NETWORK_TIMEOUT,
+    )
+    .await?;
+    let project: GlabForkIds = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the project",
+            format!("could not parse the GitLab project: {e}"),
+        )
+    })?;
+    let Some((own_id, parent_id, parent_path)) = gl_fork_parent(&project)? else {
+        return Ok(crate::forge::ScopeRead::default());
+    };
+    let endpoint = format!(
+        "projects/{parent_id}/merge_requests?source_branch={}&state=opened&per_page={SOURCE_BRANCH_PAGE}",
+        encode_query_value(head)
+    );
+    let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "merge requests",
+            format!("could not parse GitLab merge requests: {e}"),
+        )
+    })?;
+    Ok(parent_scope_read(rows, own_id, head, &parent_path))
+}
+
+/// The parent scope from the rows one read answered: incomplete when the RAW page filled
+/// or a row was dropped as unreadable. Pure.
+fn parent_scope_read(
+    rows: Vec<serde_json::Value>,
+    own_id: u64,
+    head: &str,
+    parent_path: &str,
+) -> crate::forge::ScopeRead {
+    let raw = rows.len();
+    let (kept, dropped) = fork_mr_rows(rows, own_id, head, parent_path);
+    crate::forge::ScopeRead::paged(kept, raw, SOURCE_BRANCH_PAGE).dropping(dropped, || {
+        gl_unreadable(
+            "merge requests",
+            format!("could not parse {dropped} of the GitLab merge request rows"),
+        )
+    })
+}
+
+/// The parent scope's rows: headed on `head` and sourced from the fork whose project id is
+/// `own_id`, so another fork's same-named branch never counts. Also returns how many rows
+/// wouldn't parse, carried no `source_project_id` key, or were this fork's without an
+/// `iid` or a source branch. A null `source_project_id` is skipped uncounted: a deleted
+/// source project's. Pure.
+fn fork_mr_rows(
+    rows: Vec<serde_json::Value>,
+    own_id: u64,
+    head: &str,
+    parent_path: &str,
+) -> (Vec<crate::forge::RemoteBranchPull>, usize) {
+    let mut dropped = 0;
+    let mut kept = Vec::new();
+    for row in rows {
+        if row.get("source_project_id").is_none() {
+            dropped += 1;
+            continue;
+        }
+        let Ok(m) = serde_json::from_value::<GlabParentMr>(row) else {
+            dropped += 1;
+            continue;
+        };
+        if m.source_project_id != Some(own_id) {
+            continue;
+        }
+        if m.source_branch.is_empty() {
+            dropped += 1;
+            continue;
+        }
+        if m.source_branch != head {
+            continue;
+        }
+        let Some(number) = m.iid else {
+            dropped += 1;
+            continue;
+        };
+        kept.push(crate::forge::RemoteBranchPull {
+            number,
+            title: m.title,
+            url: m.web_url,
+            is_draft: m.draft,
+            scope: crate::forge::PullScope::Parent,
+            repo: parent_path.to_string(),
+        });
+    }
+    (kept, dropped)
+}
+
+#[cfg(test)]
+mod remote_branch_pull_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parent_of(body: serde_json::Value) -> AppResult<Option<(u64, u64, String)>> {
+        gl_fork_parent(&serde_json::from_value(body).unwrap())
+    }
+
+    /// Not a fork is none; a fork missing its own id, the parent's id or the parent's path
+    /// is an `Err`, so the scope reads unchecked, never empty.
+    #[test]
+    fn gl_fork_parent_is_unknown_without_ids() {
+        assert_eq!(
+            parent_of(
+                json!({"id": 7, "forked_from_project": {"id": 3, "path_with_namespace": "up/proj"}})
+            )
+            .unwrap(),
+            Some((7, 3, "up/proj".to_string()))
+        );
+        assert_eq!(parent_of(json!({"id": 7})).unwrap(), None);
+        assert_eq!(
+            parent_of(json!({"id": 7, "forked_from_project": null})).unwrap(),
+            None
+        );
+        for body in [
+            json!({"id": 7, "forked_from_project": {"path_with_namespace": "up/proj"}}),
+            json!({"id": 7, "forked_from_project": {"id": "3", "path_with_namespace": "up/proj"}}),
+            json!({"id": 7, "forked_from_project": {"id": 3}}),
+            json!({"id": 7, "forked_from_project": {"id": 3, "path_with_namespace": ""}}),
+            json!({"forked_from_project": {"id": 3, "path_with_namespace": "up/proj"}}),
+            json!({"id": 7, "forked_from_project": {}}),
+        ] {
+            assert!(
+                matches!(parent_of(body.clone()), Err(AppError::Glab(_))),
+                "{body}"
+            );
+        }
+    }
+
+    /// GitLab withholds the parent embed from an account that can't read the parent but
+    /// still sends the fork-only `mr_default_target_self`, so that shape is unknown, never
+    /// "not a fork"; with neither key the project is not a fork.
+    #[test]
+    fn a_fork_with_an_unreadable_parent_is_unknown() {
+        for body in [
+            json!({"id": 7, "mr_default_target_self": false}),
+            json!({"id": 7, "mr_default_target_self": true, "forked_from_project": null}),
+            json!({"id": 7, "mr_default_target_self": "false"}),
+            json!({"id": 7, "mr_default_target_self": 0}),
+        ] {
+            assert!(
+                matches!(parent_of(body.clone()), Err(AppError::Glab(_))),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            parent_of(json!({"id": 7, "mr_default_target_self": false,
+                "forked_from_project": {"id": 3, "path_with_namespace": "up/proj"}}))
+            .unwrap(),
+            Some((7, 3, "up/proj".to_string()))
+        );
+        assert_eq!(parent_of(json!({"id": 7})).unwrap(), None);
+        assert_eq!(
+            parent_of(json!({"id": 7, "mr_default_target_self": null})).unwrap(),
+            None
+        );
+    }
+
+    /// The parent scope keeps only this fork's rows on the branch; another fork's
+    /// same-named branch, another branch and a row without a source project are skipped,
+    /// and a row that won't parse, or is this fork's without an `iid` or a source branch,
+    /// is counted.
+    #[test]
+    fn fork_mr_rows_keep_only_this_forks_rows() {
+        let row = |iid: u64, source: serde_json::Value, branch: &str| {
+            json!({"iid": iid, "web_url": format!("https://gitlab.com/up/proj/-/merge_requests/{iid}"),
+                "title": format!("t{iid}"), "draft": iid == 2, "source_branch": branch,
+                "source_project_id": source})
+        };
+        let rows = vec![
+            row(1, json!(7), "feat"),
+            row(2, json!(7), "feat"),
+            row(3, json!(8), "feat"),
+            row(4, json!(7), "other"),
+            row(5, json!(null), "feat"),
+            json!({"web_url": "x", "source_branch": "feat", "source_project_id": 7}),
+            json!({"iid": "6", "source_branch": "feat", "source_project_id": 7}),
+            json!("not a row"),
+            row(7, json!(7), ""),
+            json!({"iid": 8, "source_branch": null, "source_project_id": 7}),
+            json!({"iid": 9, "source_project_id": 7}),
+            json!({"iid": 10, "source_project_id": 8}),
+            row(11, json!(null), ""),
+            json!({"iid": 12, "web_url": "x", "source_branch": "feat"}),
+        ];
+        let (kept, dropped) = fork_mr_rows(rows, 7, "feat", "up/proj");
+        let numbers: Vec<u64> = kept.iter().map(|r| r.number).collect();
+        assert_eq!(numbers, [1, 2]);
+        // No iid, an unparsable iid, not a row, three of this fork's without a branch, and
+        // a row with no `source_project_id` key (a null one is a deleted source: skipped).
+        assert_eq!(dropped, 7);
+        let (_, clean) = fork_mr_rows(vec![row(1, json!(7), "feat")], 7, "feat", "up/proj");
+        assert_eq!(clean, 0);
+        assert!(kept
+            .iter()
+            .all(|r| r.scope == crate::forge::PullScope::Parent && r.repo == "up/proj"));
+        assert!(!kept[0].is_draft && kept[1].is_draft);
+        assert_eq!(kept[0].url, "https://gitlab.com/up/proj/-/merge_requests/1");
+    }
+
+    /// A full page of other forks' rows keeps no item and leaves the scope incomplete: the
+    /// page is judged on the raw rows.
+    #[test]
+    fn a_full_parent_page_of_other_forks_is_incomplete() {
+        let rows = |n: usize| -> Vec<serde_json::Value> {
+            (1..=n as u64)
+                .map(|iid| json!({"iid": iid, "source_branch": "feat", "source_project_id": 8}))
+                .collect()
+        };
+        let read = parent_scope_read(rows(SOURCE_BRANCH_PAGE), 7, "feat", "up/proj");
+        assert!(read.rows.is_empty());
+        assert!(
+            matches!(&read.incomplete, Some(AppError::Command(m))
+                if m == "GitDesktop read only the first 100 matches."),
+            "{:?}",
+            read.incomplete
+        );
+        let short = parent_scope_read(rows(SOURCE_BRANCH_PAGE - 1), 7, "feat", "up/proj");
+        assert!(short.incomplete.is_none());
+        let unreadable = parent_scope_read(vec![json!(42)], 7, "feat", "up/proj");
+        assert!(matches!(unreadable.incomplete, Some(AppError::Glab(_))));
+    }
 }
 
 /// Map a GitLab GraphQL `PipelineStatusEnum` (the MR head pipeline's status) onto the
@@ -2048,13 +2467,12 @@ pub async fn poll_prs(repo_path: &str) -> AppResult<Vec<PrPollInfo>> {
     let endpoint =
         format!("projects/{enc}/merge_requests?state=all&order_by=updated_at&per_page=20");
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let mrs: Vec<GlabPollMr> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the merge request status",
-                format!("could not parse the GitLab MR poll: {e}"),
-            )
-        })?;
+    let mrs: Vec<GlabPollMr> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the merge request status",
+            format!("could not parse the GitLab MR poll: {e}"),
+        )
+    })?;
     Ok(mrs.into_iter().map(from_glab_poll_mr).collect())
 }
 
@@ -2099,6 +2517,9 @@ struct GlabMrChanges {
     title: String,
     #[serde(default)]
     description: Option<String>,
+    /// Empty when absent or not a string, so a head contradiction in `diff_refs`
+    /// still reads beside an unreadable branch.
+    #[serde(default, deserialize_with = "tolerant_string")]
     target_branch: String,
     source_branch: String,
     #[serde(default)]
@@ -2116,6 +2537,10 @@ struct GlabMrChanges {
     labels: Vec<String>,
     #[serde(default, deserialize_with = "null_to_default")]
     changes: Vec<GlabChange>,
+    /// The commits this payload's diff was computed between. Unreadable refs read
+    /// as absent, so they never fail the diff or the view that parse this payload.
+    #[serde(default, deserialize_with = "tolerant_diff_refs")]
+    diff_refs: Option<GlabDiffRefs>,
     #[serde(default, deserialize_with = "null_to_default")]
     overflow: bool,
     /// The head commit's pipeline (`null` when the MR has no CI). Its jobs become the
@@ -2130,8 +2555,8 @@ struct GlabMrChanges {
     detailed_merge_status: String,
     #[serde(default, deserialize_with = "null_to_default")]
     merge_error: Option<String>,
-    /// The head/target projects. Differing ids mean a fork MR; `None` on either
-    /// side leaves `cross_repository` false rather than guessing.
+    /// The head/target projects, read through `mr_cross_repository`: differing ids,
+    /// or a nulled source beside a target, mean a fork MR.
     #[serde(default, deserialize_with = "null_to_default")]
     source_project_id: Option<u64>,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -2139,6 +2564,10 @@ struct GlabMrChanges {
     /// The MR's conversation is locked (only project members may comment).
     #[serde(default, deserialize_with = "null_to_default")]
     discussion_locked: bool,
+    /// The MR's own "Delete source branch" choice (`should_remove_source_branch` stays
+    /// null until a merge, so it can't stand in). Raw JSON, read through `delete_flag`.
+    #[serde(default)]
+    force_remove_source_branch: Option<serde_json::Value>,
 }
 
 /// The MR's head pipeline and its owning project, which can differ from the target.
@@ -2149,10 +2578,23 @@ struct GlabHeadPipeline {
     project_id: Option<u64>,
 }
 
+/// An MR's fork verdict, shared by list rows and details. A null source id beside a
+/// target is a deleted fork, which the checkout runs ownerless: read as same-repo, the
+/// frontend would claim a same-named local branch the backend's namesake refusals
+/// refuse. No target id: false.
+fn mr_cross_repository(source: Option<u64>, target: Option<u64>) -> bool {
+    match (source, target) {
+        (Some(src), Some(tgt)) => src != tgt,
+        (None, Some(_)) => true,
+        (_, None) => false,
+    }
+}
+
 impl GlabHeadPipeline {
     /// The owner when it differs from the MR target; either id unknown keeps the target route.
     fn cross_project_id(&self, target_project_id: Option<u64>) -> Option<u64> {
-        self.project_id.filter(|id| target_project_id.is_some_and(|target| target != *id))
+        self.project_id
+            .filter(|id| target_project_id.is_some_and(|target| target != *id))
     }
 }
 
@@ -2461,6 +2903,25 @@ async fn project_label_colors(repo_path: &str, enc: &str) -> HashMap<String, Str
     .unwrap_or_default()
 }
 
+/// The merge request view's payload, refused when it names no target branch: the
+/// merge dialog and the merge read their destination from it, where the diff proof
+/// alone tolerates an unreadable one.
+fn mr_view_changes(stdout: &str) -> AppResult<GlabMrChanges> {
+    let mr: GlabMrChanges = serde_json::from_str(stdout).map_err(|e| {
+        gl_unreadable(
+            "the merge request",
+            format!("could not parse GitLab merge request: {e}"),
+        )
+    })?;
+    if mr.target_branch.is_empty() {
+        return Err(gl_unreadable(
+            "the merge request",
+            "GitLab named no target branch for it".to_string(),
+        ));
+    }
+    Ok(mr)
+}
+
 /// Full read view of one merge request — core fields + files, commits, comments, and
 /// the head pipeline's CI checks, mapped onto `PrDetails`. Reviews stay empty (a
 /// GitLab approval carries no reviewable body — approvals surface via the timeline
@@ -2489,13 +2950,7 @@ pub async fn view_pr(repo_path: &str, number: u64) -> AppResult<PrDetails> {
     );
     let out = out?;
     let (stack, stack_members) = mr_stack_from_rows(&open_prs, number);
-    let mr: GlabMrChanges = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the merge request",
-                format!("could not parse GitLab merge request: {e}"),
-            )
-        })?;
+    let mr = mr_view_changes(&out.stdout_lossy())?;
 
     let mut additions = 0;
     let mut deletions = 0;
@@ -2518,8 +2973,7 @@ pub async fn view_pr(repo_path: &str, number: u64) -> AppResult<PrDetails> {
         })
         .collect();
 
-    // GitLab returns newest-first; reverse to the neutral model's oldest-first order.
-    let (mut commits, commits_unknown, commits_truncated) = read_or_unknown(
+    let (commits, commits_unknown, commits_truncated) = read_or_unknown(
         run_glab(
             Some(repo_path),
             &[
@@ -2531,12 +2985,12 @@ pub async fn view_pr(repo_path: &str, number: u64) -> AppResult<PrDetails> {
         .await
         .and_then(|o| mr_commits_from(&o.stdout_lossy())),
     );
-    commits.reverse();
-    let head_sha = if mr.sha.is_empty() {
-        commits.last().map(|c| c.oid.clone()).filter(|oid| !oid.is_empty())
-    } else {
-        Some(mr.sha)
-    };
+    let (commits, head_sha) = mr_commits_and_head(mr.sha, commits);
+    let base_sha = mr
+        .diff_refs
+        .as_ref()
+        .map(|refs| refs.base_sha.clone())
+        .filter(|sha| crate::forge::pr_content::is_full_sha(sha));
 
     // Resolve the signed-in user once, tolerantly — a failure just hides every
     // comment's edit/delete (drives `viewer_did_author`), it must not fail the view.
@@ -2645,6 +3099,7 @@ pub async fn view_pr(repo_path: &str, number: u64) -> AppResult<PrDetails> {
         base_ref_name: mr.target_branch,
         head_ref_name: mr.source_branch,
         head_sha,
+        base_sha,
         additions,
         deletions,
         url: mr.web_url,
@@ -2708,15 +3163,13 @@ pub async fn view_pr(repo_path: &str, number: u64) -> AppResult<PrDetails> {
             &mr.detailed_merge_status,
             mr.merge_error.as_deref(),
         ),
-        // A fork MR lives in a different project; either id missing leaves this
-        // false rather than guessing a fork the resolve flow would then refuse.
-        cross_repository: match (mr.source_project_id, mr.target_project_id) {
-            (Some(src), Some(tgt)) => src != tgt,
-            _ => false,
-        },
+        cross_repository: mr_cross_repository(mr.source_project_id, mr.target_project_id),
         // GitHub's "allow edits by maintainers" has no GitLab equivalent — unknown,
         // not denied.
         maintainer_can_modify: None,
+        // The MR payload names only the source project id; resolving its owner
+        // would cost an extra call per detail read, so it stays unknown.
+        head_repository_owner: None,
         locked: mr.discussion_locked,
         // The lock is a field of the core read, so it is never unknown, and GitLab
         // has no lock reason.
@@ -2725,6 +3178,7 @@ pub async fn view_pr(repo_path: &str, number: u64) -> AppResult<PrDetails> {
         viewer_can_comment,
         // GitLab has no separate emoji permission; a lock blocks both for non-members.
         viewer_can_react: viewer_can_comment,
+        delete_source_branch: delete_flag(mr.force_remove_source_branch.as_ref()),
     })
 }
 
@@ -2754,6 +3208,25 @@ fn mr_create_note_from(body: &str) -> Option<bool> {
         .ok()?
         .pointer("/data/project/mergeRequest/userPermissions/createNote")
         .and_then(serde_json::Value::as_bool)
+}
+
+/// GitLab lists commits newest-first: reversed to the neutral model's oldest-first
+/// order, with the head `sha` names, else the newest listed commit, which a capped
+/// first page still holds.
+fn mr_commits_and_head(
+    sha: String,
+    mut commits: Vec<PrCommitOut>,
+) -> (Vec<PrCommitOut>, Option<String>) {
+    commits.reverse();
+    let head_sha = if sha.is_empty() {
+        commits
+            .last()
+            .map(|c| c.oid.clone())
+            .filter(|oid| !oid.is_empty())
+    } else {
+        Some(sha)
+    };
+    (commits, head_sha)
 }
 
 /// A full single page heuristically signals incomplete commits; exact-cap totals
@@ -3132,7 +3605,7 @@ fn map_issue_system_note(
                 reason: String::new(),
                 actor,
                 date,
-            })
+            });
         }
         "unlocked the discussion in this issue" | "unlocked this issue" => {
             return Some(ForgeTimelineEventOut::Locked {
@@ -3366,6 +3839,53 @@ fn gl_range_from_changes(
 /// The unified diff for one merge request, rebuilt from `/changes` into the same
 /// `git`-style format `gh pr diff` produces so the frontend diff viewer parses it.
 pub async fn diff_pr(repo_path: &str, number: u64) -> AppResult<String> {
+    let mr = mr_changes(repo_path, number).await?;
+    Ok(changes_diff(&mr))
+}
+
+/// `diff_pr`'s text plus whether the same payload's diff refs prove it is the diff of
+/// `head` against the caller's base (`base_ref`, and `base_sha` when it names one).
+pub async fn diff_pr_at(
+    repo_path: &str,
+    number: u64,
+    head: &str,
+    base_ref: &str,
+    base_sha: Option<&str>,
+) -> AppResult<(String, HeadProof)> {
+    let stdout = mr_changes_stdout(repo_path, number).await?;
+    changes_payload_at(&stdout, head, base_ref, base_sha)
+}
+
+/// A `/changes` payload judged before its typed decode, so a readable contradiction
+/// answers moved even beside a field the decode refuses; only then is the text decoded.
+fn changes_payload_at(
+    stdout: &str,
+    head: &str,
+    base_ref: &str,
+    base_sha: Option<&str>,
+) -> AppResult<(String, HeadProof)> {
+    let value: serde_json::Value = serde_json::from_str(stdout).map_err(changes_unreadable)?;
+    let proof = gl_diff_proof(&value, head, base_ref, base_sha);
+    if proof == HeadProof::Moved {
+        return Ok((String::new(), proof));
+    }
+    let mr: GlabMrChanges = serde_json::from_value(value).map_err(changes_unreadable)?;
+    Ok((changes_diff(&mr), proof))
+}
+
+async fn mr_changes(repo_path: &str, number: u64) -> AppResult<GlabMrChanges> {
+    let stdout = mr_changes_stdout(repo_path, number).await?;
+    serde_json::from_str(&stdout).map_err(changes_unreadable)
+}
+
+fn changes_unreadable(e: serde_json::Error) -> AppError {
+    gl_unreadable(
+        "merge request changes",
+        format!("could not parse GitLab merge request changes: {e}"),
+    )
+}
+
+async fn mr_changes_stdout(repo_path: &str, number: u64) -> AppResult<String> {
     let enc = encode_project(&project_path(repo_path).await?);
     let out = run_glab(
         Some(repo_path),
@@ -3376,12 +3896,10 @@ pub async fn diff_pr(repo_path: &str, number: u64) -> AppResult<String> {
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let mr: GlabMrChanges = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
-        gl_unreadable(
-            "merge request changes",
-            format!("could not parse GitLab merge request changes: {e}"),
-        )
-    })?;
+    Ok(out.stdout_lossy())
+}
+
+fn changes_diff(mr: &GlabMrChanges) -> String {
     let mut diff = String::new();
     for c in &mr.changes {
         diff.push_str(&reconstruct_file_diff(c));
@@ -3389,7 +3907,76 @@ pub async fn diff_pr(repo_path: &str, number: u64) -> AppResult<String> {
     // Cap to match the GitHub path (`gh_pr_diff`), so a pathologically large MR
     // can't blow up the diff viewer.
     let (text, _) = crate::git::diff::truncate_at_char_boundary(diff, 2_000_000);
-    Ok(text)
+    text
+}
+
+/// Each head or base field a merge request payload (`/changes` or the plain GET) carries,
+/// read on its own from the raw JSON: Some(moved) from readable evidence, None when it is
+/// missing or malformed. Shas compare case-insensitively; with no caller base sha the
+/// base axis has nothing to compare and reads Some(false).
+struct GlProofAxes {
+    top_sha: Option<bool>,
+    refs_head: Option<bool>,
+    target: Option<bool>,
+    refs_base: Option<bool>,
+}
+
+fn gl_proof_axes(
+    mr: &serde_json::Value,
+    head: &str,
+    base_ref: &str,
+    base_sha: Option<&str>,
+) -> GlProofAxes {
+    use crate::forge::pr_content::sha_at;
+    let moved_from =
+        |pointer: &str, want: &str| sha_at(mr, pointer).map(|sha| !sha.eq_ignore_ascii_case(want));
+    GlProofAxes {
+        top_sha: moved_from("/sha", head),
+        refs_head: moved_from("/diff_refs/head_sha", head),
+        target: mr
+            .pointer("/target_branch")
+            .and_then(serde_json::Value::as_str)
+            .filter(|branch| !branch.is_empty())
+            .map(|branch| branch != base_ref),
+        refs_base: base_sha.map_or(Some(false), |sha| moved_from("/diff_refs/base_sha", sha)),
+    }
+}
+
+/// The `/changes` payload carries its own text's identity: proven needs the refs' head,
+/// the target branch and (when the caller names one) the refs' base; the top-level `sha`
+/// (the head `view_pr` publishes) can only contradict.
+fn gl_diff_proof(
+    mr: &serde_json::Value,
+    head: &str,
+    base_ref: &str,
+    base_sha: Option<&str>,
+) -> HeadProof {
+    let axes = gl_proof_axes(mr, head, base_ref, base_sha);
+    head_proof_verdict(
+        &[axes.refs_head, axes.target, axes.refs_base],
+        &[axes.top_sha],
+    )
+}
+
+/// A separate merge request read, judged after a `/changes` text its own refs could not
+/// tie: a later payload can't vouch for an earlier text, so every axis only contradicts
+/// and the answer is moved or unproven, never proven. The hold ends on a `/changes` read
+/// whose own refs prove.
+pub(crate) fn gl_head_read_proof(
+    mr: &AppResult<serde_json::Value>,
+    head: &str,
+    base_ref: &str,
+    base_sha: Option<&str>,
+) -> HeadProof {
+    let Ok(mr) = mr else {
+        return HeadProof::Unproven;
+    };
+    let axes = gl_proof_axes(mr, head, base_ref, base_sha);
+    let readable = [axes.top_sha, axes.refs_head, axes.target, axes.refs_base];
+    match head_proof_verdict(&[], &readable) {
+        HeadProof::Proven => HeadProof::Unproven,
+        verdict => verdict,
+    }
 }
 
 /// Validate a commit sha before it's interpolated into an API path — a hex value
@@ -3419,13 +4006,12 @@ pub async fn commit_diff(repo_path: &str, sha: &str) -> AppResult<String> {
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let changes: Vec<GlabChange> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the commit diff",
-                format!("could not parse GitLab commit diff: {e}"),
-            )
-        })?;
+    let changes: Vec<GlabChange> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the commit diff",
+            format!("could not parse GitLab commit diff: {e}"),
+        )
+    })?;
     let mut diff = String::new();
     for c in &changes {
         diff.push_str(&reconstruct_file_diff(c));
@@ -3439,8 +4025,8 @@ pub async fn commit_diff(repo_path: &str, sha: &str) -> AppResult<String> {
 // GitLab has no first-class "commit comment" — a comment on a commit is a note in a
 // commit DISCUSSION (`…/repository/commits/{sha}/discussions`), so the neutral
 // comment id is the COMPOSITE `"{discussion_id}:{note_id}"` that edit/delete parse
-// apart. A whole-commit comment posts a flat `-f body`; an anchored one needs the
-// nested `position` JSON via `--input -` (flat `-f position[x]=y` is SILENTLY
+// apart. A whole-commit comment posts a JSON body through `glab_write_fields`; an
+// anchored one needs the nested `position` JSON via `--input -` (flat `-f position[x]=y` is SILENTLY
 // ignored by GitLab).
 
 /// A note inside a commit discussion (the fields we map). `position` (present only
@@ -3594,13 +4180,12 @@ async fn commit_parent_sha(repo_path: &str, enc: &str, sha: &str) -> AppResult<S
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let c: GlabCommitParents = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the commit",
-                format!("could not parse the GitLab commit: {e}"),
-            )
-        })?;
+    let c: GlabCommitParents = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the commit",
+            format!("could not parse the GitLab commit: {e}"),
+        )
+    })?;
     c.parent_ids.into_iter().next().ok_or_else(|| {
         AppError::InvalidArgument(
             "can't anchor a comment on this commit — it has no parent commit to diff against."
@@ -3609,8 +4194,9 @@ async fn commit_parent_sha(repo_path: &str, enc: &str, sha: &str) -> AppResult<S
     })
 }
 
-/// Post a comment on a commit. Whole-commit (`path`/`line` both None) posts a flat
-/// `-f body`; an anchored one posts the nested `position` JSON via `--input -`.
+/// Post a comment on a commit. Whole-commit (`path`/`line` both None) posts its body
+/// through `glab_write_fields`; an anchored one posts the nested `position` JSON via
+/// `--input -`. Both hedge a timeout as a comment that may have been posted.
 /// `start_line`, when set and different from `line`, makes it a MULTI-LINE range
 /// (new side only): fetch the commit's per-file diffs and attach
 /// `position.line_range`, falling back to line_code-less refs if the file/line
@@ -3653,14 +4239,17 @@ pub async fn commit_comment_create(
                 &[],
                 GLAB_NETWORK_TIMEOUT,
             )
-            .await?;
+            .await
+            .map_err(|e| crate::forge::timed_out_write(e, "GitLab", LandedWrite::Posted))?;
         }
         _ => {
-            let body_arg = format!("body={body}");
-            run_glab(
-                Some(repo_path),
-                &["api", "--method", "POST", &endpoint, "-f", &body_arg],
-                GLAB_NETWORK_TIMEOUT,
+            glab_write_fields(
+                repo_path,
+                "POST",
+                &endpoint,
+                &note_fields(body),
+                &[],
+                LandedWrite::Posted,
             )
             .await?;
         }
@@ -3668,8 +4257,8 @@ pub async fn commit_comment_create(
     Ok(())
 }
 
-/// Edit a commit comment (`PUT …/commits/{sha}/discussions/{did}/notes/{nid}`,
-/// `-f body`). Empty-body guard + composite-id parse both run BEFORE the request.
+/// Edit a commit comment (`PUT …/commits/{sha}/discussions/{did}/notes/{nid}`).
+/// Empty-body guard + composite-id parse both run BEFORE the request.
 pub async fn commit_comment_edit(
     repo_path: &str,
     sha: &str,
@@ -3683,11 +4272,13 @@ pub async fn commit_comment_edit(
     let (did, nid) = parse_commit_comment_id(comment_id)?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/repository/commits/{sha}/discussions/{did}/notes/{nid}");
-    let body_arg = format!("body={body}");
-    run_glab(
-        Some(repo_path),
-        &["api", "--method", "PUT", &endpoint, "-f", &body_arg],
-        GLAB_NETWORK_TIMEOUT,
+    glab_write_fields(
+        repo_path,
+        "PUT",
+        &endpoint,
+        &note_fields(body),
+        &[],
+        LandedWrite::Saved("comment"),
     )
     .await?;
     Ok(())
@@ -3700,10 +4291,10 @@ pub async fn commit_comment_delete(repo_path: &str, sha: &str, comment_id: &str)
     let (did, nid) = parse_commit_comment_id(comment_id)?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/repository/commits/{sha}/discussions/{did}/notes/{nid}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -3713,8 +4304,2803 @@ pub async fn commit_comment_delete(repo_path: &str, sha: &str, comment_id: &str)
 //
 // Comment (note), close/reopen, title/body edit, approve/unapprove, and merge —
 // mirroring the gh_pr_* commands and dispatching through forge_pr_*. (Full reviews
-// stay GitHub-only.) Same glab `-f` raw-field + `state_event` shape as the issue
-// writes. Unlike issue close, MR close has no reason on either platform.
+// stay GitHub-only.) Same shapes as the issue writes: comment and title/body edit send
+// a JSON body on stdin (`glab_write_fields`), close/reopen a `state_event` field.
+// Unlike issue close, MR close has no reason on either platform.
+
+/// `glab --version` read as the health probe reads it, or `None` when the probe fails
+/// for any reason.
+async fn glab_version_line() -> Option<String> {
+    let out = run_glab_raw(None, &["--version"], GLAB_TIMEOUT)
+        .await
+        .ok()?;
+    if out.code != 0 {
+        return None;
+    }
+    crate::attachments::version_line(&out.stdout_lossy(), &out.stderr)
+}
+
+/// Every attachment check for a GitLab post: the glab version gate (GitLab has no host gate),
+/// the as-bot refusal, then the structural checks. `None` (or no names) skips them all.
+pub(crate) async fn glab_attach_checks(
+    body: &str,
+    refs: Option<crate::attachments::AttachmentRefs>,
+    as_bot: bool,
+) -> AppResult<Option<crate::attachments::StagedRefs>> {
+    let Some(refs) = crate::attachments::normalize(refs) else {
+        return Ok(None);
+    };
+    let version = glab_version_line().await;
+    crate::attachments::attach_gate_verdict(
+        crate::attachments::AttachForge::GitLab,
+        None,
+        version.as_deref(),
+        as_bot,
+    )?;
+    crate::attachments::checked_refs(body, refs).await
+}
+
+/// The 413 reason in the upload refusal.
+const UPLOAD_TOO_LARGE: &str = "it is larger than this project allows";
+/// The reason when an upload exited 0 without a usable `url`.
+const UPLOAD_UNREADABLE: &str = "GitLab's reply couldn't be read";
+
+/// What the upload refusal says did not happen: a comment or create is not posted, an
+/// edit is not saved. `AfterPush` is a merge request whose branch is already pushed: its
+/// refusal says neither, since `mr_post_error`'s pushed lead wraps it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UploadVerb {
+    Posted,
+    Saved,
+    AfterPush,
+}
+
+impl UploadVerb {
+    fn lead(self) -> &'static str {
+        match self {
+            Self::Posted => "Nothing was posted. ",
+            Self::Saved => "Nothing was saved. ",
+            Self::AfterPush => "",
+        }
+    }
+}
+
+fn upload_refusal(verb: UploadVerb, name: &str, reason: &str) -> AppError {
+    AppError::Glab(format!(
+        "{}GitLab didn't accept {name}: {reason}.",
+        verb.lead()
+    ))
+}
+
+/// Why a failed upload call was refused: the 413 sentence, else glab's stderr without
+/// its `glab: ` lead or a trailing period.
+fn upload_failure_reason(code: i32, stderr: &str) -> String {
+    if glab_http_status(stderr) == Some(413) {
+        return UPLOAD_TOO_LARGE.to_string();
+    }
+    let reason = stderr.trim();
+    let reason = reason.strip_prefix("glab: ").unwrap_or(reason);
+    let reason = reason.strip_suffix('.').unwrap_or(reason);
+    if reason.is_empty() {
+        format!("glab exited with code {code}")
+    } else {
+        reason.to_string()
+    }
+}
+
+/// A project-relative upload URL that can sit inside `](...)` unchanged and stays
+/// under `/uploads/`. The secret and file name keep GitLab's own shape, which it
+/// sanitizes and has changed, so only escapes, controls and dot segments are refused.
+fn upload_url_ok(url: &str) -> bool {
+    url.strip_prefix("/uploads/").is_some_and(|rest| {
+        !rest.contains(|c: char| {
+            c.is_whitespace() || c.is_control() || matches!(c, '(' | ')' | '\\' | '<' | '>')
+        }) && !rest.split('/').any(|seg| {
+            // A server or browser may decode `%2e` before resolving dot segments.
+            let seg = seg.to_ascii_lowercase().replace("%2e", ".");
+            seg == "." || seg == ".."
+        })
+    })
+}
+
+#[derive(Deserialize)]
+struct UploadReply {
+    url: Option<String>,
+}
+
+/// One upload call's result: the `url` of an exit-0 reply, else the upload refusal.
+fn upload_outcome(verb: UploadVerb, name: &str, out: &GlabOutput) -> AppResult<String> {
+    if out.code != 0 {
+        return Err(upload_refusal(
+            verb,
+            name,
+            &upload_failure_reason(out.code, &out.stderr),
+        ));
+    }
+    serde_json::from_str::<UploadReply>(&out.stdout_lossy())
+        .ok()
+        .and_then(|r| r.url)
+        .filter(|url| upload_url_ok(url))
+        .ok_or_else(|| upload_refusal(verb, name, UPLOAD_UNREADABLE))
+}
+
+/// Uploads one staged file to the project `enc` and returns its `/uploads/...` URL.
+async fn glab_upload(
+    repo_path: &str,
+    enc: &str,
+    path: &std::path::Path,
+    name: &str,
+    verb: UploadVerb,
+) -> AppResult<String> {
+    let endpoint = format!("projects/{enc}/uploads");
+    let file_arg = format!("file=@{}", path.display());
+    let out = run_glab_raw(
+        Some(repo_path),
+        &["api", "--method", "POST", &endpoint, "--form", &file_arg],
+        GLAB_NETWORK_TIMEOUT,
+    )
+    .await
+    .map_err(|e| upload_refusal(verb, name, &e.to_string()))?;
+    upload_outcome(verb, name, &out)
+}
+
+/// Replaces every `](NAME)` with `](URL)`, the reference rule the checks used.
+pub(crate) fn rewrite_body(body: &str, uploaded: &[(String, String)]) -> String {
+    use crate::attachments::reference_token;
+    uploaded.iter().fold(body.to_string(), |text, (name, url)| {
+        text.replace(&reference_token(name), &reference_token(url))
+    })
+}
+
+/// A write's fields as ONE JSON object, every value a JSON string: the request `glab
+/// api -f key=value` builds for a non-GET call, sent on stdin instead of argv.
+fn glab_fields_json(fields: &[(&'static str, String)]) -> String {
+    let object: serde_json::Map<String, serde_json::Value> = fields
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), serde_json::Value::from(value.as_str())))
+        .collect();
+    serde_json::Value::Object(object).to_string()
+}
+
+/// The one path this module's note, create and title/description writes take to glab:
+/// `fields` as a JSON body on `glab api --input -`, so text of any length or line count
+/// stays off argv. No `-f` may ride beside it: with `--input`, glab moves `-f` fields to
+/// the query string. `envs` is a bot token pair or empty. A timed-out run may still
+/// have landed, so its Err says so for `write`.
+async fn glab_write_fields(
+    repo_path: &str,
+    method: &str,
+    endpoint: &str,
+    fields: &[(&'static str, String)],
+    envs: &[(&str, &str)],
+    write: LandedWrite,
+) -> AppResult<GlabOutput> {
+    let input = glab_fields_json(fields);
+    run_glab_ex(
+        Some(repo_path),
+        &json_body_args(method, endpoint),
+        Some(&input),
+        envs,
+        GLAB_NETWORK_TIMEOUT,
+    )
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitLab", write))
+}
+
+/// `run_glab` for a write whose timeout may still have landed: its Err says so for
+/// `write`. Not the only hedged path: `glab_write_fields` hedges JSON-body writes, and some
+/// writes map `timed_out_write` at their own run.
+async fn glab_write(repo_path: &str, args: &[&str], write: LandedWrite) -> AppResult<GlabOutput> {
+    run_glab(Some(repo_path), args, GLAB_NETWORK_TIMEOUT)
+        .await
+        .map_err(|e| crate::forge::timed_out_write(e, "GitLab", write))
+}
+
+/// A note's fields.
+fn note_fields(body: &str) -> Vec<(&'static str, String)> {
+    vec![("body", body.to_string())]
+}
+
+/// An issue edit's fields.
+fn edit_issue_fields(title: &str, body: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("title", title.to_string()),
+        ("description", body.to_string()),
+    ]
+}
+
+/// An MR edit's fields. `target_branch` is a member ONLY when retargeting: an absent
+/// field leaves the MR's target untouched.
+fn edit_mr_fields(title: &str, body: &str, base: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut fields = edit_issue_fields(title, body);
+    fields.extend(base.map(|base| ("target_branch", base.to_string())));
+    fields
+}
+
+/// The optional create members: labels as a comma-joined name list, assignees as
+/// comma-joined ids, each absent when empty so create behavior is unchanged.
+fn create_extra_fields(labels: &[String], ids: &[u64]) -> Vec<(&'static str, String)> {
+    let mut fields = Vec::new();
+    if !labels.is_empty() {
+        fields.push(("labels", labels.join(",")));
+    }
+    if !ids.is_empty() {
+        let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+        fields.push(("assignee_ids", ids.join(",")));
+    }
+    fields
+}
+
+/// An issue create's fields; `milestone_id` only when set.
+fn create_issue_fields(
+    title: &str,
+    body: &str,
+    labels: &[String],
+    ids: &[u64],
+    milestone: Option<u64>,
+) -> Vec<(&'static str, String)> {
+    let mut fields = edit_issue_fields(title, body);
+    fields.extend(create_extra_fields(labels, ids));
+    fields.extend(milestone.map(|m| ("milestone_id", m.to_string())));
+    fields
+}
+
+/// An MR create's fields.
+fn create_mr_fields(
+    head: &str,
+    base: &str,
+    full_title: &str,
+    body: &str,
+    labels: &[String],
+    ids: &[u64],
+) -> Vec<(&'static str, String)> {
+    let mut fields = vec![
+        ("source_branch", head.to_string()),
+        ("target_branch", base.to_string()),
+    ];
+    fields.extend(edit_issue_fields(full_title, body));
+    fields.extend(create_extra_fields(labels, ids));
+    fields
+}
+
+/// A release edit's fields: `name` trimmed and `description` untrimmed, each only when
+/// it has text, so an empty one leaves the release's value unchanged; `clear_notes`
+/// with empty notes sends an empty `description`, which empties the release's notes.
+fn release_edit_fields(title: &str, notes: &str, clear_notes: bool) -> Vec<(&'static str, String)> {
+    let mut fields = Vec::new();
+    if !title.trim().is_empty() {
+        fields.push(("name", title.trim().to_string()));
+    }
+    if !notes.trim().is_empty() {
+        fields.push(("description", notes.to_string()));
+    } else if clear_notes {
+        fields.push(("description", String::new()));
+    }
+    fields
+}
+
+/// A release create's fields: `tag_name`, then `ref` (trimmed) only when set, then the
+/// edit's members.
+fn release_create_fields(
+    tag: &str,
+    target: &str,
+    title: &str,
+    notes: &str,
+) -> Vec<(&'static str, String)> {
+    let mut fields = vec![("tag_name", tag.to_string())];
+    if !target.trim().is_empty() {
+        fields.push(("ref", target.trim().to_string()));
+    }
+    fields.extend(release_edit_fields(title, notes, false));
+    fields
+}
+
+/// A project-settings save's fields, every value the string `-f` sent (booleans as
+/// `true`/`false`, topics comma-joined); `default_branch` only when one is chosen, since
+/// an empty project has none.
+fn repo_settings_fields(input: &GitLabRepoSettingsInput) -> Vec<(&'static str, String)> {
+    let mut fields = vec![
+        ("description", input.description.clone()),
+        ("topics", input.topics.join(",")),
+        ("issues_access_level", input.issues_access_level.clone()),
+        (
+            "merge_requests_access_level",
+            input.merge_requests_access_level.clone(),
+        ),
+        ("wiki_access_level", input.wiki_access_level.clone()),
+        ("snippets_access_level", input.snippets_access_level.clone()),
+        ("forking_access_level", input.forking_access_level.clone()),
+        ("merge_method", input.merge_method.clone()),
+        ("squash_option", input.squash_option.clone()),
+        (
+            "remove_source_branch_after_merge",
+            input.remove_source_branch_after_merge.to_string(),
+        ),
+        (
+            "only_allow_merge_if_pipeline_succeeds",
+            input.only_allow_merge_if_pipeline_succeeds.to_string(),
+        ),
+        (
+            "only_allow_merge_if_all_discussions_are_resolved",
+            input
+                .only_allow_merge_if_all_discussions_are_resolved
+                .to_string(),
+        ),
+    ];
+    fields.extend(input.default_branch.clone().map(|b| ("default_branch", b)));
+    fields
+}
+
+/// Uploads every staged file in order to the project `enc`, then returns `body` with
+/// each reference pointing at its upload. Every staged file is found before the first
+/// upload, and every failure stops before anything is posted.
+async fn upload_and_rewrite(
+    repo_path: &str,
+    enc: &str,
+    body: &str,
+    staged: &crate::attachments::StagedRefs,
+    verb: UploadVerb,
+) -> AppResult<String> {
+    if let Some(gone) = staged.names.iter().find(|n| !staged.dir.join(n).is_file()) {
+        return Err(crate::attachments::no_longer_attached(gone));
+    }
+    let mut uploaded = Vec::with_capacity(staged.names.len());
+    for name in &staged.names {
+        let path = staged.dir.join(name);
+        let url = glab_upload(repo_path, enc, &path, name, verb)
+            .await
+            .map_err(|refusal| upload_failure(path.is_file(), name, refusal))?;
+        uploaded.push((name.clone(), url));
+    }
+    Ok(rewrite_body(body, &uploaded))
+}
+
+/// A failed upload of `name`: when the staged file is gone (`present` false) that is the
+/// cause, whatever the upload reported, a timeout included; else the upload's refusal.
+fn upload_failure(present: bool, name: &str, refusal: AppError) -> AppError {
+    if present {
+        refusal
+    } else {
+        crate::attachments::no_longer_attached(name)
+    }
+}
+
+/// [`upload_and_rewrite`] into the project `enc`: the body to send in place of `body`.
+/// The write then targets that same `enc`. An Err keeps every staged file and nothing
+/// has been posted.
+pub(crate) async fn body_with_uploads(
+    repo_path: &str,
+    enc: &str,
+    body: &str,
+    staged: &crate::attachments::StagedRefs,
+    verb: UploadVerb,
+) -> AppResult<String> {
+    upload_and_rewrite(repo_path, enc, body, staged, verb).await
+}
+
+/// Posts a note whose body references staged images: uploads them to this project,
+/// rewrites the references, then POSTs `projects/<enc>/<endpoint_tail>`. An Err keeps
+/// every staged file; an Ok releases them best-effort (a failed delete waits for the
+/// 24 h sweep).
+pub async fn post_note_with_images(
+    repo_path: &str,
+    endpoint_tail: &str,
+    body: &str,
+    staged: &crate::attachments::StagedRefs,
+) -> AppResult<crate::attachments::CommentOutcome> {
+    let enc = encode_project(&project_path(repo_path).await?);
+    let body = upload_and_rewrite(repo_path, &enc, body, staged, UploadVerb::Posted).await?;
+    let endpoint = format!("projects/{enc}/{endpoint_tail}");
+    glab_write_fields(
+        repo_path,
+        "POST",
+        &endpoint,
+        &note_fields(&body),
+        &[],
+        LandedWrite::Posted,
+    )
+    .await?;
+    crate::attachments::release_posted(staged, &[]).await;
+    Ok(crate::attachments::CommentOutcome::default())
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+
+    fn out(code: i32, stdout: &str, stderr: &str) -> GlabOutput {
+        GlabOutput {
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.to_string(),
+            code,
+        }
+    }
+
+    fn glab_msg(r: AppResult<String>) -> String {
+        match r {
+            Err(AppError::Glab(m)) => m,
+            other => panic!("expected AppError::Glab, got {other:?}"),
+        }
+    }
+
+    /// `source` (CRLF read as LF) without each column-0 `#[cfg(test)]` + `mod name` item: a
+    /// block through its first column-0 `}` line, or a `mod name;` or `mod name {}` line.
+    /// Any other `#[cfg(test)]` site panics, since where it ends is not known.
+    fn production_text(source: &str) -> String {
+        let source = source.replace("\r\n", "\n");
+        let mut kept = String::new();
+        let mut from = 0;
+        while let Some(found) = source[from..].find("#[cfg(test)]") {
+            let at = from + found;
+            let end = source[at..]
+                .strip_prefix("#[cfg(test)]\nmod ")
+                .filter(|_| at == 0 || source[..at].ends_with('\n'))
+                .and_then(|item| {
+                    let line = item.split('\n').next().unwrap_or_default();
+                    let line_end = source.len() - item.len() + line.len();
+                    let tail =
+                        line.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                    let rest = &source[line_end..];
+                    let close = rest
+                        .find("\n}")
+                        .filter(|&i| matches!(rest[i + 2..].chars().next(), None | Some('\n')));
+                    match tail {
+                        _ if tail.len() == line.len() => None,
+                        ";" | " {}" => Some(line_end),
+                        " {" => close.map(|i| line_end + i + 2),
+                        _ => None,
+                    }
+                });
+            let Some(end) = end else {
+                let site: Vec<&str> = source[at..].lines().take(2).collect();
+                panic!("production_text cannot cut this #[cfg(test)] site: {site:?}");
+            };
+            kept.push_str(&source[from..at]);
+            from = end;
+        }
+        kept + &source[from..]
+    }
+
+    #[test]
+    fn production_text_cuts_only_the_test_module_forms_it_knows() {
+        let after = "fn kept() {\n    glab_upload(x);\n}\n";
+        let cut = |module: &str| production_text(&["fn a() {}\n", module, after].concat());
+        let expected = ["fn a() {}\n", "\n", after].concat();
+        assert_eq!(cut("#[cfg(test)]\nmod t {\n    fn b() {}\n}\n"), expected);
+        assert_eq!(cut("#[cfg(test)]\nmod t;\n"), expected);
+        assert_eq!(cut("#[cfg(test)]\nmod t {}\n"), expected);
+        assert_eq!(cut("#[cfg(test)]\r\nmod t;\r\n"), expected);
+        for unknown in [
+            "#[cfg(test)]\npub(crate) mod t {\n}\n",
+            "#[cfg(test)]\n#[allow(dead_code)]\nmod t {\n}\n",
+            "#[cfg(test)]\nmod t { fn b() {} }\n",
+            "#[cfg(test)]\nmod t {\n    fn b() {}\n});\n",
+            "    #[cfg(test)]\n    mod t {\n    }\n",
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| cut(unknown)).is_err(),
+                "{unknown:?}"
+            );
+        }
+    }
+
+    /// Both occur in `body`, and the first `earlier` comes before the first `later`.
+    fn precedes(body: &str, earlier: &str, later: &str) -> bool {
+        body.find(earlier)
+            .zip(body.find(later))
+            .is_some_and(|(e, l)| e < l)
+    }
+
+    /// `body` with the first `a` and the first `b` exchanged.
+    fn swap_first(body: &str, a: &str, b: &str) -> String {
+        body.replacen(a, "@@swap@@", 1)
+            .replacen(b, a, 1)
+            .replacen("@@swap@@", b, 1)
+    }
+
+    /// Every token occurs in `body`, the first of each in the order given.
+    fn in_order(body: &str, tokens: &[&str]) -> bool {
+        tokens
+            .windows(2)
+            .all(|pair| precedes(body, pair[0], pair[1]))
+    }
+
+    /// Each pin reads call tokens only, so a reformat, a re-spelled argument or an import
+    /// stays green, and a moved or removed call goes red. Every pin runs its own control.
+    #[test]
+    fn every_gitlab_attached_route_uploads_only_through_the_core() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let gitlab = include_str!("gitlab.rs");
+        let forge = include_str!("mod.rs");
+        let production = production_text(gitlab);
+        assert!(!production.contains("mod attach_tests"));
+        let core = "upload_and_rewrite";
+        let defined = |text: &str| text.matches(&format!("fn {core}(")).count();
+        assert_eq!(defined(&production), 1);
+        assert_eq!(defined(&format!("{production}\nfn {core}(")), 2);
+        let code = |text: String| {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let gitlab_code = code(production);
+        let forge_code = code(production_text(forge));
+        // The core holds the only upload call, and only `glab_upload` (the endpoint) and
+        // `upload_url_ok` (the prefix) spell `/uploads`.
+        let spelled_once = |gitlab: &str, forge: &str| {
+            gitlab.matches("glab_upload").count() == 2
+                && gitlab.matches("/uploads").count() == 2
+                && forge.matches("/uploads").count() == 0
+        };
+        assert!(spelled_once(&gitlab_code, &forge_code));
+        let extra_call = format!("{gitlab_code}\nglab_upload(x)");
+        assert!(!spelled_once(&extra_call, &forge_code));
+        let extra_endpoint = format!("{forge_code}\n/uploads");
+        assert!(!spelled_once(&gitlab_code, &extra_endpoint));
+        for name in ["glab_upload", "upload_url_ok"] {
+            let body = wiring_body(gitlab, name);
+            assert_eq!(body.matches("/uploads").count(), 1, "{name}\n{body}");
+            let moved = body.replace("/uploads", "/files");
+            assert_eq!(moved.matches("/uploads").count(), 0, "{name}: control");
+        }
+        // Every staged file is found before the upload loop, so a missing one uploads nothing.
+        let found_first = |body: &str| precedes(body, "no_longer_attached(", "glab_upload(");
+        let body = wiring_body(gitlab, core);
+        assert!(found_first(&body), "{body}");
+        let swapped = swap_first(&body, "no_longer_attached(", "glab_upload(");
+        assert!(!found_first(&swapped), "the control must flip");
+        // Each route reaches the uploads only through the core and the write after them.
+        let routes: [(&str, &str, &[&str]); 8] = [
+            (gitlab, "body_with_uploads", &["upload_and_rewrite("]),
+            (gitlab, "post_note_with_images", &["upload_and_rewrite("]),
+            (gitlab, "create_mr", &["upload_and_rewrite("]),
+            (
+                forge,
+                "forge_pr_edit",
+                &["project_path(", "body_with_uploads(", "edit_mr_in("],
+            ),
+            (
+                forge,
+                "forge_issue_edit",
+                &["project_path(", "body_with_uploads(", "edit_issue_in("],
+            ),
+            (
+                forge,
+                "forge_issue_create",
+                &[
+                    "project_path(",
+                    "create_assignee_ids(",
+                    "body_with_uploads(",
+                    "create_issue_in(",
+                ],
+            ),
+            (forge, "forge_pr_comment", &["post_note_with_images("]),
+            (forge, "forge_issue_comment", &["post_note_with_images("]),
+        ];
+        for (source, name, calls) in routes {
+            let body = wiring_body(source, name);
+            let holds = |body: &str| calls.iter().all(|call| body.contains(call));
+            assert!(holds(&body), "{name}: {calls:?}\n{body}");
+            for call in calls {
+                assert!(
+                    !holds(&body.replace(call, "moved(")),
+                    "{name}: {call} control"
+                );
+            }
+        }
+        // The assignee lookup precedes the first upload: a lookup miss uploads nothing.
+        let looked_up = |body: &str| precedes(body, "create_assignee_ids(", "body_with_uploads(");
+        let create = wiring_body(forge, "forge_issue_create");
+        assert!(looked_up(&create), "{create}");
+        let swapped = swap_first(&create, "create_assignee_ids(", "body_with_uploads(");
+        assert!(!looked_up(&swapped), "the control must flip");
+    }
+
+    /// The function named by the last `fn <name>(` or `fn <name><` in `before`.
+    fn enclosing_fn(before: &str) -> String {
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        before
+            .rmatch_indices("fn ")
+            .filter(|&(at, _)| !before[..at].ends_with(ident))
+            .find_map(|(at, _)| {
+                let rest = &before[at + 3..];
+                let name = &rest[..rest.find(|c: char| !ident(c)).unwrap_or(rest.len())];
+                let next = rest[name.len()..].chars().next();
+                (!name.is_empty() && matches!(next, Some('(' | '<'))).then(|| name.to_string())
+            })
+            .unwrap_or_default()
+    }
+
+    /// (file under `src/`, enclosing function, callee) for every call in `files` of the
+    /// upload core, its two wrappers and `glab_upload`, sorted. gitlab.rs and forge/mod.rs
+    /// count their production text; every other file counts whole, its tests included.
+    fn upload_callers(files: &[(String, String)]) -> Vec<(String, String, String)> {
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut found = Vec::new();
+        for (path, text) in files {
+            let text = if path.ends_with("forge/gitlab.rs") || path.ends_with("forge/mod.rs") {
+                production_text(text)
+            } else {
+                text.replace("\r\n", "\n")
+            };
+            let code = text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let file = path.rsplit_once("/src/").map_or(path.as_str(), |(_, f)| f);
+            for callee in [
+                "upload_and_rewrite",
+                "body_with_uploads",
+                "post_note_with_images",
+                "glab_upload",
+            ] {
+                for (at, _) in code.match_indices(&format!("{callee}(")) {
+                    let before = &code[..at];
+                    if before.ends_with("fn ") || before.ends_with(ident) {
+                        continue;
+                    }
+                    let caller = enclosing_fn(before);
+                    found.push((file.to_string(), caller, callee.to_string()));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Every call of the upload core and its wrappers under `src/`, attributed to its
+    /// enclosing function, is exactly this roster.
+    #[test]
+    fn every_upload_core_caller_is_on_the_roster() {
+        use crate::github::repo_meta::tests::rust_sources;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_sources(&root, &mut files);
+        for needed in [
+            "forge/gitlab.rs",
+            "forge/mod.rs",
+            "github/pr.rs",
+            "mcp_server/write_forge.rs",
+        ] {
+            assert!(
+                files.iter().any(|(path, _)| path.ends_with(needed)),
+                "{needed} was not read"
+            );
+        }
+        let entry = |(file, caller, callee): (&str, &str, &str)| {
+            (file.to_string(), caller.to_string(), callee.to_string())
+        };
+        let mut roster: Vec<_> = [
+            ("forge/gitlab.rs", "body_with_uploads", "upload_and_rewrite"),
+            (
+                "forge/gitlab.rs",
+                "post_note_with_images",
+                "upload_and_rewrite",
+            ),
+            ("forge/gitlab.rs", "create_mr", "upload_and_rewrite"),
+            ("forge/gitlab.rs", "upload_and_rewrite", "glab_upload"),
+            ("forge/mod.rs", "forge_pr_edit", "body_with_uploads"),
+            ("forge/mod.rs", "forge_issue_edit", "body_with_uploads"),
+            ("forge/mod.rs", "forge_issue_create", "body_with_uploads"),
+            ("forge/mod.rs", "forge_pr_comment", "post_note_with_images"),
+            (
+                "forge/mod.rs",
+                "forge_issue_comment",
+                "post_note_with_images",
+            ),
+        ]
+        .into_iter()
+        .map(entry)
+        .collect();
+        roster.sort();
+        assert_eq!(upload_callers(&files), roster);
+        // A call from a file off the roster is attributed to its function.
+        let mut rogue = files.clone();
+        let text = "fn rogue() { gitlab::body_with_uploads(a) }";
+        rogue.push(("src/x.rs".to_string(), text.to_string()));
+        let rogue = upload_callers(&rogue);
+        assert!(rogue.contains(&entry(("src/x.rs", "rogue", "body_with_uploads"))));
+        assert_ne!(rogue, roster);
+        // A second wrapper call inside a roster function.
+        let mut twice = files.clone();
+        let (_, forge) = twice
+            .iter_mut()
+            .find(|(path, _)| path.ends_with("forge/mod.rs"))
+            .unwrap();
+        let call = "gitlab::body_with_uploads(";
+        *forge = forge.replacen(call, &format!("{call}x); {call}"), 1);
+        assert_ne!(upload_callers(&twice), roster);
+        // A roster call renamed away drops exactly its own entry.
+        let mut dropped = files.clone();
+        let (_, forge) = dropped
+            .iter_mut()
+            .find(|(path, _)| path.ends_with("forge/mod.rs"))
+            .unwrap();
+        *forge = forge.replacen(call, "gitlab::body_unlisted(", 1);
+        let lost = entry(("forge/mod.rs", "forge_pr_edit", "body_with_uploads"));
+        let expected: Vec<_> = roster.iter().filter(|e| **e != lost).cloned().collect();
+        assert_eq!(expected.len(), roster.len() - 1);
+        assert_eq!(upload_callers(&dropped), expected);
+    }
+
+    /// Each GitLab attached route reads its project once (`create_mr` reads `origin` once
+    /// and derives the project from it), looks its assignees up in that project, uploads
+    /// into it, then writes; `create_mr` re-checks `origin` and pushes before it uploads.
+    #[test]
+    fn every_gitlab_attached_route_reads_its_project_before_uploading() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let gitlab = include_str!("gitlab.rs");
+        let forge = include_str!("mod.rs");
+        let routes: [(&str, &str, &str, &[&str]); 6] = [
+            (
+                forge,
+                "forge_pr_edit",
+                "project_path(",
+                &["project_path(", "body_with_uploads(", "edit_mr_in("],
+            ),
+            (
+                forge,
+                "forge_issue_edit",
+                "project_path(",
+                &["project_path(", "body_with_uploads(", "edit_issue_in("],
+            ),
+            (
+                forge,
+                "forge_issue_create",
+                "project_path(",
+                &[
+                    "project_path(",
+                    "create_assignee_ids(",
+                    "body_with_uploads(",
+                    "create_issue_in(",
+                ],
+            ),
+            (
+                gitlab,
+                "create_issue",
+                "project_path(",
+                &["project_path(", "create_assignee_ids(", "create_issue_in("],
+            ),
+            (
+                gitlab,
+                "post_note_with_images",
+                "project_path(",
+                &["project_path(", "upload_and_rewrite("],
+            ),
+            (
+                gitlab,
+                "create_mr",
+                "git_remote_url(",
+                &[
+                    "git_remote_url(",
+                    "clone_credential_config(",
+                    "project_path_from_url(",
+                    "create_assignee_ids(",
+                    "refuse_moved_origin(",
+                    "run_git_mutating_with_creds_for_branch(",
+                    "upload_and_rewrite(",
+                ],
+            ),
+        ];
+        for (source, name, read, tokens) in routes {
+            let read_once = |body: &str| body.matches(read).count() == 1;
+            let body = wiring_body(source, name);
+            assert!(in_order(&body, tokens), "{name}: {tokens:?}\n{body}");
+            assert!(read_once(&body), "{name}\n{body}");
+            for pair in tokens.windows(2) {
+                let swapped = swap_first(&body, pair[0], pair[1]);
+                assert!(!in_order(&swapped, tokens), "{name}: swapping {pair:?}");
+            }
+            let again = format!("{body}\n{read}x)");
+            assert!(!read_once(&again), "{name}: a second read must flip");
+        }
+    }
+
+    /// `create_mr` reads the project only from its one `origin` read, and looks assignees
+    /// up only through the lookup that takes that project, both before the push.
+    #[test]
+    fn create_mr_derives_every_project_use_from_one_origin_read() {
+        use crate::github::repo_meta::tests::wiring_body;
+        const PUSH: &str = "run_git_mutating_with_creds_for_branch(";
+        let pinned = |body: &str| {
+            body.matches("git_remote_url(").count() == 1
+                && body.matches("project_path(").count() == 0
+                && body.matches("project_path_from_url(").count() == 1
+                && body.matches("create_assignee_ids(").count() == 1
+                && !body.contains("resolve_assignee_ids")
+                && precedes(body, "git_remote_url(", PUSH)
+                && precedes(body, "create_assignee_ids(", PUSH)
+        };
+        let body = wiring_body(include_str!("gitlab.rs"), "create_mr");
+        assert!(pinned(&body), "{body}");
+        let reread = format!("{body}\nproject_path(x)");
+        assert!(!pinned(&reread), "a second project read must flip");
+        let late = body.replacen("git_remote_url(", "deferred(", 1) + "\ngit_remote_url(x)";
+        assert!(!pinned(&late), "an origin read after the push must flip");
+        let lookup =
+            body.replacen("create_assignee_ids(", "deferred(", 1) + "\ncreate_assignee_ids(x)";
+        assert!(!pinned(&lookup), "a lookup after the push must flip");
+        let direct = body.replace("create_assignee_ids(", "resolve_assignee_ids(");
+        assert!(
+            !pinned(&direct),
+            "a lookup that reads its own project must flip"
+        );
+    }
+
+    /// A GitLab create reads its reply through its tolerant reader only after the run's own
+    /// `?`, so a rejected write never reaches the reader; a reply that isn't JSON is the
+    /// reader's Err, returned before the merge request's staged files are released.
+    #[test]
+    fn gitlab_creates_classify_their_reply_after_the_run() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let gitlab = include_str!("gitlab.rs");
+        let forge = include_str!("mod.rs");
+        // Text after `from`, up to the first `to` after it.
+        let between = |body: &str, from: &str, to: &str| -> Option<String> {
+            let start = body.find(from)? + from.len();
+            let end = body[start..].find(to)?;
+            Some(body[start..start + end].to_string())
+        };
+        for (name, run, reader) in [
+            ("create_mr", "glab_write_fields(", "created_ref("),
+            ("create_issue_in", "glab_write_fields(", "created_ref("),
+            (
+                "create_release",
+                "glab_write_fields(",
+                "created_release_url(",
+            ),
+        ] {
+            let tolerant = |body: &str| body.contains(reader) && !body.contains("gl_unreadable(");
+            let body = wiring_body(gitlab, name);
+            assert!(tolerant(&body), "{name}\n{body}");
+            let strict = format!("{body}\ngl_unreadable(x)");
+            assert!(!tolerant(&strict), "{name}: the control must flip");
+            // The run's own `?`, compared with all whitespace removed: `create_mr` maps its
+            // POST through the push lead first.
+            let awaited = match name {
+                "create_mr" => ".await.map_err(mr_post_error)?",
+                _ => ".await?",
+            };
+            let squeezed = |s: &str| s.split_whitespace().collect::<String>();
+            let after_run = |body: &str| {
+                precedes(body, run, reader)
+                    && between(body, run, reader).is_some_and(|s| squeezed(&s).contains(awaited))
+            };
+            assert!(after_run(&body), "{name}\n{body}");
+            let early = swap_first(&body, run, reader);
+            assert!(
+                !after_run(&early),
+                "{name}: a reader ahead of the run must flip"
+            );
+            if name == "create_mr" {
+                // The POST's own map, not the upload's ahead of it.
+                let post = body.find(run).unwrap();
+                let (head, tail) = body.split_at(post);
+                let tail = tail.replacen(".map_err(mr_post_error)?", ".map_err(mr_post_error)", 1);
+                let unchecked = format!("{head}{tail}");
+                assert_ne!(unchecked, body);
+                assert!(!after_run(&unchecked), "create_mr: a dropped `?` must flip");
+            }
+        }
+        // The reader's own `?` ends its statement, and nothing fallible follows it before
+        // the staged files are released.
+        let released = |body: &str| {
+            between(body, "created_ref(", "release_posted(").is_some_and(|s| {
+                s.split_once(")?;")
+                    .is_some_and(|(call, rest)| !call.contains(';') && !rest.contains('?'))
+            })
+        };
+        let mr = wiring_body(gitlab, "create_mr");
+        assert!(released(&mr), "{mr}");
+        let step = mr.replacen("release_posted(", "step().await?; release_posted(", 1);
+        assert!(!released(&step), "create_mr: a fallible step must flip");
+        let unchecked = mr.replacen("\"merge request\", true)?;", "\"merge request\", true);", 1);
+        assert_ne!(unchecked, mr);
+        assert!(
+            !released(&unchecked),
+            "create_mr: a reader without `?` must flip"
+        );
+        // The write statement's own `?` is legitimate; nothing fallible follows it.
+        let settled = |body: &str| {
+            between(body, "create_issue_in(", "created_outcome(")
+                .and_then(|s| s.split_once(';').map(|(_, rest)| rest.to_string()))
+                .is_some_and(|rest| !rest.contains('?'))
+        };
+        let create = wiring_body(forge, "forge_issue_create");
+        assert!(settled(&create), "{create}");
+        let lookup = create.replacen("created_outcome(", "lookup().await?; created_outcome(", 1);
+        assert!(
+            !settled(&lookup),
+            "forge_issue_create: the control must flip"
+        );
+    }
+
+    #[test]
+    fn created_ref_reads_each_field_on_its_own() {
+        let url = "https://gitlab.com/g/p/-/merge_requests/12";
+        let rows: [(&str, u64, &str); 10] = [
+            ("", 0, ""),
+            ("   ", 0, ""),
+            ("null", 0, ""),
+            ("[]", 0, ""),
+            ("\"x\"", 0, ""),
+            (r#"{"message":"201 Created"}"#, 0, ""),
+            (r#"{"iid":"12","web_url":7}"#, 0, ""),
+            (r#"{"iid":12}"#, 12, ""),
+            (
+                r#"{"web_url":"https://gitlab.com/g/p/-/merge_requests/12"}"#,
+                0,
+                url,
+            ),
+            (
+                r#"{"iid":12,"web_url":"https://gitlab.com/g/p/-/merge_requests/12","extra":null}"#,
+                12,
+                url,
+            ),
+        ];
+        for (reply, number, link) in rows {
+            let got = created_ref(reply, "merge request", true).unwrap();
+            assert_eq!((got.number, got.url.as_str()), (number, link), "{reply:?}");
+        }
+        let html = "<html><body>502 Bad Gateway</body></html>";
+        let hedged = [
+            "{\"iid\":12,\"web_url\":\"https://gitlab.com/g/p/-/merge_",
+            html,
+            "warning: token expires soon\n{\"iid\":12,\"web_url\":\"https://gitlab.com/g/p/-/merge_requests/12\"}",
+        ];
+        let pushed =
+            crate::forge::created_reply_unreadable(Provider::GitLab, "merge request", true);
+        // The ref has no Debug, so an Ok shows as its fields.
+        let outcome = |reply: &str, noun: &str, after_push: bool| {
+            created_ref(reply, noun, after_push)
+                .map(|r| (r.number, r.url))
+                .map_err(|e| e.to_string())
+        };
+        for reply in hedged {
+            let got = outcome(reply, "merge request", true);
+            assert_eq!(got, Err(pushed.to_string()), "{reply:?}");
+        }
+        assert!(pushed
+            .to_string()
+            .starts_with("The branch was pushed. GitLab accepted the request"));
+        let issue = outcome(html, "issue", false);
+        assert_eq!(
+            issue,
+            Err("GitLab accepted the request but its reply couldn't be read, so the issue may already exist. Check before creating it again.".to_string())
+        );
+    }
+
+    #[test]
+    fn created_release_url_reads_only_a_string_self_link() {
+        let url = "https://gitlab.com/g/p/-/releases/v1";
+        let full = format!(r#"{{"_links":{{"self":"{url}"}}}}"#);
+        assert_eq!(created_release_url(&full).unwrap(), url);
+        for reply in [
+            "{}",
+            r#"{"_links":null}"#,
+            r#"{"_links":{"self":7}}"#,
+            "",
+            "null",
+        ] {
+            assert_eq!(created_release_url(reply).unwrap(), "", "{reply:?}");
+        }
+        let hedge = "GitLab accepted the request but its reply couldn't be read, so the release may already exist. Check before creating it again.";
+        for reply in [
+            "not json",
+            "<!DOCTYPE html><html><body>Sign in</body></html>",
+        ] {
+            let got = created_release_url(reply).map_err(|e| e.to_string());
+            assert_eq!(got, Err(hedge.to_string()), "{reply:?}");
+        }
+    }
+
+    /// A fork reply must name the new project; anything else is the create hedge.
+    #[test]
+    fn forked_project_needs_a_named_project() {
+        let full = r#"{"id":42,"path_with_namespace":"me/app","http_url_to_repo":"https://gitlab.com/me/app.git","web_url":"https://gitlab.com/me/app"}"#;
+        let got = forked_project(full).unwrap();
+        assert_eq!(got["path_with_namespace"], "me/app");
+        assert_eq!(got["id"], 42);
+        let hedge = crate::forge::created_reply_unreadable(Provider::GitLab, "fork", false);
+        assert_eq!(
+            hedge.to_string(),
+            "GitLab accepted the request but its reply couldn't be read, so the fork may already exist. Check before creating it again."
+        );
+        for reply in [
+            "",
+            "not json",
+            "<html><body>502 Bad Gateway</body></html>",
+            "{}",
+            r#"{"path_with_namespace":""}"#,
+            r#"{"path_with_namespace":7}"#,
+        ] {
+            let got = forked_project(reply).map_err(|e| serde_json::to_value(e).unwrap());
+            assert_eq!(got, Err(serde_json::to_value(&hedge).unwrap()), "{reply:?}");
+        }
+        assert_eq!(serde_json::to_value(&hedge).unwrap()["kind"], "glab");
+    }
+
+    /// An added time entry's reply must be time stats; an unreadable one is the create
+    /// hedge, while a readable object with no fields keeps reading as zeros.
+    #[test]
+    fn added_time_stats_hedges_an_unreadable_reply() {
+        let got = added_time_stats(
+            r#"{"time_estimate":3600,"total_time_spent":900,"human_time_estimate":"1h","human_total_time_spent":"15m"}"#,
+        )
+        .unwrap();
+        assert_eq!((got.time_estimate, got.total_time_spent), (3600, 900));
+        assert_eq!(
+            (
+                got.human_time_estimate.as_str(),
+                got.human_total_time_spent.as_str()
+            ),
+            ("1h", "15m")
+        );
+        let zeros = added_time_stats("{}").unwrap();
+        assert_eq!((zeros.time_estimate, zeros.total_time_spent), (0, 0));
+        assert_eq!(zeros.human_total_time_spent, "");
+        let hedge = crate::forge::created_reply_unreadable(Provider::GitLab, "time entry", false);
+        assert_eq!(
+            hedge.to_string(),
+            "GitLab accepted the request but its reply couldn't be read, so the time entry may already exist. Check before creating it again."
+        );
+        for reply in ["", "<html>", "null", r#"{"time_estimate":"x"}"#] {
+            let got = added_time_stats(reply).map_err(|e| serde_json::to_value(e).unwrap());
+            assert!(got.is_err(), "{reply:?}");
+            assert_eq!(
+                got.err(),
+                Some(serde_json::to_value(&hedge).unwrap()),
+                "{reply:?}"
+            );
+        }
+    }
+
+    /// Only the add route reads its reply as a create; the estimate and reset routes stay
+    /// edits.
+    #[test]
+    fn only_add_spent_time_reads_its_reply_as_a_create() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let flat = |s: &str| s.split_whitespace().collect::<String>();
+        let guarded = |body: &str| {
+            body.contains(
+                r#"ifsuffix=="add_spent_time"{returnadded_time_stats(&out.stdout_lossy());}"#,
+            ) && body.matches("added_time_stats(").count() == 1
+        };
+        let body = flat(&wiring_body(include_str!("gitlab.rs"), "write_time"));
+        assert!(guarded(&body), "{body}");
+        let unguarded = body.replace(r#"ifsuffix=="add_spent_time"{"#, "{");
+        assert!(!guarded(&unguarded), "an unguarded call must flip");
+        let widened = body.replace(r#"suffix=="add_spent_time""#, r#"!is_reset"#);
+        assert!(!guarded(&widened), "a widened guard must flip");
+    }
+
+    /// Each GitLab reader classifies its reply through `created_reply` and parses nothing
+    /// itself.
+    #[test]
+    fn gitlab_readers_classify_through_the_one_rule() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let gitlab = include_str!("gitlab.rs");
+        // Converting the classified value (`from_value`) is not a parse of the reply.
+        let one_rule = |body: &str| {
+            let rest = body.replace("serde_json::from_value", "");
+            body.matches("created_reply(").count() == 1
+                && ![
+                    "from_str",
+                    "from_slice",
+                    "from_reader(",
+                    ".parse::<",
+                    "serde_json::from_",
+                ]
+                .iter()
+                .any(|token| rest.contains(token))
+        };
+        for reader in [
+            "created_ref",
+            "created_release_url",
+            "forked_project",
+            "added_time_stats",
+        ] {
+            let body = wiring_body(gitlab, reader);
+            assert!(one_rule(&body), "{reader}\n{body}");
+            for parse in [
+                "serde_json::from_str(x)",
+                "from_slice(x)",
+                "serde_json::from_reader(x)",
+                "from_reader(x)",
+                "x.parse::<Value>()",
+            ] {
+                let parsed = format!("{body}\n{parse}");
+                assert!(!one_rule(&parsed), "{reader}: a second parse must flip");
+            }
+            assert!(
+                one_rule(&format!("{body}\nserde_json::from_value(x)")),
+                "{reader}"
+            );
+            let bypassed = body.replace("created_reply(", "own_parse(");
+            assert!(!one_rule(&bypassed), "{reader}: a bypassed rule must flip");
+        }
+    }
+
+    /// Each route's reader names the noun and lead its timeout path names.
+    #[test]
+    fn gitlab_create_readers_name_their_route_noun() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let gitlab = include_str!("gitlab.rs");
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        // The reader call's arguments split at top-level commas, so neither the first
+        // argument's spelling nor rustfmt's one-argument-per-line form matters.
+        // Each argument's trimmed byte span, so a control rewrites the argument the pin
+        // parsed rather than a literal spelling of the call.
+        let arg_spans = |body: &str| -> Option<Vec<(usize, usize)>> {
+            let start = body.find("created_ref(")? + "created_ref(".len();
+            let (mut depth, mut spans) = (0usize, vec![(start, start)]);
+            for (i, c) in body[start..].char_indices() {
+                let at = start + i;
+                match c {
+                    ')' if depth == 0 => {
+                        spans.last_mut()?.1 = at;
+                        let trimmed = spans.into_iter().map(|(a, b)| {
+                            let lead = body[a..b].len() - body[a..b].trim_start().len();
+                            (a + lead, a + lead + body[a..b].trim().len())
+                        });
+                        return Some(trimmed.filter(|(a, b)| a < b).collect());
+                    }
+                    ',' if depth == 0 => {
+                        spans.last_mut()?.1 = at;
+                        spans.push((at + 1, at + 1));
+                    }
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            None
+        };
+        let reader_args = |body: &str| -> Option<Vec<String>> {
+            let spans = arg_spans(body)?;
+            Some(spans.iter().map(|&(a, b)| body[a..b].to_string()).collect())
+        };
+        let with_arg = |body: &str, n: usize, to: &str| {
+            let (a, b) = arg_spans(body).expect("a created_ref( call")[n];
+            format!("{}{to}{}", &body[..a], &body[b..])
+        };
+        let named = |body: &str, landed: &str, noun: &str, pushed: &str| {
+            flat(body).contains(&flat(landed))
+                && reader_args(body).is_some_and(|a| {
+                    a.len() == 3 && a[1] == format!("\"{noun}\"") && a[2] == pushed
+                })
+        };
+        let mr = wiring_body(gitlab, "create_mr");
+        let mr_landed = "LandedWrite::CreatedAfterPush(\"merge request\")";
+        assert!(named(&mr, mr_landed, "merge request", "true"), "{mr}");
+        let issue = wiring_body(gitlab, "create_issue_in");
+        assert!(
+            named(&issue, "LandedWrite::Created(\"issue\")", "issue", "false"),
+            "{issue}"
+        );
+        // rustfmt's one-argument-per-line form of the same call, built from the real body.
+        let spans = arg_spans(&mr).expect("create_mr calls created_ref(");
+        let lines = reader_args(&mr)
+            .unwrap()
+            .into_iter()
+            .map(|a| format!("\n    {a},"));
+        let (first, last) = (spans[0].0, spans[spans.len() - 1].1);
+        let respelled = format!(
+            "{}{}\n{}",
+            &mr[..first],
+            lines.collect::<String>(),
+            &mr[last..]
+        );
+        assert!(
+            !respelled.contains("\"merge request\", true"),
+            "{respelled}"
+        );
+        for body in [&mr, &respelled] {
+            assert!(named(body, mr_landed, "merge request", "true"), "{body}");
+            let swapped = with_arg(body, 1, "\"issue\"");
+            assert!(
+                !named(&swapped, mr_landed, "merge request", "true"),
+                "create_mr: a swapped noun must flip\n{swapped}"
+            );
+            let flipped = with_arg(body, 2, "false");
+            assert!(
+                !named(&flipped, mr_landed, "merge request", "true"),
+                "create_mr: a flipped pushed flag must flip\n{flipped}"
+            );
+        }
+    }
+
+    /// A staged file gone mid-uploads explains the failure, whatever the upload said.
+    #[test]
+    fn a_vanished_staged_file_outranks_the_upload_refusal() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let gone = upload_failure(false, "image-2.png", AppError::Timeout(120));
+        assert!(
+            matches!(&gone, AppError::InvalidArgument(m)
+                if m == "image-2.png is no longer attached. Attach it again."),
+            "{gone:?}"
+        );
+        let kept = upload_failure(true, "image-2.png", AppError::Glab("refused".into()));
+        assert!(
+            matches!(&kept, AppError::Glab(m) if m == "refused"),
+            "{kept:?}"
+        );
+        let routed = |body: &str| precedes(body, "glab_upload(", "upload_failure(");
+        let body = wiring_body(include_str!("gitlab.rs"), "upload_and_rewrite");
+        assert!(routed(&body), "{body}");
+        let plain = body.replace("upload_failure(", "plain(");
+        assert!(!routed(&plain), "the control must flip");
+    }
+
+    /// `create_mr` pushes before it uploads, so a failed push uploads nothing, and posts
+    /// only after the uploads. Its origin check is the last statement ahead of the push:
+    /// nothing fallible sits between them.
+    #[test]
+    fn create_mr_pushes_then_uploads_then_posts() {
+        use crate::github::repo_meta::tests::wiring_body;
+        const CHECK: &str = "refuse_moved_origin(";
+        const PUSH: &str = "run_git_mutating_with_creds_for_branch(";
+        const UPLOAD: &str = "upload_and_rewrite(";
+        const POST: &str = "glab_write_fields(";
+        let flat = |body: String| body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mr = flat(wiring_body(include_str!("gitlab.rs"), "create_mr"));
+        let ordered = |body: &str| {
+            let at = |token: &str| body.find(token);
+            let (push, upload, post) = (at(PUSH), at(UPLOAD), at(POST));
+            matches!((push, upload, post), (Some(p), Some(u), Some(w)) if p < u && u < w)
+        };
+        assert!(ordered(&mr), "{mr}");
+        let early = swap_first(&mr, PUSH, UPLOAD);
+        assert!(!ordered(&early), "an upload ahead of the push must flip");
+        let posted = swap_first(&mr, UPLOAD, POST);
+        assert!(!ordered(&posted), "a POST ahead of the uploads must flip");
+        // The check's own `?` is the only one between it and the push call.
+        let adjacent = |body: &str| {
+            body.find(CHECK).zip(body.find(PUSH)).is_some_and(|(c, p)| {
+                c < p && body[c..p].matches('?').count() == 1 && body[c..p].contains(".await?;")
+            })
+        };
+        assert!(adjacent(&mr), "{mr}");
+        let step = mr.replacen(PUSH, &format!("step().await?; {PUSH}"), 1);
+        assert!(
+            !adjacent(&step),
+            "a fallible step after the check must flip"
+        );
+        let after = swap_first(&mr, CHECK, PUSH);
+        assert!(!adjacent(&after), "a check after the push must flip");
+    }
+
+    /// A merge request POST that fails after the push leads with the push fact under kind
+    /// `glab`; a timed-out one keeps its may-have-landed sentence, a missing glab its kind.
+    #[test]
+    fn a_failed_mr_post_says_the_branch_was_pushed() {
+        let wrap = |detail: &str| {
+            format!("The branch was pushed, but creating the merge request failed: {detail}")
+        };
+        let wrapped = |e: AppError| match mr_post_error(e) {
+            AppError::Glab(m) => m,
+            other => panic!("expected kind glab, got {other:?}"),
+        };
+        let git = AppError::Git {
+            code: 128,
+            stderr: "fatal: unable to access".into(),
+        };
+        let rows = [
+            (AppError::Glab("glab: 422".into()), wrap("glab: 422")),
+            (git, wrap("fatal: unable to access")),
+            (
+                crate::attachments::no_longer_attached("image-1.png"),
+                wrap("image-1.png is no longer attached. Attach it again."),
+            ),
+            (
+                AppError::Io(std::io::Error::other("x")),
+                wrap("io error: x"),
+            ),
+            // An image refused after the push, from the real builder.
+            (
+                upload_refusal(UploadVerb::AfterPush, "image-1.png", UPLOAD_TOO_LARGE),
+                "The branch was pushed, but creating the merge request failed: GitLab didn't accept image-1.png: it is larger than this project allows.".to_string(),
+            ),
+            // A bare timeout never came from the POST, so it is no hedge.
+            (
+                AppError::Timeout(120),
+                wrap("git operation timed out after 120s"),
+            ),
+        ];
+        for (e, want) in rows {
+            assert_eq!(wrapped(e), want);
+        }
+        let timed_out = || {
+            crate::forge::write_timed_out(
+                "GitLab",
+                LandedWrite::CreatedAfterPush("merge request"),
+                150,
+            )
+        };
+        let kept = mr_post_error(timed_out());
+        assert_eq!(format!("{kept:?}"), format!("{:?}", timed_out()));
+        // A missing glab keeps its own kind, as `GhNotFound` does on GitHub.
+        let missing = mr_post_error(AppError::GlabNotFound);
+        assert!(matches!(missing, AppError::GlabNotFound), "{missing:?}");
+    }
+
+    /// After its push, `create_mr` returns an Err only from the uploads and the POST
+    /// (each through the push lead) and from its reply reader (a `glab` hedge), so no
+    /// `git`-kind error leaves once the branch is pushed; the reads before the push carry
+    /// no lead.
+    #[test]
+    fn create_mr_returns_nothing_unled_after_the_push() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let flat = |body: &str| body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mr = flat(&wiring_body(include_str!("gitlab.rs"), "create_mr"));
+        let after_push = |body: &str| -> Option<String> {
+            let push = body.find("run_git_mutating_with_creds_for_branch(")?;
+            let start = body[push..].find(".await?;")? + push + ".await?;".len();
+            Some(body[start..].to_string())
+        };
+        let led = |body: &str| {
+            after_push(body).is_some_and(|s| {
+                s.matches('?').count() == 3
+                    && s.contains(".await .map_err(mr_post_error)?,")
+                    && s.contains(".await .map_err(mr_post_error)?;")
+                    && s.contains("\"merge request\", true)?;")
+            }) && body.matches("mr_post_error").count() == 2
+        };
+        assert!(led(&mr), "{mr}");
+        let push = mr.find("run_git_mutating_with_creds_for_branch(").unwrap();
+        let at = mr[push..].find(".await?;").unwrap() + push + ".await?;".len();
+        let read = format!("{} repo_base(repo_path).await?;{}", &mr[..at], &mr[at..]);
+        assert!(!led(&read), "a read after the push must flip");
+        let bare = mr.replacen(" .map_err(mr_post_error)?;", "?;", 1);
+        assert!(!led(&bare), "an unmapped POST must flip");
+        let upload = mr.replacen(" .map_err(mr_post_error)?,", "?,", 1);
+        assert_ne!(upload, mr);
+        assert!(!led(&upload), "an unmapped upload must flip");
+        let early = format!("{} .map_err(mr_post_error)", &mr[..push]) + &mr[push..];
+        assert!(!led(&early), "a lead before the push must flip");
+    }
+
+    /// Each text write reaches glab only through `glab_write_fields`, with no `-f` field;
+    /// `comment_mr` keeps its bot token pair.
+    #[test]
+    fn every_gitlab_text_write_sends_one_json_body() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let gitlab = include_str!("gitlab.rs");
+        let flat = |body: String| body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let on_stdin = |body: &str| {
+            body.contains("glab_write_fields(")
+                && !body.contains("\"-f\"")
+                && !body.contains("run_glab(")
+        };
+        for name in [
+            "post_note_with_images",
+            "edit_mr_in",
+            "edit_issue_in",
+            "create_issue_in",
+            "create_mr",
+            "comment_issue",
+            "comment_mr",
+            "commit_comment_create",
+            "commit_comment_edit",
+            "edit_mr_comment",
+            "edit_issue_comment",
+            "reply_thread",
+            "create_release",
+            "edit_release",
+            "update_repo_settings",
+        ] {
+            let body = flat(wiring_body(gitlab, name));
+            assert!(on_stdin(&body), "{name}\n{body}");
+            let restored = format!("{body} run_glab(Some(repo_path), &[\"-f\"], t)");
+            assert!(!on_stdin(&restored), "{name}: the control must flip");
+        }
+        let comment = flat(wiring_body(gitlab, "comment_mr"));
+        assert!(comment.contains("(\"GITLAB_TOKEN\", "), "{comment}");
+        assert!(comment.contains("REVIEW_TOKEN_HOST"), "{comment}");
+    }
+
+    /// A review's summary draft note sends its text as a JSON body and keeps its wrap;
+    /// `bulk_publish` keeps its field-less `run_glab(`, so only `-f` is ruled out.
+    #[test]
+    fn review_summary_sends_its_note_as_a_json_body() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let flat = |body: String| body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = flat(wiring_body(include_str!("gitlab.rs"), "review_submit"));
+        let on_stdin = |body: &str| {
+            !body.contains("\"-f\"")
+                && body.contains(
+                    "json_body_args(\"POST\", &draft_endpoint), \
+                     Some(&glab_fields_json(&[(\"note\",",
+                )
+                && body.contains("The review summary couldn't be saved as a draft")
+        };
+        assert!(on_stdin(&body), "{body}");
+        let restored = format!("{body} run_glab(Some(repo_path), &[\"-f\", &note_arg], t)");
+        assert!(!on_stdin(&restored), "the control must flip");
+        let elsewhere = body.replacen(
+            "&draft_endpoint), Some(&glab_fields_json",
+            "&endpoint), Some(&glab_fields_json",
+            1,
+        );
+        assert!(!on_stdin(&elsewhere), "another endpoint must flip");
+    }
+
+    /// Each parenthesised review wrap embeds `paren_parts`' split of the step's error, bound
+    /// between the error's binding and the wrap, so a multi-line cause closes the
+    /// parenthesis on line one. The roster is every `({first}){rest}` wrap in `review_submit`
+    /// and in `publish_step_error` and `verdict_step_error`, which take their step's error as
+    /// their parameter.
+    #[test]
+    fn review_wraps_split_the_error_they_embed() {
+        use crate::github::repo_meta::tests::wiring_body;
+        const SPLIT: &str = "let (first, rest) = paren_parts(&e);";
+        let rosters: [(&str, &[&str]); 3] = [
+            (
+                "review_submit",
+                &["review comments as drafts before the failure"],
+            ),
+            (
+                "publish_step_error",
+                &["The review's draft notes couldn't be published"],
+            ),
+            (
+                "verdict_step_error",
+                &["The review was posted, but the {action} step failed"],
+            ),
+        ];
+        let split = |body: &str, wrap: &str| {
+            body.find(wrap).is_some_and(|at| {
+                let before = &body[..at];
+                let start = [
+                    before.rfind("if let Err(e)"),
+                    before.rfind("map_err(|e|"),
+                    before.rfind("(e: AppError"),
+                ]
+                .into_iter()
+                .flatten()
+                .max();
+                let tail = &body[at..];
+                let end = tail.find("))").unwrap_or(tail.len());
+                start.is_some_and(|s| {
+                    let seg = &body[s..at];
+                    seg.contains(SPLIT) && seg.matches("let (first, rest)").count() == 1
+                }) && tail[..end].contains("({first}){rest}")
+            })
+        };
+        for (name, wraps) in rosters {
+            let body = wiring_body(include_str!("gitlab.rs"), name);
+            for wrap in wraps {
+                assert!(split(&body, wrap), "{wrap}\n{body}");
+                let call = body[..body.find(wrap).unwrap()].rfind(SPLIT).unwrap();
+                let unsplit = format!(
+                    "{}let (first, rest) = (e.to_string(), String::new());{}",
+                    &body[..call],
+                    &body[call + SPLIT.len()..]
+                );
+                assert!(!split(&unsplit, wrap), "{wrap}: an unsplit error must flip");
+            }
+            assert_eq!(
+                body.matches("({first}){rest}").count(),
+                wraps.len(),
+                "{name}: an unlisted parenthesised wrap"
+            );
+        }
+    }
+
+    /// Each caller hands the step's bound error to its wrap fn itself (read whitespace-free):
+    /// the comment's binding straight into its call, the publish run's error straight into
+    /// `publish_step_error`, and the verdict's past no `return`, `?` or `let e =` /
+    /// `let mut e =` rebind into its own.
+    #[test]
+    fn review_callers_hand_the_error_to_their_wrap() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let source = include_str!("gitlab.rs");
+        let flat = |name: &str| wiring_body(source, name).replace(char::is_whitespace, "");
+        let comment = "ifletErr(e)=comment_mr(repo_path,number,body,false).await{\
+                       returnErr(change_request_comment_error(e));}";
+        let changes = flat("request_changes_mr");
+        assert!(changes.contains(comment), "{changes}");
+        // No statement in the span may rebind `e` (a shadowing `let e =` / `let mut e =`).
+        let rebinds = |span: &str| {
+            ["{", ";", "}"].iter().any(|b| {
+                span.contains(&format!("{b}lete=")) || span.contains(&format!("{b}letmute="))
+            })
+        };
+        let reaches = |body: &str| {
+            let from = body.find("ifletErr(e)=verdict_result{");
+            let to = body.find("returnErr(verdict_step_error(e,action,&landed));}");
+            from.zip(to).is_some_and(|(f, t)| {
+                f < t && {
+                    let span = &body[f..t];
+                    !span.contains("return") && !span.contains('?') && !rebinds(span)
+                }
+            })
+        };
+        let submit = flat("review_submit");
+        assert!(reaches(&submit), "{submit}");
+        let publish =
+            "&publish_endpoint],GLAB_NETWORK_TIMEOUT,).await.map_err(publish_step_error)?;";
+        assert!(submit.contains(publish), "{submit}");
+        // Controls: the publish error wrapped, replaced, or mapped before the hand-off.
+        for (from, to) in [
+            (
+                "map_err(publish_step_error)",
+                "map_err(|e|publish_step_error(AppError::Glab(e.to_string())))",
+            ),
+            (
+                "map_err(publish_step_error)",
+                "map_err(|_|publish_step_error(AppError::Timeout(150)))",
+            ),
+            (
+                ".map_err(publish_step_error)",
+                ".map_err(|e|AppError::Glab(e.to_string())).map_err(publish_step_error)",
+            ),
+        ] {
+            let mutant = submit.replacen(from, to, 1);
+            assert!(mutant != submit && !mutant.contains(publish), "{mutant}");
+        }
+        // Controls: the bound error wrapped before the hand-off, and an early return.
+        let wrapped = "AppError::Glab(e.to_string())";
+        let mutant = changes.replacen(
+            "change_request_comment_error(e)",
+            &format!("change_request_comment_error({wrapped})"),
+            1,
+        );
+        assert!(mutant != changes && !mutant.contains(comment), "{mutant}");
+        let mutant = submit.replacen(
+            "verdict_step_error(e,",
+            &format!("verdict_step_error({wrapped},"),
+            1,
+        );
+        assert!(mutant != submit && !reaches(&mutant), "{mutant}");
+        let early = submit.replacen(
+            "ifletErr(e)=verdict_result{",
+            "ifletErr(e)=verdict_result{returnErr(e);",
+            1,
+        );
+        assert!(
+            early != submit && !reaches(&early),
+            "an early verdict return must flip"
+        );
+        for rebind in ["lete=AppError::Glab(e.to_string());", "letmute=e;"] {
+            let shadowed = submit.replacen(
+                "ifletErr(e)=verdict_result{",
+                &format!("ifletErr(e)=verdict_result{{{rebind}"),
+                1,
+            );
+            assert!(
+                shadowed != submit && !reaches(&shadowed),
+                "a rebind of the verdict error must flip: {rebind}"
+            );
+        }
+    }
+
+    /// An unanswered publish gets its may-or-may-not sentence with the CLI's timeout in its
+    /// parentheses; any other failure keeps the not-submitted sentence over `paren_parts`.
+    /// The tail is checked typed (fails when the shared CLI line changes), derived from
+    /// `write_timed_out` + `timed_out_cause` (still passes then, so the change reads as that
+    /// line's), and by source shape (fails when the fn stops reading the shared line).
+    #[test]
+    fn publish_step_error_names_the_cli_timeout() {
+        let publish = |e: AppError| {
+            let out = publish_step_error(e);
+            assert!(matches!(out, AppError::Glab(_)), "{out:?}");
+            out.to_string()
+        };
+        let timed_out = publish(AppError::Timeout(150));
+        let shared = crate::forge::write_timed_out("GitLab", LandedWrite::Changed, 150);
+        let cause = crate::forge::timed_out_cause(&shared).expect("a CLI line");
+        assert_eq!(
+            timed_out,
+            format!(
+                "GitLab didn't answer in time while publishing the review's draft notes, so \
+                 the review may or may not have been submitted. Check the merge request on \
+                 GitLab before retrying. ({cause})"
+            )
+        );
+        assert_eq!(
+            timed_out,
+            "GitLab didn't answer in time while publishing the review's draft notes, so the \
+             review may or may not have been submitted. Check the merge request on GitLab \
+             before retrying. (GitLab CLI timed out after 150s.)"
+        );
+        assert!(
+            !timed_out.contains("git operation timed out"),
+            "{timed_out}"
+        );
+        assert!(!timed_out.contains('\n'), "{timed_out}");
+        assert_eq!(
+            publish(AppError::Glab("GitLab API error (500): boom".into())),
+            "The review's draft notes couldn't be published, so the review \
+             was not submitted. Check the merge request on GitLab before retrying. (GitLab API \
+             error (500): boom)"
+        );
+        assert_eq!(
+            publish(AppError::Glab(
+                "GitLab API error (500): boom\nsecond line".into()
+            )),
+            "The review's draft notes couldn't be published, so the review \
+             was not submitted. Check the merge request on GitLab before retrying. (GitLab API \
+             error (500): boom)\nsecond line"
+        );
+        // Source shape: the cause comes from the shared line, never a local CLI literal.
+        use crate::github::repo_meta::tests::wiring_body;
+        let shared_cause = |body: &str| {
+            body.contains(
+                "crate::forge::write_timed_out(\"GitLab\", LandedWrite::Changed, seconds)",
+            ) && body.contains("crate::forge::timed_out_cause(&timed_out)")
+                && !body.contains("CLI timed out")
+        };
+        let body = wiring_body(include_str!("gitlab.rs"), "publish_step_error");
+        assert!(shared_cause(&body), "{body}");
+        let local = body.replacen(
+            "let cause = crate::forge::timed_out_cause(&timed_out)",
+            "let cause = Some(format!(\"GitLab CLI timed out after {seconds}s.\"))",
+            1,
+        );
+        assert!(
+            local != body && !shared_cause(&local),
+            "a local CLI literal must flip"
+        );
+    }
+
+    /// A timed-out verdict step or change-request comment gets its own may-or-may-not
+    /// sentence, the timed-out write's cause in its parentheses (none when it carried
+    /// none) and its hedge never repeated; any other failure keeps the old sentence.
+    #[test]
+    fn timed_out_review_steps_say_they_may_have_landed() {
+        let timed_out = || crate::forge::write_timed_out("GitLab", LandedWrite::Changed, 150);
+        let hedge = timed_out().to_string();
+        let hedge = hedge.split('\n').next().unwrap().to_string();
+        let landed =
+            "the 3 review note(s) were already posted successfully — do NOT resubmit them; ";
+        let verdict = |e: AppError, action: &str, landed: &str| {
+            let out = verdict_step_error(e, action, landed);
+            assert!(matches!(out, AppError::Glab(_)), "{out:?}");
+            out.to_string()
+        };
+        let staged = verdict(timed_out(), "approve", landed);
+        assert_eq!(
+            staged,
+            "The review was posted, but GitLab didn't answer in time on the approve step, so it \
+             may or may not have gone through: the 3 review note(s) were already posted \
+             successfully — do NOT resubmit them; check the merge request on GitLab before \
+             running the approve action again. (GitLab CLI timed out after 150s.)"
+        );
+        // A verdict-only review posted nothing, so its sentence starts at the forge.
+        assert_eq!(
+            verdict(timed_out(), "approve", ""),
+            "GitLab didn't answer in time on the approve step, so it may or may not have gone \
+             through: check the merge request on GitLab before running the approve action \
+             again. (GitLab CLI timed out after 150s.)"
+        );
+        assert_eq!(
+            verdict(
+                AppError::WriteTimedOut(hedge.clone()),
+                "request changes",
+                ""
+            ),
+            "GitLab didn't answer in time on the request changes step, so it may or may not \
+             have gone through: check the merge request on GitLab before running the request \
+             changes action again."
+        );
+        assert!(!staged.contains(&hedge), "{staged}");
+        assert_eq!(
+            verdict(
+                AppError::Glab("GitLab API error (500): boom".into()),
+                "approve",
+                landed
+            ),
+            "The review was posted, but the approve step failed: the 3 review note(s) were \
+             already posted successfully — do NOT resubmit them; only re-run the approve action \
+             on GitLab. (GitLab API error (500): boom)"
+        );
+        assert!(verdict(AppError::Timeout(150), "approve", "").contains(" step failed: "));
+
+        let comment = |e: AppError| {
+            let out = change_request_comment_error(e);
+            assert!(matches!(out, AppError::Glab(_)), "{out:?}");
+            out.to_string()
+        };
+        let posted = comment(timed_out());
+        assert_eq!(
+            posted,
+            "Changes were requested, but GitLab didn't answer in time on the comment, so it may \
+             or may not have been posted. Check the merge request on GitLab before posting it \
+             again. (GitLab CLI timed out after 150s.)"
+        );
+        assert!(!posted.contains(&hedge), "{posted}");
+        assert_eq!(
+            comment(AppError::WriteTimedOut(hedge)),
+            "Changes were requested, but GitLab didn't answer in time on the comment, so it may \
+             or may not have been posted. Check the merge request on GitLab before posting it \
+             again."
+        );
+        assert_eq!(
+            comment(AppError::Glab("GitLab API error (500): boom".into())),
+            "Changes were requested, but posting the comment failed: GitLab API error (500): boom"
+        );
+    }
+
+    /// The release and settings builders keep each member's key, value spelling and
+    /// optional rule: GitLab's release `description` is never trimmed, and every settings
+    /// value, the booleans included, is a JSON string.
+    #[test]
+    fn release_and_settings_fields_keep_their_members() {
+        let own = |list: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+            list.iter().map(|(k, v)| (*k, (*v).to_string())).collect()
+        };
+        assert_eq!(
+            release_create_fields("v1", "", "", "  "),
+            own(&[("tag_name", "v1")])
+        );
+        let full = release_create_fields("v1", " main ", " T ", " notes\n");
+        assert_eq!(
+            full,
+            own(&[
+                ("tag_name", "v1"),
+                ("ref", "main"),
+                ("name", "T"),
+                ("description", " notes\n"),
+            ])
+        );
+        let untrimmed = |src: &str| {
+            let body = crate::github::repo_meta::tests::wiring_body(src, "release_edit_fields");
+            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            flat.contains("fields.push((\"description\", notes.to_string()));")
+        };
+        let src = include_str!("gitlab.rs");
+        assert!(untrimmed(src));
+        let trimmed = src.replacen(
+            "(\"description\", notes.to_string())",
+            "(\"description\", notes.trim().to_string())",
+            1,
+        );
+        assert!(!untrimmed(&trimmed), "a trimmed description must flip");
+        assert!(release_edit_fields("", " \n ", false).is_empty());
+        assert_eq!(release_edit_fields(" T ", "", false), own(&[("name", "T")]));
+        assert_eq!(
+            release_edit_fields("", " N ", false),
+            own(&[("description", " N ")])
+        );
+        // The clear signal sends an empty description, and only for empty notes.
+        assert_eq!(
+            release_edit_fields("", "", true),
+            own(&[("description", "")])
+        );
+        assert_eq!(
+            release_edit_fields("", "  ", true),
+            own(&[("description", "")])
+        );
+        assert!(release_edit_fields("", "", false).is_empty());
+        assert_eq!(
+            release_edit_fields("T", " n ", true),
+            own(&[("name", "T"), ("description", " n ")])
+        );
+        assert_eq!(
+            release_edit_fields(" T ", "", true),
+            own(&[("name", "T"), ("description", "")])
+        );
+        assert_eq!(
+            glab_fields_json(&release_edit_fields("", "", true)),
+            r#"{"description":""}"#
+        );
+
+        let input =
+            |default_branch: Option<&str>, on: bool, topics: &[&str]| GitLabRepoSettingsInput {
+                description: "line 1\nline 2".into(),
+                topics: topics.iter().map(|t| (*t).to_string()).collect(),
+                default_branch: default_branch.map(str::to_string),
+                issues_access_level: "enabled".into(),
+                merge_requests_access_level: "private".into(),
+                wiki_access_level: "disabled".into(),
+                snippets_access_level: "enabled".into(),
+                forking_access_level: "private".into(),
+                merge_method: "ff".into(),
+                squash_option: "default_on".into(),
+                remove_source_branch_after_merge: on,
+                only_allow_merge_if_pipeline_succeeds: !on,
+                only_allow_merge_if_all_discussions_are_resolved: on,
+            };
+        let members = |on: &str, off: &str, topics: &str| {
+            own(&[
+                ("description", "line 1\nline 2"),
+                ("topics", topics),
+                ("issues_access_level", "enabled"),
+                ("merge_requests_access_level", "private"),
+                ("wiki_access_level", "disabled"),
+                ("snippets_access_level", "enabled"),
+                ("forking_access_level", "private"),
+                ("merge_method", "ff"),
+                ("squash_option", "default_on"),
+                ("remove_source_branch_after_merge", on),
+                ("only_allow_merge_if_pipeline_succeeds", off),
+                ("only_allow_merge_if_all_discussions_are_resolved", on),
+            ])
+        };
+        assert_eq!(
+            repo_settings_fields(&input(None, true, &[])),
+            members("true", "false", "")
+        );
+        assert_eq!(
+            repo_settings_fields(&input(None, false, &["one"])),
+            members("false", "true", "one")
+        );
+        let mut branched = members("true", "false", "a b,c");
+        branched.push(("default_branch", "main".to_string()));
+        let fields = repo_settings_fields(&input(Some("main"), true, &["a b", "c"]));
+        assert_eq!(fields, branched);
+        let parsed: serde_json::Value = serde_json::from_str(&glab_fields_json(&fields)).unwrap();
+        let object = parsed.as_object().unwrap();
+        assert_eq!(object.len(), 13);
+        assert!(
+            object.values().all(serde_json::Value::is_string),
+            "{parsed}"
+        );
+        assert_eq!(object["remove_source_branch_after_merge"], "true");
+    }
+
+    /// Every field becomes one string member of one object, whatever the text holds.
+    #[test]
+    fn glab_fields_json_sends_every_value_as_a_string() {
+        let tricky = "say \"hi\" \\ C:\\x\r\nnext %NAME% \u{1F600} [bug, ui] \u{0}";
+        let fields = vec![
+            ("title", "[bug, ui]".to_string()),
+            ("description", tricky.to_string()),
+            ("milestone_id", "3".to_string()),
+        ];
+        let parsed: serde_json::Value = serde_json::from_str(&glab_fields_json(&fields)).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "title": "[bug, ui]",
+                "description": tricky,
+                "milestone_id": "3",
+            })
+        );
+        assert_eq!(glab_fields_json(&[]), "{}");
+    }
+
+    /// The pure field builders give each member its key and value spelling, add optional
+    /// members only when set, and carry the text whole in one member.
+    #[test]
+    fn gitlab_field_builders_send_only_the_members_given() {
+        let own = |list: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+            list.iter().map(|(k, v)| (*k, (*v).to_string())).collect()
+        };
+        assert_eq!(note_fields("B"), own(&[("body", "B")]));
+        assert_eq!(
+            edit_issue_fields("T", "B"),
+            own(&[("title", "T"), ("description", "B")])
+        );
+        let labels = vec!["bug".to_string(), "a,b".to_string()];
+        assert_eq!(
+            create_issue_fields("T", "B", &[], &[], None),
+            own(&[("title", "T"), ("description", "B")])
+        );
+        assert_eq!(
+            create_issue_fields("T", "B", &labels, &[7, 42], Some(3)),
+            own(&[
+                ("title", "T"),
+                ("description", "B"),
+                ("labels", "bug,a,b"),
+                ("assignee_ids", "7,42"),
+                ("milestone_id", "3"),
+            ])
+        );
+        assert_eq!(
+            create_issue_fields("T", "B", &[], &[7], None),
+            own(&[("title", "T"), ("description", "B"), ("assignee_ids", "7")])
+        );
+        assert_eq!(
+            create_mr_fields("feat", "main", "Draft: T", "B", &[], &[]),
+            own(&[
+                ("source_branch", "feat"),
+                ("target_branch", "main"),
+                ("title", "Draft: T"),
+                ("description", "B"),
+            ])
+        );
+        assert_eq!(
+            create_mr_fields("feat", "main", "T", "B", &labels, &[7, 42]),
+            own(&[
+                ("source_branch", "feat"),
+                ("target_branch", "main"),
+                ("title", "T"),
+                ("description", "B"),
+                ("labels", "bug,a,b"),
+                ("assignee_ids", "7,42"),
+            ])
+        );
+        // A long text rides its one member whole and unchanged, and no other member.
+        let long = "line\n".repeat(40_000);
+        let whole = |fields: &[(&'static str, String)]| {
+            let holders: Vec<(&str, &str)> = fields
+                .iter()
+                .filter(|(_, v)| v.contains("line\n"))
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect();
+            holders == [("description", long.as_str())]
+        };
+        let fields = edit_issue_fields("T", &long);
+        assert!(whole(&fields));
+        let mut cut = fields.clone();
+        cut[1].1.truncate(10);
+        assert!(!whole(&cut), "a shortened text must flip");
+    }
+
+    #[test]
+    fn rewrite_body_replaces_every_reference() {
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(n, u)| (n.to_string(), u.to_string()))
+                .collect()
+        };
+        let body = "![a](image-1.png) text ![b](image-11.png) again [link](image-1.png)";
+        assert_eq!(
+            rewrite_body(
+                body,
+                &pairs(&[
+                    ("image-1.png", "/uploads/aa/image-1.png"),
+                    ("image-11.png", "/uploads/bb/image-11.png"),
+                ])
+            ),
+            "![a](/uploads/aa/image-1.png) text ![b](/uploads/bb/image-11.png) again [link](/uploads/aa/image-1.png)"
+        );
+        // A prefix name never rewrites the longer one, in either order.
+        assert_eq!(
+            rewrite_body(
+                "![x](image-11.png)",
+                &pairs(&[("image-1.png", "/uploads/aa/image-1.png")])
+            ),
+            "![x](image-11.png)"
+        );
+        assert_eq!(
+            rewrite_body(
+                "![x](image-1.png) ![y](image-11.png)",
+                &pairs(&[
+                    ("image-11.png", "/uploads/bb/image-11.png"),
+                    ("image-1.png", "/uploads/aa/image-1.png"),
+                ])
+            ),
+            "![x](/uploads/aa/image-1.png) ![y](/uploads/bb/image-11.png)"
+        );
+        assert_eq!(rewrite_body("no refs", &[]), "no refs");
+    }
+
+    #[test]
+    fn upload_reply_needs_a_project_upload_url() {
+        let ok = r#"{"id":1,"alt":"image-1","url":"/uploads/0123abcd/image-1.png","full_path":"/-/project/1/uploads/0123abcd/image-1.png","markdown":"![image-1](/uploads/0123abcd/image-1.png)"}"#;
+        assert_eq!(
+            upload_outcome(UploadVerb::Posted, "image-1.png", &out(0, ok, "")).unwrap(),
+            "/uploads/0123abcd/image-1.png"
+        );
+        for url in [
+            "/uploads/0123456789abcdef0123456789abcdef/image-1.png",
+            "/uploads/ab/a.b-c_d.webp",
+            "/uploads/ab/..png",
+            "/uploads/abc/a%20b.png",
+        ] {
+            assert!(upload_url_ok(url), "{url}");
+        }
+        let unreadable =
+            "Nothing was posted. GitLab didn't accept image-1.png: GitLab's reply couldn't be read.";
+        for reply in [
+            "<html>Created</html>",
+            "{}",
+            r#"{"url":null}"#,
+            r#"{"url":"https://evil.example/x.png"}"#,
+            r#"{"url":"/uploads/a b.png"}"#,
+            r#"{"url":"/uploads/a).png"}"#,
+            r#"{"url":"/uploads/a(.png"}"#,
+            r#"{"url":"uploads/x.png"}"#,
+            r#"{"url":"/uploads/abc\\"}"#,
+            r#"{"url":"/uploads/a\\b/x.png"}"#,
+            r#"{"url":"/uploads/a<b/x.png"}"#,
+            r#"{"url":"/uploads/ab/x>.png"}"#,
+            r#"{"url":"/uploads/ab/x\u0000.png"}"#,
+            r#"{"url":"/uploads/ab/x\u001b.png"}"#,
+            r#"{"url":"/uploads/ab/x\u007f.png"}"#,
+            r#"{"url":"/uploads/../../-/x"}"#,
+            r#"{"url":"/uploads/ab/../x.png"}"#,
+            r#"{"url":"/uploads/./x.png"}"#,
+            r#"{"url":"/uploads/ab/.."}"#,
+            r#"{"url":"/uploads/%2e%2e/%2e%2e/x"}"#,
+            r#"{"url":"/uploads/.%2E/x"}"#,
+            r#"{"url":"/uploads/%2E/x"}"#,
+        ] {
+            assert_eq!(
+                glab_msg(upload_outcome(
+                    UploadVerb::Posted,
+                    "image-1.png",
+                    &out(0, reply, "")
+                )),
+                unreadable,
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_refusals_name_the_file_and_reason() {
+        let refused = |stderr: &str| {
+            glab_msg(upload_outcome(
+                UploadVerb::Posted,
+                "image-1.png",
+                &out(1, "", stderr),
+            ))
+        };
+        let too_large =
+            "Nothing was posted. GitLab didn't accept image-1.png: it is larger than this project allows.";
+        assert_eq!(
+            refused("glab: Request Entity Too Large (HTTP 413)"),
+            too_large
+        );
+        assert_eq!(refused("glab: HTTP 413\n"), too_large);
+        assert_eq!(
+            refused("glab: 403 Forbidden (HTTP 403)"),
+            "Nothing was posted. GitLab didn't accept image-1.png: 403 Forbidden (HTTP 403)."
+        );
+        assert_eq!(
+            refused("  glab: something broke.\n"),
+            "Nothing was posted. GitLab didn't accept image-1.png: something broke."
+        );
+        assert_eq!(
+            refused(""),
+            "Nothing was posted. GitLab didn't accept image-1.png: glab exited with code 1."
+        );
+        assert!(matches!(
+            upload_refusal(
+                UploadVerb::Posted,
+                "image-2.png",
+                &AppError::GlabNotFound.to_string()
+            ),
+            AppError::Glab(ref m)
+                if m == "Nothing was posted. GitLab didn't accept image-2.png: GitLab CLI (glab) not found."
+        ));
+    }
+
+    // One builder, three verbs: a comment or create says "posted", an edit says "saved", and
+    // a merge request whose branch is pushed says neither (the pushed lead wraps it).
+    #[test]
+    fn upload_refusals_lead_by_verb() {
+        let refusal = |verb| match upload_refusal(verb, "image-1.png", UPLOAD_UNREADABLE) {
+            AppError::Glab(m) => m,
+            other => panic!("expected AppError::Glab, got {other:?}"),
+        };
+        assert_eq!(
+            refusal(UploadVerb::Posted),
+            "Nothing was posted. GitLab didn't accept image-1.png: GitLab's reply couldn't be read."
+        );
+        assert_eq!(
+            refusal(UploadVerb::Saved),
+            "Nothing was saved. GitLab didn't accept image-1.png: GitLab's reply couldn't be read."
+        );
+        assert_eq!(
+            glab_msg(upload_outcome(
+                UploadVerb::Saved,
+                "image-1.png",
+                &out(1, "", "glab: HTTP 413\n")
+            )),
+            "Nothing was saved. GitLab didn't accept image-1.png: it is larger than this project allows."
+        );
+        assert_eq!(
+            refusal(UploadVerb::AfterPush),
+            "GitLab didn't accept image-1.png: GitLab's reply couldn't be read."
+        );
+        assert_eq!(
+            glab_msg(upload_outcome(
+                UploadVerb::AfterPush,
+                "image-1.png",
+                &out(1, "", "glab: HTTP 413\n")
+            )),
+            "GitLab didn't accept image-1.png: it is larger than this project allows."
+        );
+    }
+
+    /// Only `create_mr` passes the after-push verb, and it passes no other; every other
+    /// route keeps its "Nothing was …" refusal.
+    #[test]
+    fn only_the_pushed_merge_request_uploads_with_the_after_push_verb() {
+        let production = production_text(include_str!("gitlab.rs"));
+        let pinned = |production: &str| {
+            let bodies = fn_bodies(production);
+            let naming: Vec<&str> = bodies
+                .iter()
+                .filter(|(_, body)| body.contains("::AfterPush"))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            let mr = bodies
+                .iter()
+                .find(|(name, _)| name == "create_mr")
+                .map_or("", |(_, body)| body.as_str());
+            naming == ["lead", "create_mr"]
+                && mr.matches("UploadVerb::AfterPush").count() == 1
+                && !mr.contains("UploadVerb::Posted")
+        };
+        assert!(pinned(&production));
+        let posted = production.replacen("UploadVerb::AfterPush", "UploadVerb::Posted", 1);
+        assert_ne!(posted, production);
+        assert!(!pinned(&posted), "create_mr passing Posted must flip");
+        let note = "staged, UploadVerb::Posted)";
+        let shared = production.replacen(note, "staged, UploadVerb::AfterPush)", 1);
+        assert_ne!(shared, production);
+        assert!(
+            !pinned(&shared),
+            "post_note_with_images passing it must flip"
+        );
+    }
+
+    /// The distinct functions of `production` that call the write helper, definition
+    /// excluded.
+    fn write_helper_callers(production: &str) -> Vec<String> {
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut callers: Vec<String> = production
+            .match_indices("glab_write_fields(")
+            .map(|(at, _)| &production[..at])
+            .filter(|before| !before.ends_with("fn ") && !before.ends_with(ident))
+            .map(enclosing_fn)
+            .collect();
+        callers.sort();
+        callers.dedup();
+        callers
+    }
+
+    /// A timed-out GitLab write says it may have landed: the helper maps its one run
+    /// once, and each of its callers passes exactly its own write kind.
+    #[test]
+    fn every_gitlab_write_hedges_a_timeout_through_its_one_map() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let source = include_str!("gitlab.rs");
+        let helper = wiring_body(source, "glab_write_fields");
+        let mapped = |body: &str| {
+            body.matches("timed_out_write(").count() == 1
+                && precedes(body, "run_glab_ex(", "timed_out_write(")
+        };
+        assert!(mapped(&helper), "{helper}");
+        let deleted = helper.replacen("timed_out_write(", "mapped(", 1);
+        assert!(!mapped(&deleted), "the delete control must flip");
+
+        // Full tokens, noun included, so a caller passing another kind's noun goes red.
+        let posted = "LandedWrite::Posted";
+        let mr_saved = "LandedWrite::Saved(\"merge request\")";
+        let issue_saved = "LandedWrite::Saved(\"issue\")";
+        let issue_created = "LandedWrite::Created(\"issue\")";
+        let mr_created = "LandedWrite::CreatedAfterPush(\"merge request\")";
+        let comment_saved = "LandedWrite::Saved(\"comment\")";
+        let release_created = "LandedWrite::Created(\"release\")";
+        let release_saved = "LandedWrite::Saved(\"release\")";
+        let settings_saved = "LandedWrite::Saved(\"project settings\")";
+        let kinds = [
+            posted,
+            mr_saved,
+            issue_saved,
+            issue_created,
+            mr_created,
+            comment_saved,
+            release_created,
+            release_saved,
+            settings_saved,
+        ];
+        // `commit_comment_create`'s positioned arm maps its own run, so it passes twice.
+        let roster = [
+            ("post_note_with_images", posted, 1),
+            ("comment_mr", posted, 1),
+            ("comment_issue", posted, 1),
+            ("edit_mr_in", mr_saved, 1),
+            ("edit_issue_in", issue_saved, 1),
+            ("create_issue_in", issue_created, 1),
+            ("create_mr", mr_created, 1),
+            ("commit_comment_create", posted, 2),
+            ("commit_comment_edit", comment_saved, 1),
+            ("edit_mr_comment", comment_saved, 1),
+            ("edit_issue_comment", comment_saved, 1),
+            ("reply_thread", posted, 1),
+            ("create_release", release_created, 1),
+            ("edit_release", release_saved, 1),
+            ("update_repo_settings", settings_saved, 1),
+        ];
+        let passes_only = |body: &str, kind: &str, count: usize| {
+            kinds
+                .iter()
+                .all(|k| body.matches(k).count() == if *k == kind { count } else { 0 })
+        };
+        for (name, kind, count) in roster {
+            let body = wiring_body(source, name);
+            assert!(passes_only(&body, kind, count), "{name}: {body}");
+        }
+        let create_mr = wiring_body(source, "create_mr").replacen(
+            "LandedWrite::CreatedAfterPush(",
+            "LandedWrite::Created(",
+            1,
+        );
+        let swapped = !passes_only(&create_mr, mr_created, 1);
+        assert!(swapped, "the swap control must flip");
+        let edit_mr = wiring_body(source, "edit_mr_in").replacen(mr_saved, issue_saved, 1);
+        let renamed = !passes_only(&edit_mr, mr_saved, 1);
+        assert!(renamed, "the noun control must flip");
+
+        // Both commit-comment arms hedge: the positioned arm's own map follows its run.
+        let flat = |body: String| body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let commit = flat(wiring_body(source, "commit_comment_create"));
+        let arm_map =
+            ".map_err(|e| crate::forge::timed_out_write(e, \"GitLab\", LandedWrite::Posted))";
+        let both_arms = |body: &str| {
+            passes_only(body, posted, 2)
+                && body.contains(arm_map)
+                && precedes(body, "run_glab_ex(", "timed_out_write(")
+        };
+        assert!(both_arms(&commit), "{commit}");
+        let unmapped = commit.replacen(arm_map, "", 1);
+        assert_ne!(unmapped, commit);
+        assert!(!both_arms(&unmapped), "a dropped arm map must flip");
+
+        let production = production_text(source);
+        let mut names: Vec<&str> = roster.iter().map(|(name, _, _)| *name).collect();
+        names.sort_unstable();
+        assert_eq!(write_helper_callers(&production), names);
+        let rogue = format!("{production}\nfn rogue() {{\n    glab_write_fields(x);\n}}\n");
+        assert_ne!(
+            write_helper_callers(&rogue),
+            names,
+            "an unlisted caller must flip"
+        );
+    }
+
+    /// Calls of `token` (ending in `(`) in `body` that no identifier character precedes.
+    fn calls(body: &str, token: &str) -> usize {
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        body.match_indices(token)
+            .filter(|&(at, _)| !body[..at].ends_with(ident))
+            .count()
+    }
+
+    /// Every function of `production` at any indent, as (name, body): its declaration line
+    /// through the `}` line at its own indent, `//` lines dropped. A multi-line function
+    /// with no such closing line panics, since where it ends is not known.
+    fn fn_bodies(production: &str) -> Vec<(String, String)> {
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let lines: Vec<&str> = production.lines().collect();
+        let mut found = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let name = trimmed
+                .match_indices("fn ")
+                .filter(|&(i, _)| !trimmed[..i].ends_with(ident))
+                .find_map(|(i, _)| {
+                    let rest = &trimmed[i + 3..];
+                    let name = &rest[..rest.find(|c: char| !ident(c)).unwrap_or(rest.len())];
+                    let next = rest[name.len()..].chars().next();
+                    (!name.is_empty() && matches!(next, Some('(' | '<'))).then_some(name)
+                });
+            let Some(name) = name else {
+                continue;
+            };
+            let close = format!("{}}}", &line[..line.len() - trimmed.len()]);
+            let end = if trimmed.ends_with('}') || trimmed.ends_with(';') {
+                at
+            } else {
+                (at..lines.len())
+                    .find(|&i| lines[i] == close)
+                    .unwrap_or_else(|| panic!("no closing line for {name}"))
+            };
+            let body: Vec<&str> = lines[at..=end]
+                .iter()
+                .copied()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect();
+            found.push((name.to_string(), body.join("\n")));
+        }
+        found
+    }
+
+    /// The functions of `production` whose body holds a write-method literal and a call
+    /// of one of `runners`, sorted.
+    fn write_fns(production: &str, runners: &[&str]) -> Vec<String> {
+        let methods = ["\"POST\"", "\"PUT\"", "\"DELETE\"", "\"PATCH\""];
+        let mut names: Vec<String> = fn_bodies(production)
+            .into_iter()
+            .filter(|(_, body)| {
+                methods.iter().any(|m| body.contains(m))
+                    && runners.iter().any(|r| calls(body, r) > 0)
+            })
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Every GitLab write run hedges a timeout or is listed as bare on purpose. The roster
+    /// is closed by computing every production function that holds a write-method literal
+    /// and a runner or helper call (`merge_mr_fields` builds fields and runs nothing, so it
+    /// stays out). Out of its sight: a write with no method literal (the rows
+    /// `set_mr_draft`, `upload_release_asset`, `request_changes_mr` and the call-site row
+    /// `set_pr_reviewers` are pinned by name only) and a write outside gitlab.rs. The
+    /// computed set holds only writes whose method token is a literal in their own function,
+    /// so a porcelain subcommand, a GraphQL mutation or arguments built elsewhere are
+    /// invisible to it.
+    #[test]
+    fn every_gitlab_write_route_hedges_or_is_listed() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let source = include_str!("gitlab.rs");
+        let production = production_text(source);
+
+        // Full tokens, noun included, so a row passing another kind's noun goes red.
+        let changed = "LandedWrite::Changed";
+        let posted = "LandedWrite::Posted";
+        let fork = "LandedWrite::Created(\"fork\")";
+        let pipeline = "LandedWrite::Created(\"pipeline\")";
+        let time_entry = "LandedWrite::Created(\"time entry\")";
+        let hook_created = "LandedWrite::Created(\"webhook\")";
+        let hook_saved = "LandedWrite::Saved(\"webhook\")";
+        let kinds = [
+            changed,
+            posted,
+            fork,
+            pipeline,
+            time_entry,
+            hook_created,
+            hook_saved,
+        ];
+        let runners = ["run_glab(", "run_glab_ex(", "run_glab_raw("];
+        let map = ".map_err(|e| crate::forge::timed_out_write(";
+        // A runner call is bare unless the map follows its `.await`.
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let bare_of = |body: &str, runners: &[&str]| -> usize {
+            runners
+                .iter()
+                .flat_map(|r| body.match_indices(r))
+                .filter(|&(at, _)| !body[..at].ends_with(ident))
+                .filter(|&(at, _)| {
+                    let rest = &body[at..];
+                    !rest
+                        .find(".await")
+                        .is_some_and(|w| rest[w + 6..].trim_start().starts_with(map))
+                })
+                .count()
+        };
+        let bare = |body: &str| bare_of(body, &runners);
+        let row_ok = |body: &str, passed: &[&str], hedges: usize, bare_runs: usize| {
+            calls(body, "glab_write(") + calls(body, "timed_out_write(") == hedges
+                && bare(body) == bare_runs
+                && kinds
+                    .iter()
+                    .all(|k| body.matches(k).count() == passed.iter().filter(|p| *p == k).count())
+        };
+
+        // (name, kinds it passes, hedges, bare runner calls)
+        type Row<'a> = (&'a str, &'a [&'a str], usize, usize);
+        let hedged: &[Row] = &[
+            ("commit_comment_delete", &[changed], 1, 0),
+            ("set_mr_state", &[changed], 1, 0),
+            ("set_mr_draft", &[changed], 1, 0),
+            ("delete_mr_comment", &[changed], 1, 0),
+            ("approve_pr", &[changed], 1, 0),
+            ("unapprove_pr", &[changed], 1, 0),
+            ("request_changes_mr", &[changed], 1, 0),
+            ("cancel_auto_merge_mr", &[changed], 1, 0),
+            ("set_issue_state", &[changed], 1, 0),
+            ("delete_issue_comment", &[changed], 1, 0),
+            ("lock_issue", &[changed], 1, 0),
+            ("move_issue", &[changed], 1, 1),
+            ("delete_issue", &[changed], 1, 0),
+            ("set_issue_milestone", &[changed], 1, 0),
+            ("set_issue_confidential", &[changed], 1, 0),
+            ("set_issue_due_date", &[changed], 1, 0),
+            ("resolve_thread", &[changed], 1, 0),
+            ("add_reaction", &[changed], 1, 0),
+            ("remove_reaction", &[changed], 1, 1),
+            ("edit_labels", &[changed], 1, 0),
+            ("set_target_assignees", &[changed], 1, 0),
+            ("remove_fork_relationship", &[changed], 1, 0),
+            ("repo_set_star", &[changed], 1, 0),
+            ("retry_run", &[changed], 1, 0),
+            ("cancel_run", &[changed], 1, 0),
+            ("play_job", &[changed], 1, 0),
+            ("retry_job", &[changed], 1, 0),
+            ("delete_release", &[changed, changed], 2, 0),
+            ("upload_release_asset", &[changed], 1, 0),
+            ("delete_release_asset", &[changed], 1, 1),
+            ("rename_repo", &[changed], 1, 0),
+            ("set_archived", &[changed], 1, 0),
+            ("set_visibility", &[changed], 1, 0),
+            ("transfer_repo", &[changed], 1, 0),
+            ("delete_repo", &[changed], 1, 0),
+            ("add_member", &[changed], 1, 1),
+            ("update_member", &[changed], 1, 0),
+            ("remove_member", &[changed], 1, 0),
+            ("delete_hook", &[changed], 1, 0),
+            ("test_hook", &[changed], 1, 0),
+            ("hook_event_resend", &[changed], 1, 0),
+            ("delete_variable", &[changed], 1, 0),
+            ("create_protected_branch", &[changed], 1, 0),
+            ("update_protected_branch", &[changed], 1, 0),
+            ("delete_protected_branch", &[changed], 1, 0),
+            ("write_time", &[time_entry, changed], 1, 0),
+            ("link_issue", &[changed], 1, 0),
+            ("unlink_issue", &[changed], 1, 0),
+            ("thread_create", &[posted], 1, 0),
+            ("run_pipeline", &[pipeline], 1, 0),
+            ("create_hook", &[hook_created], 1, 0),
+            ("update_hook", &[hook_saved], 1, 0),
+            ("set_variable", &[changed], 1, 0),
+            ("merge_mr_inner", &[changed], 1, 1),
+            ("fork_repo", &[fork], 1, 0),
+            ("star_repo", &[changed], 1, 0),
+            ("set_pr_reviewers", &[changed], 1, 0),
+        ];
+        // Bare on purpose: an upload is not the write, a review's draft notes and publish
+        // step are the review's own wraps, and the reviewer helper is hedged only at
+        // `set_pr_reviewers`' call (`request_changes_mr`'s add and two restores stay bare).
+        let bare_rows: &[Row] = &[
+            ("glab_upload", &[], 0, 1),
+            ("review_submit", &[], 0, 3),
+            ("set_mr_reviewer_ids", &[], 0, 1),
+        ];
+        for &(name, passed, hedges, bare_runs) in hedged.iter().chain(bare_rows) {
+            let body = wiring_body(source, name);
+            assert!(row_ok(&body, passed, hedges, bare_runs), "{name}: {body}");
+        }
+        assert_eq!(
+            hedged.iter().map(|row| row.2).sum::<usize>(),
+            58,
+            "the hedged write runs"
+        );
+        // The reviewer write's map sits in the call's own statement, never on the read-back.
+        let same_statement = |body: &str| {
+            body.find("set_mr_reviewer_ids(").is_some_and(|call| {
+                body[call..]
+                    .find("timed_out_write(")
+                    .is_some_and(|map| !body[call..call + map].contains(';'))
+            })
+        };
+        let set_pr = wiring_body(source, "set_pr_reviewers");
+        assert!(same_statement(&set_pr), "{set_pr}");
+        let map =
+            ".map_err(|e| crate::forge::timed_out_write(e, \"GitLab\", LandedWrite::Changed))";
+        let unmapped = set_pr.replacen(map, "", 1);
+        assert_ne!(unmapped, set_pr);
+        let read_back = "mr_reviewers(repo_path, &enc, number)\n        .await";
+        let moved = unmapped.replacen(read_back, &format!("{read_back}{map}"), 1);
+        assert_ne!(moved, unmapped);
+        assert!(!same_statement(&moved), "a map on the read-back must flip");
+        assert!(precedes(&moved, "set_mr_reviewer_ids(", "timed_out_write("));
+        let request = wiring_body(source, "request_changes_mr");
+        assert_eq!(calls(&request, "set_mr_reviewer_ids("), 3, "{request}");
+
+        // The roster is the computed set: the hedged-before rows, this test's rows with a
+        // method literal, and the bare rows.
+        let token_less = [
+            "set_mr_draft",
+            "upload_release_asset",
+            "request_changes_mr",
+            "set_pr_reviewers",
+        ];
+        let hedged_before = [
+            "post_note_with_images",
+            "comment_mr",
+            "comment_issue",
+            "edit_mr_in",
+            "edit_issue_in",
+            "create_issue_in",
+            "create_mr",
+            "commit_comment_create",
+            "commit_comment_edit",
+            "edit_mr_comment",
+            "edit_issue_comment",
+            "reply_thread",
+            "create_release",
+            "edit_release",
+            "update_repo_settings",
+        ];
+        let mut expected: Vec<String> = hedged
+            .iter()
+            .chain(bare_rows)
+            .map(|row| row.0)
+            .filter(|name| !token_less.contains(name))
+            .chain(hedged_before)
+            .map(str::to_string)
+            .collect();
+        expected.sort();
+        assert_eq!(expected.len(), 71);
+        let tokens = [
+            "run_glab(",
+            "run_glab_ex(",
+            "run_glab_raw(",
+            "run_glab_raw_for_repo(",
+            "run_glab_api_for_account(",
+            "run_glab_api_for_host(",
+            "run_glab_api_for_repo_host(",
+            "glab_write_fields(",
+            "glab_write(",
+        ];
+        assert_eq!(write_fns(&production, &tokens), expected);
+        let rogue = format!(
+            "{production}\nfn rogue() {{\n    run_glab(x, &[\"api\", \"--method\", \"POST\"]);\n}}\n"
+        );
+        assert_ne!(
+            write_fns(&rogue, &tokens),
+            expected,
+            "an unlisted write must flip"
+        );
+        let blind: Vec<&str> = tokens
+            .iter()
+            .copied()
+            .filter(|t| *t != "glab_write(")
+            .collect();
+        assert_ne!(
+            write_fns(&production, &blind),
+            expected,
+            "a token set without the helper must flip"
+        );
+
+        // The helper maps its one run once.
+        let helper = wiring_body(source, "glab_write");
+        let mapped = |body: &str| {
+            calls(body, "run_glab(") == 1
+                && calls(body, "timed_out_write(") == 1
+                && precedes(body, "run_glab(", "timed_out_write(")
+        };
+        assert!(mapped(&helper), "{helper}");
+        let unmapped = helper.replacen("timed_out_write(", "mapped(", 1);
+        assert!(!mapped(&unmapped), "a deleted helper map must flip");
+
+        // Controls on the rows.
+        let row = |name: &str| {
+            *hedged
+                .iter()
+                .chain(bare_rows)
+                .find(|row| row.0 == name)
+                .unwrap()
+        };
+        let flips = |name: &str, from: &str, to: &str| {
+            let (_, passed, hedges, bare_runs) = row(name);
+            let body = wiring_body(source, name);
+            let mutated = body.replacen(from, to, 1);
+            assert_ne!(mutated, body, "{name}: {from}");
+            !row_ok(&mutated, passed, hedges, bare_runs)
+        };
+        assert!(
+            flips("retry_run", "glab_write(", "run_glab("),
+            "a reverted write"
+        );
+        assert!(flips("fork_repo", fork, pipeline), "a swapped noun");
+        assert!(
+            flips("set_mr_reviewer_ids", "run_glab(", "glab_write("),
+            "a hedged reviewer helper"
+        );
+        let review = ["review", "submit"].join("_");
+        assert!(
+            flips(&review, "run_glab(", "glab_write("),
+            "a hedged review publish"
+        );
+        assert!(
+            flips(&review, "run_glab(", "timed_out_write(run_glab("),
+            "a mapped review publish"
+        );
+
+        // Rows with a bare run beside the hedged one: the hedge sits on the write. A read
+        // comes first and stays on `run_glab(`, the write follows on `glab_write(`.
+        let read_first = |body: &str| precedes(body, "run_glab(", "glab_write(");
+        for name in [
+            "move_issue",
+            "remove_reaction",
+            "delete_release_asset",
+            "add_member",
+        ] {
+            let body = wiring_body(source, name);
+            assert!(read_first(&body), "{name}: {body}");
+            let swapped = swap_first(&body, "run_glab(", "glab_write(");
+            assert!(row_ok(&swapped, &[changed], 1, 1), "{name}: counts hold");
+            assert!(!read_first(&swapped), "{name}: a hedged read must flip");
+        }
+        // The merge's map follows its stdin-body run; the attribute PUT ahead of it stays bare.
+        let merge_mapped = |body: &str| {
+            bare_of(body, &["run_glab("]) == 1
+                && bare_of(body, &["run_glab_ex(", "run_glab_raw("]) == 0
+                && precedes(body, "run_glab_ex(", "timed_out_write(")
+        };
+        let merge = wiring_body(source, "merge_mr_inner");
+        assert!(merge_mapped(&merge), "{merge}");
+        let merge_map = concat!(
+            ".map_err(|e| crate::forge::timed_out_write(",
+            "e, \"GitLab\", LandedWrite::Changed))"
+        );
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let merge = flat(&merge);
+        assert!(merge.contains(merge_map), "{merge}");
+        let put = merge.find("run_glab(").unwrap();
+        let put_await = put + merge[put..].find(".await").unwrap() + ".await".len();
+        let put_mapped = format!("{}{merge_map}{}", &merge[..put_await], &merge[put_await..]);
+        let reword = ".map_err(|e| reword_merge_refusal(e, when_pipeline_succeeds))?";
+        let moved = put_mapped.replacen(
+            &format!(".await {merge_map} {reword}"),
+            &format!(".await {reword}"),
+            1,
+        );
+        assert!(row_ok(&moved, &[changed], 1, 1), "the counts hold: {moved}");
+        assert!(!merge_mapped(&moved), "a map moved onto the PUT must flip");
+
+        // The add-spent-time branch is the one that passes the time-entry kind.
+        let time_kind = concat!(
+            r#"let write = if suffix == "add_spent_time" { LandedWrite::Created("time entry") }"#,
+            r#" else { LandedWrite::Changed };"#
+        );
+        let time = flat(&wiring_body(source, "write_time"));
+        assert!(time.contains(time_kind), "{time}");
+        let arms = swap_first(&time, time_entry, changed);
+        assert!(
+            row_ok(&arms, &[time_entry, changed], 1, 0),
+            "the counts hold"
+        );
+        assert!(!arms.contains(time_kind), "swapped arms must flip");
+    }
+
+    /// A change request whose own run timed out may have landed, so the viewer it added
+    /// stays a reviewer; any other failure removes them again.
+    #[test]
+    fn a_timed_out_change_request_keeps_its_reviewer() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let guard = "!matches!(e, AppError::WriteTimedOut(_))";
+        let restore = "let _ = set_mr_reviewer_ids(";
+        let guarded = |body: &str| {
+            body.split_once("if let Err(e) = mutation_result")
+                .is_some_and(|(before, rest)| {
+                    !before.contains("WriteTimedOut")
+                        && rest
+                            .find(guard)
+                            .zip(rest.find(restore))
+                            .is_some_and(|(g, r)| g < r)
+                })
+        };
+        let body = wiring_body(include_str!("gitlab.rs"), "request_changes_mr");
+        assert!(guarded(&body), "{body}");
+        let unguarded = body.replacen(&format!(" && {guard}"), "", 1);
+        assert_ne!(unguarded, body);
+        assert!(!guarded(&unguarded), "a dropped guard must flip");
+        let moved = unguarded.replacen(restore, &format!("if {guard} {{ {restore}"), 1);
+        assert!(!guarded(&moved), "a guard on the earlier restore must flip");
+    }
+
+    /// An upload that timed out never ran the write, so it keeps "Nothing was posted",
+    /// never the may-have-landed sentence.
+    #[test]
+    fn an_upload_timeout_keeps_the_nothing_was_posted_refusal() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let reason = AppError::Timeout(120).to_string();
+        assert_eq!(
+            upload_refusal(UploadVerb::Posted, "image-1.png", &reason).to_string(),
+            "Nothing was posted. GitLab didn't accept image-1.png: git operation timed out after 120s."
+        );
+        // After the push it is still a refusal, under the pushed lead.
+        let refused = upload_refusal(UploadVerb::AfterPush, "image-1.png", &reason);
+        let pushed = mr_post_error(refused);
+        let want = "The branch was pushed, but creating the merge request failed: GitLab didn't accept image-1.png: git operation timed out after 120s.";
+        assert!(
+            matches!(&pushed, AppError::Glab(m) if m == want),
+            "{pushed:?}"
+        );
+        let refuses =
+            |body: &str| body.contains("upload_refusal(") && !body.contains("timed_out_write(");
+        let upload = wiring_body(include_str!("gitlab.rs"), "glab_upload");
+        assert!(refuses(&upload), "{upload}");
+        let hedged = upload.replacen("upload_refusal(", "timed_out_write(", 1);
+        assert!(!refuses(&hedged), "the control must flip");
+    }
+
+    /// The origin check compares the raw URLs, trimmed: a project path compare would pass
+    /// a host or scheme change.
+    #[test]
+    fn the_origin_check_compares_the_raw_url() {
+        let captured = "https://gitlab.example/g/p.git";
+        for fresh in [
+            captured,
+            "https://gitlab.example/g/p.git\n",
+            " https://gitlab.example/g/p.git \r\n",
+        ] {
+            assert!(origin_unchanged(captured, fresh), "{fresh:?}");
+        }
+        for fresh in [
+            "https://gitlab.example/g/other.git",
+            "https://gitlab.other/g/p.git",
+            "git@gitlab.example:g/p.git",
+            "ssh://git@gitlab.example/g/p.git",
+            "",
+        ] {
+            assert!(!origin_unchanged(captured, fresh), "{fresh:?}");
+        }
+    }
+
+    /// The origin check re-reads `origin` with git itself, never through the remote-URL
+    /// cache, and drops the cached URL when it refuses.
+    #[test]
+    fn the_origin_check_reads_origin_uncached() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let uncached = |body: &str| {
+            calls(body, "run_git(") == 1
+                && !body.contains("git_remote_url(")
+                && precedes(body, "invalidate_remote_url_cache(", "MOVED_ORIGIN_REFUSAL")
+        };
+        let body = wiring_body(include_str!("gitlab.rs"), "refuse_moved_origin");
+        assert!(uncached(&body), "{body}");
+        let cached = body.replacen(
+            "crate::git::runner::run_git(",
+            "crate::git::remote::git_remote_url(",
+            1,
+        );
+        assert_ne!(cached, body);
+        assert!(!uncached(&cached), "a cached read must flip");
+        let kept = body.replacen("invalidate_remote_url_cache(", "kept(", 1);
+        assert!(!uncached(&kept), "a refusal that keeps the cache must flip");
+    }
+
+    /// git in a throwaway repo, on the test hang guard.
+    async fn origin_git(repo: &str, args: &[&str]) {
+        crate::git::runner::run_git(Some(repo), args, crate::git::runner::TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+    }
+
+    /// With `origin` repointed behind the warm remote-URL cache, the check refuses with
+    /// its sentence and drops the cached URL; an unchanged `origin` passes.
+    #[tokio::test]
+    async fn the_origin_check_refuses_a_repointed_origin() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-gitlab-origin-check-")
+            .tempdir()
+            .unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        let (a, b) = (
+            "https://gitlab.example/g/a.git",
+            "https://gitlab.example/g/b.git",
+        );
+        origin_git(&repo, &["init", "-q", "-b", "main"]).await;
+        origin_git(&repo, &["config", "user.name", "Test"]).await;
+        origin_git(&repo, &["config", "user.email", "test@example.com"]).await;
+        origin_git(&repo, &["remote", "add", "origin", a]).await;
+        let read = || crate::git::remote::git_remote_url(repo.clone(), "origin".to_string());
+        let captured = read().await.unwrap();
+        assert_eq!(captured, a);
+        refuse_moved_origin(&repo, &captured).await.unwrap();
+        // A terminal `set-url`: the app's cache is not told.
+        origin_git(&repo, &["remote", "set-url", "origin", b]).await;
+        let refused = refuse_moved_origin(&repo, &captured).await;
+        assert!(
+            matches!(&refused, Err(AppError::Glab(m)) if m == MOVED_ORIGIN_REFUSAL),
+            "{refused:?}"
+        );
+        assert_eq!(
+            MOVED_ORIGIN_REFUSAL,
+            "The origin remote doesn't match the one this merge request was prepared for, so nothing was pushed. Try again."
+        );
+        assert_eq!(read().await.unwrap(), b, "the refusal drops the cached URL");
+        refuse_moved_origin(&repo, b).await.unwrap();
+    }
+
+    /// A failed re-read (no `origin`) says nothing was pushed under kind `glab`, never the
+    /// refusal, never a `git` kind and never Ok.
+    #[tokio::test]
+    async fn the_origin_check_returns_a_failed_read_as_its_own_error() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-gitlab-origin-check-")
+            .tempdir()
+            .unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        origin_git(&repo, &["init", "-q", "-b", "main"]).await;
+        let failed = refuse_moved_origin(&repo, "https://gitlab.example/g/a.git").await;
+        let lead = "Couldn't read the origin remote, so nothing was pushed: ";
+        assert!(
+            matches!(&failed, Err(AppError::Glab(m)) if m.starts_with(lead) && m.len() > lead.len()),
+            "{failed:?}"
+        );
+    }
+}
 
 /// Post a comment (note) on a merge request. When `as_bot` is set and a review-bot
 /// token is stored for this repo's GitLab host, the POST runs with the bot
@@ -3726,8 +7112,8 @@ pub async fn comment_mr(repo_path: &str, number: u64, body: &str, as_bot: bool) 
     }
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/merge_requests/{number}/notes");
-    let body_arg = format!("body={body}");
-    let args: &[&str] = &["api", "--method", "POST", &endpoint, "-f", &body_arg];
+    let fields = note_fields(body);
+    let write = LandedWrite::Posted;
 
     // Try the bot token only when asked AND one is stored for this repo's host.
     let bot_token = if as_bot {
@@ -3736,16 +7122,13 @@ pub async fn comment_mr(repo_path: &str, number: u64, body: &str, as_bot: bool) 
         None
     };
     if let Some(token) = bot_token {
-        run_glab_ex(
-            Some(repo_path),
-            args,
-            None,
-            &[("GITLAB_TOKEN", &token), ("GITLAB_HOST", REVIEW_TOKEN_HOST)],
-            GLAB_NETWORK_TIMEOUT,
-        )
-        .await?;
+        let envs = [
+            ("GITLAB_TOKEN", token.as_str()),
+            ("GITLAB_HOST", REVIEW_TOKEN_HOST),
+        ];
+        glab_write_fields(repo_path, "POST", &endpoint, &fields, &envs, write).await?;
     } else {
-        run_glab(Some(repo_path), args, GLAB_NETWORK_TIMEOUT).await?;
+        glab_write_fields(repo_path, "POST", &endpoint, &fields, &[], write).await?;
     }
     Ok(())
 }
@@ -3847,10 +7230,10 @@ async fn set_mr_state(repo_path: &str, number: u64, event: &str) -> AppResult<()
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/merge_requests/{number}");
     let state_arg = format!("state_event={event}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "PUT", &endpoint, "-f", &state_arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -3872,39 +7255,18 @@ pub async fn reopen_mr(repo_path: &str, number: u64) -> AppResult<()> {
 pub async fn set_mr_draft(repo_path: &str, number: u64, draft: bool) -> AppResult<()> {
     let iid = number.to_string();
     let flag = if draft { "--draft" } else { "--ready" };
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["mr", "update", &iid, flag],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
 }
 
-/// The PUT argv for an MR edit. `target_branch` is appended ONLY when retargeting:
-/// an absent field leaves the MR's target untouched.
-fn edit_mr_args(endpoint: &str, title: &str, body: &str, base: Option<&str>) -> Vec<String> {
-    let mut args = vec![
-        "api".to_string(),
-        "--method".to_string(),
-        "PUT".to_string(),
-        endpoint.to_string(),
-        "-f".to_string(),
-        format!("title={title}"),
-        "-f".to_string(),
-        format!("description={body}"),
-    ];
-    if let Some(base) = base {
-        args.push("-f".to_string());
-        args.push(format!("target_branch={base}"));
-    }
-    args
-}
-
 /// Edit a merge request's title/description, and its target branch when `base` is
 /// given. Mirrors `gh_pr_edit` (empty-title guard; an empty body clears the
-/// description). Validated live: `-f` keeps multi-line/comma/`=`/`@`/leading-`-`
-/// values intact.
+/// description).
 pub async fn edit_mr(
     repo_path: &str,
     number: u64,
@@ -3919,10 +7281,31 @@ pub async fn edit_mr(
         ));
     }
     let enc = encode_project(&project_path(repo_path).await?);
+    edit_mr_in(repo_path, &enc, number, title, body, base).await
+}
+
+/// [`edit_mr`]'s PUT into the project `enc` (an attached edit passes the one it uploaded
+/// to). The title is checked by the caller.
+pub(crate) async fn edit_mr_in(
+    repo_path: &str,
+    enc: &str,
+    number: u64,
+    title: &str,
+    body: &str,
+    base: Option<&str>,
+) -> AppResult<()> {
+    let title = title.trim();
     let endpoint = format!("projects/{enc}/merge_requests/{number}");
-    let args = edit_mr_args(&endpoint, title, body, base);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_glab(Some(repo_path), &arg_refs, GLAB_NETWORK_TIMEOUT).await?;
+    let fields = edit_mr_fields(title, body, base);
+    glab_write_fields(
+        repo_path,
+        "PUT",
+        &endpoint,
+        &fields,
+        &[],
+        LandedWrite::Saved("merge request"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -3949,11 +7332,13 @@ pub async fn edit_mr_comment(
     let note_id = parse_note_id(comment_id)?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/merge_requests/{number}/notes/{note_id}");
-    let body_arg = format!("body={body}");
-    run_glab(
-        Some(repo_path),
-        &["api", "--method", "PUT", &endpoint, "-f", &body_arg],
-        GLAB_NETWORK_TIMEOUT,
+    glab_write_fields(
+        repo_path,
+        "PUT",
+        &endpoint,
+        &note_fields(body),
+        &[],
+        LandedWrite::Saved("comment"),
     )
     .await?;
     Ok(())
@@ -3965,10 +7350,10 @@ pub async fn delete_mr_comment(repo_path: &str, number: u64, comment_id: &str) -
     let note_id = parse_note_id(comment_id)?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/merge_requests/{number}/notes/{note_id}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -4039,8 +7424,12 @@ async fn mr_reviewers(repo_path: &str, enc: &str, number: u64) -> AppResult<Vec<
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| gl_unreadable("reviewers", format!("could not parse GitLab reviewers: {e}")))
+    serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "reviewers",
+            format!("could not parse GitLab reviewers: {e}"),
+        )
+    })
 }
 
 /// The signed-in user's id + username (`glab api user`).
@@ -4134,8 +7523,12 @@ pub async fn pr_approvals(repo_path: &str, number: u64) -> AppResult<ApprovalSta
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let a: GlabApprovals = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| gl_unreadable("approvals", format!("could not parse GitLab approvals: {e}")))?;
+    let a: GlabApprovals = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "approvals",
+            format!("could not parse GitLab approvals: {e}"),
+        )
+    })?;
     let me = current_user(repo_path).await?;
     let viewer_requested_changes = mr_reviewers(repo_path, &enc, number)
         .await?
@@ -4161,10 +7554,10 @@ pub async fn pr_approvals(repo_path: &str, number: u64) -> AppResult<ApprovalSta
 pub async fn approve_pr(repo_path: &str, number: u64) -> AppResult<()> {
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/merge_requests/{number}/approve");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -4174,10 +7567,10 @@ pub async fn approve_pr(repo_path: &str, number: u64) -> AppResult<()> {
 pub async fn unapprove_pr(repo_path: &str, number: u64) -> AppResult<()> {
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/merge_requests/{number}/unapprove");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -4299,16 +7692,17 @@ pub async fn request_changes_mr(repo_path: &str, number: u64, body: &str) -> App
         }
     }
 
-    // The mutation itself. On failure, best-effort restore the reviewer list we
-    // changed above so a failed action doesn't leave the viewer as a reviewer.
+    // The mutation itself. On a failure other than a timeout, best-effort restore the
+    // reviewer list we changed above so a failed action doesn't leave the viewer as a
+    // reviewer.
     let query = format!(
         "mutation {{ mergeRequestRequestChanges(input: {{ projectPath: \"{path}\", iid: \"{number}\" }}) {{ errors }} }}"
     );
     let query_arg = format!("query={query}");
-    let result = run_glab(
-        Some(repo_path),
+    let result = glab_write(
+        repo_path,
         &["api", "graphql", "-f", &query_arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await;
     let mutation_result = result.and_then(|out| {
@@ -4344,7 +7738,8 @@ pub async fn request_changes_mr(repo_path: &str, number: u64, body: &str) -> App
         Ok(())
     });
     if let Err(e) = mutation_result {
-        if added_viewer {
+        // A timed-out request may have landed, and removing the viewer would undo it.
+        if added_viewer && !matches!(e, AppError::WriteTimedOut(_)) {
             let _ = set_mr_reviewer_ids(repo_path, &enc, number, &existing_ids).await;
         }
         return Err(e);
@@ -4354,12 +7749,29 @@ pub async fn request_changes_mr(repo_path: &str, number: u64, body: &str) -> App
     // already stood, so a note failure must say so rather than read as a no-op.
     if !body.trim().is_empty() {
         if let Err(e) = comment_mr(repo_path, number, body, false).await {
-            return Err(AppError::Glab(format!(
-                "Changes were requested, but posting the comment failed: {e}"
-            )));
+            return Err(change_request_comment_error(e));
         }
     }
     Ok(())
+}
+
+/// `request_changes_mr`'s error for a comment that failed after the change request stood. A
+/// timed-out comment may have been posted, so it is never told it failed; the parentheses
+/// hold its cause, never its hedge a second time.
+fn change_request_comment_error(e: AppError) -> AppError {
+    if matches!(e, AppError::WriteTimedOut(_)) {
+        let cause = crate::forge::timed_out_cause(&e)
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        return AppError::Glab(format!(
+            "Changes were requested, but GitLab didn't answer in time on the comment, so it \
+             may or may not have been posted. Check the merge request on GitLab before posting \
+             it again.{cause}"
+        ));
+    }
+    AppError::Glab(format!(
+        "Changes were requested, but posting the comment failed: {e}"
+    ))
 }
 
 // ── Merge requests (merge) ────────────────────────────────────────────────────
@@ -4367,23 +7779,37 @@ pub async fn request_changes_mr(repo_path: &str, number: u64, body: &str) -> App
 // A SHARED control with GitHub's `gh pr merge`. GitLab's merge endpoint controls
 // `squash` (the one genuine per-MR knob) + `should_remove_source_branch`; the
 // merge-commit-vs-fast-forward shape is the PROJECT's `merge_method` setting, not a
-// per-MR choice. So we offer only `merge` (squash=false) and `squash` (squash=true)
+// per-MR choice. So we offer only `merge` (asks squash=false) and `squash` (asks
+// squash=true; a forced project policy decides what is sent, see `merge_mr_inner`)
 // and reject `rebase` (GitLab has no per-MR rebase-merge — that's the project
 // setting plus a separate async endpoint). The optional `sha` guards against merging
 // a head the user never saw (GitLab 409s if it moved); that 409 and the 405 on an
 // unmergeable MR both exit non-zero with a message, so they surface via the toast.
+// The merge PUT always sends ONE JSON body on stdin, so a multi-line commit message
+// stays off argv (with `--input`, glab moves any `-f` field to the query string).
 
 /// Merge a merge request. `strategy` is `merge` or `squash` — `rebase` is rejected
 /// (see the section note). A non-empty `sha` must match the source branch HEAD or
-/// GitLab refuses: a stale-view safety guard.
+/// GitLab refuses: a stale-view safety guard. Each message in `messages` already
+/// passed the shape checks; which slots the merge can use is checked here.
 pub async fn merge_mr(
     repo_path: &str,
     number: u64,
     strategy: &str,
     delete_branch: bool,
     sha: Option<&str>,
+    messages: &crate::forge::MergeMessages,
 ) -> AppResult<()> {
-    merge_mr_inner(repo_path, number, strategy, delete_branch, sha, false).await
+    merge_mr_inner(
+        repo_path,
+        number,
+        strategy,
+        delete_branch,
+        sha,
+        messages,
+        false,
+    )
+    .await
 }
 
 /// The HTTP status behind a failed `glab api` call. glab writes either
@@ -4423,42 +7849,259 @@ fn classify_gl_merge_refusal(stderr: &str, arming_auto_merge: bool) -> Option<St
             "GitLab is blocking this merge — the merge request isn't in a mergeable state yet."
                 .to_string(),
         ),
-        409 => Some("The merge request changed while merging — refresh and retry.".to_string()),
+        409 => Some(
+            "This merge request got new commits after it was loaded, so nothing was merged. Check them and merge again."
+                .to_string(),
+        ),
         _ => None,
     }
 }
 
-/// The merge PUT's argv. `sha` is sent only when non-empty — an empty `sha=` would
-/// itself be rejected. Arming sends BOTH auto-merge params; the auto-merge section
-/// note below carries why.
-fn merge_mr_args(
-    endpoint: &str,
+/// A failed merge run in the app's own words where the refusal is documented. The
+/// runner's `Glab` error holds glab's stderr (or its exit-code fallback), which is all
+/// the classifier reads; every other error passes through.
+fn reword_merge_refusal(e: AppError, arming: bool) -> AppError {
+    match e {
+        AppError::Glab(text) => {
+            AppError::Glab(classify_gl_merge_refusal(&text, arming).unwrap_or(text))
+        }
+        other => other,
+    }
+}
+
+/// The merge PUT's JSON body fields, every value a string as `glab api -f` sends them.
+/// `sha` is sent only when non-empty — an empty `sha` would itself be rejected. Arming
+/// sends BOTH auto-merge params; the auto-merge section note below carries why. `squash`
+/// is the value the project's policy makes of the strategy's ([`gl_policy_squash`]), or
+/// the strategy's own when the settings read failed.
+fn merge_mr_fields(
     squash: bool,
     delete_branch: bool,
     sha: Option<&str>,
     when_pipeline_succeeds: bool,
-) -> Vec<String> {
-    let mut args = vec![
-        "api".to_string(),
-        "--method".to_string(),
-        "PUT".to_string(),
-        endpoint.to_string(),
-        "-f".to_string(),
-        format!("squash={squash}"),
-        "-f".to_string(),
-        format!("should_remove_source_branch={delete_branch}"),
+    messages: &crate::forge::MergeMessages,
+) -> Vec<(&'static str, String)> {
+    let mut fields = vec![
+        ("squash", squash.to_string()),
+        ("should_remove_source_branch", delete_branch.to_string()),
     ];
     if let Some(s) = sha.filter(|s| !s.is_empty()) {
-        args.push("-f".to_string());
-        args.push(format!("sha={s}"));
+        fields.push(("sha", s.to_string()));
     }
     if when_pipeline_succeeds {
-        args.push("-f".to_string());
-        args.push("merge_when_pipeline_succeeds=true".to_string());
-        args.push("-f".to_string());
-        args.push("auto_merge=true".to_string());
+        fields.push(("merge_when_pipeline_succeeds", "true".to_string()));
+        fields.push(("auto_merge", "true".to_string()));
     }
-    args
+    if let Some(m) = &messages.squash {
+        fields.push(("squash_commit_message", crate::forge::merge_message_text(m)));
+    }
+    if let Some(m) = &messages.merge {
+        fields.push(("merge_commit_message", crate::forge::merge_message_text(m)));
+    }
+    fields
+}
+
+/// The project settings that decide which commits a merge writes. A null and an absent
+/// field both read as `""`.
+#[derive(Deserialize, Debug, PartialEq)]
+struct GlMergeShape {
+    #[serde(default, deserialize_with = "null_to_default")]
+    merge_method: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    squash_option: String,
+}
+
+/// Reads the project's merge settings. Its own function so the write roster never sees
+/// this GET inside the merge body.
+async fn project_merge_shape(repo_path: &str, enc: &str) -> AppResult<GlMergeShape> {
+    let out = run_glab(
+        Some(repo_path),
+        &["api", &format!("projects/{enc}")],
+        GLAB_NETWORK_TIMEOUT,
+    )
+    .await?;
+    merge_shape_from(&out.stdout_lossy())
+}
+
+const GL_CLOSED_REFUSAL: &str = "This merge request was closed on GitLab, so nothing was merged. Reopen it if you still want to merge it.";
+const GL_MERGED_REFUSAL: &str =
+    "This merge request was already merged on GitLab, so there was nothing left to merge.";
+const GL_LOCKED_REFUSAL: &str = "This merge request is already being merged on GitLab, so this merge wasn't sent. Check it again in a moment to see the result.";
+const GL_UNREACHABLE_LEAD: &str = "Couldn't reach GitLab to confirm this merge request is still open, so nothing was merged. Try again.";
+const GL_UNCONFIRMED_LEAD: &str = "Couldn't confirm this merge request is still open on GitLab, so nothing was merged. Try again.";
+
+/// Reads the merge request ahead of its first write. Its own function so the write
+/// roster never sees this GET inside the merge body.
+async fn mr_guard_read(repo_path: &str, enc: &str, number: u64) -> AppResult<GlabOutput> {
+    run_glab(
+        Some(repo_path),
+        &["api", &format!("projects/{enc}/merge_requests/{number}")],
+        GLAB_NETWORK_TIMEOUT,
+    )
+    .await
+}
+
+/// Reads GitLab's raw `state`, not `map_mr_state`'s neutral value:
+/// `opened` or an unknown state lets the merge go; `closed`, `merged` and `locked`
+/// refuse, and so does a read that failed or didn't answer with a JSON object.
+fn gl_merge_guard_outcome(read: AppResult<GlabOutput>) -> AppResult<()> {
+    let out = read.map_err(gl_merge_guard_failed)?;
+    // Strict UTF-8: a lossy decode turns an invalid byte in `state` into an unknown state,
+    // which would proceed.
+    let value = match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+        Ok(value) if value.is_object() => value,
+        Ok(_) => {
+            return Err(AppError::Glab(gl_error_message(
+                GL_UNCONFIRMED_LEAD,
+                "could not parse the merge request: the answer was not a JSON object".into(),
+            )))
+        }
+        Err(e) => {
+            return Err(AppError::Glab(gl_error_message(
+                GL_UNCONFIRMED_LEAD,
+                format!("could not parse the merge request: {e}"),
+            )))
+        }
+    };
+    let refusal = match value.get("state").and_then(serde_json::Value::as_str) {
+        Some("closed") => GL_CLOSED_REFUSAL,
+        Some("merged") => GL_MERGED_REFUSAL,
+        Some("locked") => GL_LOCKED_REFUSAL,
+        _ => return Ok(()),
+    };
+    Err(AppError::Glab(refusal.into()))
+}
+
+/// A failed state read refuses the merge. A transport cause leads with "Couldn't reach",
+/// which the frontend's network rewrite keeps; a missing glab passes through as itself.
+fn gl_merge_guard_failed(e: AppError) -> AppError {
+    let (lead, detail) = match e {
+        AppError::GlabNotFound => return e,
+        AppError::Timeout(s) => (
+            GL_UNREACHABLE_LEAD,
+            format!("GitLab CLI timed out after {s}s."),
+        ),
+        AppError::Glab(text) => {
+            let offline = matches!(
+                crate::forge::session::classify_glab_failure(&text.to_lowercase()),
+                crate::forge::session::GlabFailure::Offline
+            );
+            let lead = if offline {
+                GL_UNREACHABLE_LEAD
+            } else {
+                GL_UNCONFIRMED_LEAD
+            };
+            (lead, text)
+        }
+        other => (GL_UNCONFIRMED_LEAD, crate::forge::error_detail(other)),
+    };
+    AppError::Glab(gl_error_message(lead, detail))
+}
+
+fn merge_shape_from(body: &str) -> AppResult<GlMergeShape> {
+    serde_json::from_str(body)
+        .map_err(|e| gl_unreadable("the project's merge settings", e.to_string()))
+}
+
+/// The squash a project's `squash_option` makes of a requested one: `always` and `never`
+/// decide whatever the request says (GitLab refuses a merge that contradicts `always`
+/// and ignores a squash under `never`); any other value, an unknown one included,
+/// leaves the request. The merge sends this value.
+fn gl_policy_squash(squash_option: &str, requested: bool) -> bool {
+    match squash_option {
+        "never" => false,
+        "always" => true,
+        _ => requested,
+    }
+}
+
+/// Whether GitLab squashes this merge, refusing a `squash_option` this app doesn't know;
+/// an absent option means a server without it.
+fn effective_squash(squash_option: &str, requested: bool) -> AppResult<bool> {
+    if squash_option.is_empty() || SQUASH_OPTIONS.contains(&squash_option) {
+        Ok(gl_policy_squash(squash_option, requested))
+    } else {
+        Err(AppError::Glab(format!(
+            "GitLab reported a squash setting this app doesn't know ({squash_option:?}), so it can't tell which commits the merge writes."
+        )))
+    }
+}
+
+/// The commits a merge writes, from the project's `merge_method` and the effective squash.
+fn mr_message_commits(
+    merge_method: &str,
+    squash: bool,
+) -> AppResult<Vec<crate::forge::MergeCommitKind>> {
+    use crate::forge::MergeCommitKind::{Merge, Squash};
+    match merge_method {
+        "merge" | "rebase_merge" if squash => Ok(vec![Squash, Merge]),
+        "merge" | "rebase_merge" => Ok(vec![Merge]),
+        "ff" if squash => Ok(vec![Squash]),
+        "ff" => Ok(Vec::new()),
+        "" => Err(AppError::Glab(
+            "GitLab didn't report this project's merge method, so this app can't tell which commits the merge writes."
+                .into(),
+        )),
+        other => Err(AppError::Glab(format!(
+            "GitLab reported a merge method this app doesn't know ({other:?}), so it can't tell which commits the merge writes."
+        ))),
+    }
+}
+
+/// The one commit-list derivation the defaults read and the merge-time check share, so
+/// the dialog's rows and the slots a merge accepts can't disagree.
+fn gl_merge_commits(
+    shape: &GlMergeShape,
+    requested_squash: bool,
+) -> AppResult<Vec<crate::forge::MergeCommitKind>> {
+    mr_message_commits(
+        &shape.merge_method,
+        effective_squash(&shape.squash_option, requested_squash)?,
+    )
+}
+
+/// Refuses a message for a commit the merge won't write.
+fn gl_message_slots_ok(
+    kinds: &[crate::forge::MergeCommitKind],
+    squash_option: &str,
+    messages: &crate::forge::MergeMessages,
+) -> AppResult<()> {
+    use crate::forge::MergeCommitKind::{Merge, Squash};
+    if messages.squash.is_some() && !kinds.contains(&Squash) {
+        return Err(AppError::InvalidArgument(if squash_option == "never" {
+            "This GitLab project never squashes merge requests, so there is no squash commit to take a message."
+                .into()
+        } else {
+            crate::forge::MERGE_SLOT_UNUSED.into()
+        }));
+    }
+    if messages.merge.is_some() && !kinds.contains(&Merge) {
+        return Err(AppError::InvalidArgument(
+            "This GitLab project fast-forwards its merges, so there is no merge commit to take a message."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The per-MR squash flag a strategy asks for. The merge and the defaults read share it,
+/// so both refuse the same names with the same sentence.
+fn gl_requested_squash(strategy: &str) -> AppResult<bool> {
+    match strategy {
+        "merge" => Ok(false),
+        "squash" => Ok(true),
+        other => Err(AppError::InvalidArgument(format!(
+            "GitLab merges via the project's configured method; '{other}' isn't a per-MR option"
+        ))),
+    }
+}
+
+/// A merge carrying a message whose commit list couldn't be established.
+fn merge_shape_unknown(e: AppError) -> AppError {
+    AppError::Glab(format!(
+        "Couldn't check which commits this merge writes, so nothing was merged. {}",
+        crate::forge::error_detail(e)
+    ))
 }
 
 /// The shared body behind `merge_mr` and `auto_merge_mr` — same endpoint, same
@@ -4470,28 +8113,36 @@ async fn merge_mr_inner(
     strategy: &str,
     delete_branch: bool,
     sha: Option<&str>,
+    messages: &crate::forge::MergeMessages,
     when_pipeline_succeeds: bool,
 ) -> AppResult<()> {
-    let squash = match strategy {
-        "merge" => false,
-        "squash" => true,
-        other => {
-            return Err(AppError::InvalidArgument(format!(
-                "GitLab merges via the project's configured method; '{other}' isn't a per-MR option"
-            )));
-        }
-    };
+    let squash = gl_requested_squash(strategy)?;
     let enc = encode_project(&project_path(repo_path).await?);
-    // GitLab's merge-time `squash` / `should_remove_source_branch` params can SET but
-    // not CLEAR the MR's persisted `squash` / `remove_source_branch` attributes (and
-    // which one the deferred merge consults is inconsistent) — so set the attributes
-    // first and let the chosen strategy always govern; otherwise an MR the author
-    // flagged "squash on accept", or born under the project's delete-source default,
-    // ignores the user's choice. This is a pre-mutation guard: if the attribute PUT
-    // fails we must NOT fall through to the irreversible merge. (A project with a
-    // locked squash policy may reject the PUT; that's a loud toast before any merge.
-    // Note the attribute is `remove_source_branch`, not the merge endpoint's
-    // `should_remove_source_branch`.)
+    // The project's settings decide which commits exist and which squash GitLab accepts,
+    // so they are read before any write, and a message is checked against them. A merge
+    // without a message falls back to the strategy's flag when the read fails: an
+    // untouched merge must not gain a new way to fail.
+    let read = project_merge_shape(repo_path, &enc).await;
+    let shape = if messages.squash.is_some() || messages.merge.is_some() {
+        let shape = read.map_err(merge_shape_unknown)?;
+        let kinds = gl_merge_commits(&shape, squash).map_err(merge_shape_unknown)?;
+        gl_message_slots_ok(&kinds, &shape.squash_option, messages)?;
+        Some(shape)
+    } else {
+        read.ok()
+    };
+    // From here `squash` is the value sent, in both PUTs.
+    let squash = shape.map_or(squash, |s| gl_policy_squash(&s.squash_option, squash));
+    // The state guard is the last read before the first write, so the settings read's
+    // wait can't widen the window in which the merge request closes unseen.
+    gl_merge_guard_outcome(mr_guard_read(repo_path, &enc, number).await)?;
+    // GitLab's merge-time `squash` / `should_remove_source_branch` params can SET but not
+    // CLEAR the MR's persisted `squash` / `remove_source_branch` attributes (and the
+    // deferred merge reads them inconsistently) — so the attributes are set first and a
+    // failed PUT merges nothing. GitLab accepts the attribute under a forced squash policy
+    // but refuses a merge whose squash contradicts a required one (422 "Branch cannot be
+    // merged"), so the sent value follows the policy. The attribute is
+    // `remove_source_branch`, not the merge endpoint's `should_remove_source_branch`.
     let mr_endpoint = format!("projects/{enc}/merge_requests/{number}");
     let attr_squash_arg = format!("squash={squash}");
     let attr_remove_arg = format!("remove_source_branch={delete_branch}");
@@ -4511,21 +8162,17 @@ async fn merge_mr_inner(
     )
     .await?;
     let endpoint = format!("projects/{enc}/merge_requests/{number}/merge");
-    let args = merge_mr_args(&endpoint, squash, delete_branch, sha, when_pipeline_succeeds);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = run_glab_raw(Some(repo_path), &arg_refs, GLAB_NETWORK_TIMEOUT).await?;
-    if out.code != 0 {
-        // Raw rather than `run_glab` only so a documented refusal can be reworded;
-        // everything else keeps `run_glab`'s exact fallback.
-        let raw = out.stderr.trim();
-        return Err(AppError::Glab(
-            match classify_gl_merge_refusal(&out.stderr, when_pipeline_succeeds) {
-                Some(message) => message,
-                None if raw.is_empty() => format!("glab exited with code {}", out.code),
-                None => raw.to_string(),
-            },
-        ));
-    }
+    let fields = merge_mr_fields(squash, delete_branch, sha, when_pipeline_succeeds, messages);
+    let out = run_glab_ex(
+        Some(repo_path),
+        &json_body_args("PUT", &endpoint),
+        Some(&glab_fields_json(&fields)),
+        &[],
+        GLAB_NETWORK_TIMEOUT,
+    )
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitLab", LandedWrite::Changed))
+    .map_err(|e| reword_merge_refusal(e, when_pipeline_succeeds))?;
     // GitLab can also refuse in a body with a ZERO exit — the shape that makes a cancel
     // look successful, and nothing about it is specific to that endpoint. A body without
     // the error marker is success, whatever else it holds.
@@ -4565,9 +8212,10 @@ struct GlabHeadPipelineBrief {
     web_url: String,
 }
 
-/// The MR fields the auto-merge read needs, from the slim `merge_requests/{iid}`
-/// GET (not `/changes`). GitLab returns `null` for these scalars in some states,
-/// so each is null-tolerant.
+/// The MR fields the auto-merge read needs, plus the raw state the list align reads
+/// for the lock and the neutral state, from the slim `merge_requests/{iid}` GET (not
+/// `/changes`). GitLab returns `null` for these scalars in some states, so each is
+/// null-tolerant.
 #[derive(Deserialize)]
 struct GlabMrMergeState {
     #[serde(default, deserialize_with = "null_to_default")]
@@ -4576,11 +8224,15 @@ struct GlabMrMergeState {
     detailed_merge_status: String,
     #[serde(default)]
     head_pipeline: Option<GlabHeadPipelineBrief>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    state: String,
 }
 
 /// The auto-merge state the MR panel gates its affordance on: whether auto-merge
 /// is armed, GitLab's detailed merge status, and the head pipeline's status +
-/// web URL (empty strings when the MR has no pipeline).
+/// web URL (empty strings when the MR has no pipeline). `locked` and `state` come
+/// from the same read, so the list align can tell a mid-merge MR from a closed one
+/// without a second read that could straddle the unlock.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitLabMrMergeState {
@@ -4592,11 +8244,34 @@ pub struct GitLabMrMergeState {
     pub pipeline_status: String,
     /// MR.head_pipeline.web_url; "" when no pipeline.
     pub pipeline_url: String,
+    /// MR.state is "locked": GitLab holds the MR while a merge runs, and
+    /// [`map_mr_state`] maps that state to MERGING.
+    pub locked: bool,
+    /// MR.state through [`map_mr_state`]; "" when GitLab sent none.
+    pub state: String,
+}
+
+/// The public merge state of one slim MR read. Pure, so the field mapping (null
+/// fallbacks included) is pinned without a live glab.
+fn merge_state_from(mr: GlabMrMergeState) -> GitLabMrMergeState {
+    let (pipeline_status, pipeline_url) = mr
+        .head_pipeline
+        .map(|p| (p.status, p.web_url))
+        .unwrap_or_default();
+    GitLabMrMergeState {
+        auto_merge_enabled: mr.merge_when_pipeline_succeeds,
+        detailed_merge_status: mr.detailed_merge_status,
+        pipeline_status,
+        pipeline_url,
+        locked: mr.state == "locked",
+        state: map_mr_state(&mr.state),
+    }
 }
 
 /// Read the MR's auto-merge state (armed flag, detailed merge status, head
-/// pipeline summary) from the slim MR GET. `head_pipeline` is null when the MR
-/// has no pipeline → the pipeline fields map to empty strings.
+/// pipeline summary) from the slim MR GET, which also carries the MR's lock and
+/// neutral state for the list align. `head_pipeline` is null when the MR has no
+/// pipeline → the pipeline fields map to empty strings.
 pub async fn mr_merge_state(repo_path: &str, number: u64) -> AppResult<GitLabMrMergeState> {
     let enc = encode_project(&project_path(repo_path).await?);
     let out = run_glab(
@@ -4605,23 +8280,13 @@ pub async fn mr_merge_state(repo_path: &str, number: u64) -> AppResult<GitLabMrM
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let mr: GlabMrMergeState = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the merge state",
-                format!("could not parse GitLab merge state: {e}"),
-            )
-        })?;
-    let (pipeline_status, pipeline_url) = mr
-        .head_pipeline
-        .map(|p| (p.status, p.web_url))
-        .unwrap_or_default();
-    Ok(GitLabMrMergeState {
-        auto_merge_enabled: mr.merge_when_pipeline_succeeds,
-        detailed_merge_status: mr.detailed_merge_status,
-        pipeline_status,
-        pipeline_url,
-    })
+    let mr: GlabMrMergeState = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the merge state",
+            format!("could not parse GitLab merge state: {e}"),
+        )
+    })?;
+    Ok(merge_state_from(mr))
 }
 
 /// The MR fields a mergeability read needs, from the slim `merge_requests/{iid}`
@@ -4697,13 +8362,12 @@ pub async fn mr_mergeability(repo_path: &str, number: u64) -> AppResult<PrMergea
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let mr: GlabMrMergeability = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the merge status",
-                format!("could not parse GitLab merge status: {e}"),
-            )
-        })?;
+    let mr: GlabMrMergeability = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the merge status",
+            format!("could not parse GitLab merge status: {e}"),
+        )
+    })?;
     Ok(map_gl_mergeability(
         &mr.state,
         mr.has_conflicts,
@@ -4718,10 +8382,7 @@ pub async fn mr_mergeability(repo_path: &str, number: u64) -> AppResult<PrMergea
 /// `with_merge_status_recheck` is valid HERE (the list endpoints document it, the
 /// show endpoint does not): it requests — without guaranteeing — an asynchronous
 /// recalculation, so rows sitting on a stale `unchecked` start recomputing.
-pub async fn mr_list_mergeability(
-    repo_path: &str,
-    state: &str,
-) -> AppResult<HashMap<u64, String>> {
+pub async fn mr_list_mergeability(repo_path: &str, state: &str) -> AppResult<HashMap<u64, String>> {
     // Only "open" reaches any provider — `forge_pr_list_mergeability` short-circuits
     // every other filter to an empty map, because a closed/merged row has no live
     // mergeability to report.
@@ -4733,13 +8394,12 @@ pub async fn mr_list_mergeability(
         "projects/{enc}/merge_requests?state=opened&per_page=100&with_merge_status_recheck=true"
     );
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let rows: Vec<GlabMrMergeability> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "merge requests",
-                format!("could not parse GitLab merge requests: {e}"),
-            )
-        })?;
+    let rows: Vec<GlabMrMergeability> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "merge requests",
+            format!("could not parse GitLab merge requests: {e}"),
+        )
+    })?;
     let mut out_map: HashMap<u64, String> = HashMap::new();
     for r in rows {
         let m = map_gl_mergeability(
@@ -4761,8 +8421,166 @@ pub async fn auto_merge_mr(
     strategy: &str,
     delete_branch: bool,
     sha: Option<&str>,
+    messages: &crate::forge::MergeMessages,
 ) -> AppResult<()> {
-    merge_mr_inner(repo_path, number, strategy, delete_branch, sha, true).await
+    merge_mr_inner(
+        repo_path,
+        number,
+        strategy,
+        delete_branch,
+        sha,
+        messages,
+        true,
+    )
+    .await
+}
+
+/// The commits a merge with `strategy` would write and GitLab's default message for
+/// each, with the head they were read under. The commit list comes from the project's
+/// settings and fails loudly, as does the defaults read; an older GitLab whose schema
+/// lacks the default fields still gets its rows, with unknown defaults.
+pub async fn mr_merge_message_defaults(
+    repo_path: &str,
+    number: u64,
+    strategy: &str,
+) -> AppResult<crate::forge::MergeMessageDefaults> {
+    use crate::forge::MergeMessageDefaults;
+    let squash = gl_requested_squash(strategy)?;
+    let path = project_path(repo_path).await?;
+    let enc = encode_project(&path);
+    let kinds = gl_merge_commits(&project_merge_shape(repo_path, &enc).await?, squash)?;
+    if kinds.is_empty() {
+        return Ok(MergeMessageDefaults {
+            commits: Vec::new(),
+            reason: Some(crate::forge::NoMergeMessageReason::GitlabFastForward),
+            head_sha: None,
+        });
+    }
+    let args = mr_defaults_args(&path, number);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let run = run_glab(Some(repo_path), &argv, GLAB_NETWORK_TIMEOUT)
+        .await
+        .map(|out| out.stdout_lossy());
+    let (defaults, head_sha) = mr_defaults_outcome(run)?;
+    Ok(MergeMessageDefaults {
+        commits: gl_default_commits(kinds, defaults),
+        reason: None,
+        head_sha,
+    })
+}
+
+/// The defaults read's `glab` argv. The head rides the same document as the messages,
+/// so it names the head they describe; the path and iid travel as raw `-f` variables,
+/// so the document holds no caller value.
+fn mr_defaults_args(path: &str, number: u64) -> Vec<String> {
+    let query = "query($path:ID!,$iid:String!){ project(fullPath: $path){ mergeRequest(iid: $iid){ diffHeadSha defaultMergeCommitMessage defaultSquashCommitMessage } } }";
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={query}"),
+        "-f".into(),
+        format!("path={path}"),
+        "-f".into(),
+        format!("iid={number}"),
+    ]
+}
+
+/// GitLab's default (squash, merge) messages, each `None` when unknown.
+type GlDefaultMessages = (
+    Option<crate::forge::MergeMessage>,
+    Option<crate::forge::MergeMessage>,
+);
+
+/// Decides the defaults read. A schema refusal of a selected field (an older GitLab;
+/// glab exits 1 with `Field '<name>' doesn't exist on type '<type>'`) answers
+/// "unknown" for both messages and the head; every other failed run, and an exit-0 body
+/// that is not a JSON object with an object `data` (a service-error envelope, a null
+/// `data`), stays an error so the dialog offers Retry instead of passing a failure off
+/// as "no default". Below `data`, a null or absent member still answers "unknown".
+fn mr_defaults_outcome(run: AppResult<String>) -> AppResult<(GlDefaultMessages, Option<String>)> {
+    match run {
+        Ok(body) => {
+            let value = match serde_json::from_str::<serde_json::Value>(&body) {
+                Ok(value) => value,
+                Err(e) => {
+                    return Err(gl_unreadable(
+                        "the default commit messages",
+                        format!("could not parse the defaults query: {e}"),
+                    ));
+                }
+            };
+            if !value.get("data").is_some_and(serde_json::Value::is_object) {
+                return Err(gl_unreadable(
+                    "the default commit messages",
+                    "the defaults query carried no data".to_string(),
+                ));
+            }
+            Ok((mr_default_messages_from(&body), mr_default_head_from(&body)))
+        }
+        Err(AppError::Glab(text)) if text.contains("doesn't exist on type") => {
+            Ok(((None, None), None))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The MR's `diffHeadSha` out of the GraphQL answer when it is a full object id (40 or
+/// 64 hex); `None` otherwise, since only a full id can bind a merge to its head.
+fn mr_default_head_from(body: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    value
+        .pointer("/data/project/mergeRequest/diffHeadSha")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_string)
+}
+
+/// Pairs each commit the merge writes with GitLab's default message for that commit,
+/// from the (squash, merge) pair [`mr_default_messages_from`] reads.
+fn gl_default_commits(
+    kinds: Vec<crate::forge::MergeCommitKind>,
+    defaults: (
+        Option<crate::forge::MergeMessage>,
+        Option<crate::forge::MergeMessage>,
+    ),
+) -> Vec<crate::forge::MergeMessageCommit> {
+    use crate::forge::MergeCommitKind;
+    let (squash_default, merge_default) = defaults;
+    kinds
+        .into_iter()
+        .map(|kind| crate::forge::MergeMessageCommit {
+            kind,
+            message: match kind {
+                MergeCommitKind::Squash => squash_default.clone(),
+                MergeCommitKind::Merge => merge_default.clone(),
+            },
+            exact: true,
+        })
+        .collect()
+}
+
+/// The (squash, merge) default messages out of the GraphQL answer; `None` for an
+/// unreadable body or a null/missing field.
+fn mr_default_messages_from(
+    body: &str,
+) -> (
+    Option<crate::forge::MergeMessage>,
+    Option<crate::forge::MergeMessage>,
+) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (None, None);
+    };
+    let read = |field: &str| {
+        value
+            .pointer(&format!("/data/project/mergeRequest/{field}"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::forge::split_merge_message)
+    };
+    (
+        read("defaultSquashCommitMessage"),
+        read("defaultMergeCommitMessage"),
+    )
 }
 
 /// The GitLab service-error envelope glab can return in a body WITH a zero exit
@@ -4803,10 +8621,10 @@ pub async fn cancel_auto_merge_mr(repo_path: &str, number: u64) -> AppResult<()>
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint =
         format!("projects/{enc}/merge_requests/{number}/cancel_merge_when_pipeline_succeeds");
-    let out = run_glab(
-        Some(repo_path),
+    let out = glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     if let Some(msg) = service_error_message(&out.stdout_lossy()) {
@@ -4913,12 +8731,15 @@ struct GlabIssueDetail {
 /// A `filter` with an axis that applies to issues — assigned to me, author, label —
 /// narrows the list SERVER-side through the same leg fan-out [`list_prs`] uses;
 /// anything else keeps the unfiltered read below.
-pub async fn list_issues(
+///
+/// The flag is true only when the unfiltered walk stopped at its horizon short of
+/// `limit`; the filtered read refuses truncation instead, so it reports false.
+pub async fn list_issues_page(
     repo_path: &str,
     state: &str,
     limit: Option<u32>,
     filter: Option<&RemoteListFilter>,
-) -> AppResult<Vec<IssueInfo>> {
+) -> AppResult<(Vec<IssueInfo>, bool)> {
     let enc = encode_project(&project_path(repo_path).await?);
     let gl_state = match state {
         "open" => "opened",
@@ -4939,7 +8760,7 @@ pub async fn list_issues(
             viewer.as_deref(),
             filter,
         )? {
-            return filtered_issue_page(repo_path, &plan, limit).await;
+            return Ok((filtered_issue_page(repo_path, &plan, limit).await?, false));
         }
     }
     unfiltered_issues_with(&enc, gl_state, limit, |url: String| async move {
@@ -4950,13 +8771,26 @@ pub async fn list_issues(
     .await
 }
 
+/// [`list_issues_page`] without its cap flag, for callers that read rows only.
+pub async fn list_issues(
+    repo_path: &str,
+    state: &str,
+    limit: Option<u32>,
+    filter: Option<&RemoteListFilter>,
+) -> AppResult<Vec<IssueInfo>> {
+    list_issues_page(repo_path, state, limit, filter)
+        .await
+        .map(|(rows, _)| rows)
+}
+
 /// Small limits preserve the single request; larger ones retain server page order.
+/// Only the walk past 100 can report capped (see [`unfiltered_pages_with`]).
 async fn unfiltered_issues_with<F, Fut>(
     enc: &str,
     gl_state: &str,
     limit: Option<u32>,
     fetch: F,
-) -> AppResult<Vec<IssueInfo>>
+) -> AppResult<(Vec<IssueInfo>, bool)>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = AppResult<String>>,
@@ -4965,7 +8799,7 @@ where
         let endpoint = format!(
             "projects/{enc}/issues?state={gl_state}&per_page={FILTER_PAGE_SIZE}&order_by=created_at&sort=desc"
         );
-        let (issues, _) = unfiltered_pages_with(
+        let (issues, capped) = unfiltered_pages_with(
             &endpoint,
             n,
             "issues",
@@ -4976,14 +8810,14 @@ where
         .await?;
         let mut rows: Vec<IssueInfo> = issues.into_iter().map(from_glab_issue).collect();
         rows.truncate(n as usize);
-        return Ok(rows);
+        return Ok((rows, capped));
     }
     let per_page = limit.map_or(100, |n| n.clamp(1, 100));
     let endpoint = format!("projects/{enc}/issues?state={gl_state}&per_page={per_page}");
     let body = fetch(endpoint).await?;
     let issues: Vec<GlabIssue> = serde_json::from_str(&body)
         .map_err(|e| gl_unreadable("issues", format!("could not parse GitLab issues: {e}")))?;
-    Ok(issues.into_iter().map(from_glab_issue).collect())
+    Ok((issues.into_iter().map(from_glab_issue).collect(), false))
 }
 
 /// Full read view of one issue — core fields, labels (with colors), and comments,
@@ -5117,11 +8951,12 @@ pub async fn view_issue(repo_path: &str, number: u64) -> AppResult<IssueDetails>
 //
 // Comment (note), close/reopen, title/body edit, and milestone — mirroring the
 // gh_issue_* commands and dispatching through forge_issue_* (labels/assignees/create
-// live in their own sections below). The GitHub close `reason` has no GitLab
-// analogue, so the dispatch drops it before calling close_issue. `glab api -f
-// key=value` is a RAW string field (no `@file` interpretation, unlike `-F`), so a
-// body starting with `@` or carrying newlines is safe (glab is a real .exe — no
-// BatBadBut shim refusal of newline argv).
+// live in their own sections below). GitLab has no close reason: the dispatch
+// validates it like GitHub's, then closes without it. The writes here that
+// still send `glab api -f key=value` fields (`set_issue_state`, `edit_issue_comment`,
+// `lock_issue`, `move_issue`) rely on `-f` being a RAW string field (no `@file`
+// interpretation, unlike `-F`), so a value starting with `@` is safe there; the text
+// writes send one JSON body through `glab_write_fields` instead.
 
 /// Post a comment (note) on an issue.
 pub async fn comment_issue(repo_path: &str, number: u64, body: &str) -> AppResult<()> {
@@ -5130,41 +8965,128 @@ pub async fn comment_issue(repo_path: &str, number: u64, body: &str) -> AppResul
     }
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}/notes");
-    let body_arg = format!("body={body}");
-    run_glab(
-        Some(repo_path),
-        &["api", "--method", "POST", &endpoint, "-f", &body_arg],
-        GLAB_NETWORK_TIMEOUT,
+    glab_write_fields(
+        repo_path,
+        "POST",
+        &endpoint,
+        &note_fields(body),
+        &[],
+        LandedWrite::Posted,
     )
     .await?;
     Ok(())
 }
 
-/// Close or reopen an issue via the `state_event` field (`close` / `reopen`).
-async fn set_issue_state(repo_path: &str, number: u64, event: &str) -> AppResult<()> {
-    let enc = encode_project(&project_path(repo_path).await?);
+/// Close or reopen an issue via the `state_event` field (`close` / `reopen`), at the
+/// project path the caller resolved for its state read, so both name the same issue.
+/// Returns whether GitLab's answer reads the issue as closed: it answers 200 while
+/// keeping the old state when the caller's role may not change it (a locked
+/// discussion blocks reopening). `None` when the answer is unreadable; the caller
+/// then re-reads (`gl_issue_closed_after`).
+async fn set_issue_state(
+    repo_path: &str,
+    enc: &str,
+    number: u64,
+    event: &str,
+) -> AppResult<Option<bool>> {
     let endpoint = format!("projects/{enc}/issues/{number}");
     let state_arg = format!("state_event={event}");
-    run_glab(
-        Some(repo_path),
+    let out = glab_write(
+        repo_path,
         &["api", "--method", "PUT", &endpoint, "-f", &state_arg],
+        LandedWrite::Changed,
+    )
+    .await?;
+    Ok(gl_issue_is_closed(&out.stdout_lossy()).ok())
+}
+
+/// GitLab answered a state change but kept the issue's old state.
+fn gl_state_kept(number: u64, state: &str) -> AppError {
+    AppError::Glab(format!(
+        "GitLab kept issue #{number} {state}. Its discussion may be locked, or your role \
+         can't change it."
+    ))
+}
+
+/// Reads whether the issue is closed now: ahead of a close or reopen, since GitLab's
+/// state PUT answers 200 when the issue is already in the asked-for state, and as
+/// `gl_issue_closed_after`'s re-read when the PUT's answer can't be read. A change
+/// racing another actor's after the first read still reports as done.
+async fn gl_issue_closed_now(repo_path: &str, enc: &str, number: u64) -> AppResult<bool> {
+    let out = run_glab(
+        Some(repo_path),
+        &["api", &format!("projects/{enc}/issues/{number}")],
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    Ok(())
+    gl_issue_is_closed(&out.stdout_lossy())
 }
 
-pub async fn close_issue(repo_path: &str, number: u64) -> AppResult<()> {
-    set_issue_state(repo_path, number, "close").await
+/// Whether a GitLab issue body reads as closed. A missing or unknown state is an
+/// error, so the write never proceeds on a guess.
+fn gl_issue_is_closed(body: &str) -> AppResult<bool> {
+    #[derive(Deserialize)]
+    struct IssueState {
+        #[serde(default)]
+        state: Option<String>,
+    }
+    let issue: IssueState = serde_json::from_str(body)
+        .map_err(|e| gl_unreadable("the issue", format!("could not parse GitLab issue: {e}")))?;
+    match issue.state.as_deref() {
+        Some("opened") => Ok(false),
+        Some("closed") => Ok(true),
+        other => Err(gl_unreadable(
+            "the issue",
+            format!("unexpected issue state: {other:?}"),
+        )),
+    }
 }
 
-pub async fn reopen_issue(repo_path: &str, number: u64) -> AppResult<()> {
-    set_issue_state(repo_path, number, "reopen").await
+/// Whether the issue is closed after a state PUT: GitLab's answer when it can be
+/// read, else one re-read of the issue. A re-read that fails leaves the change
+/// unconfirmed, reported with the shared may-be-saved sentence that the frontend's
+/// `mayHaveLanded` reads.
+async fn gl_issue_closed_after(
+    repo_path: &str,
+    enc: &str,
+    number: u64,
+    answer: Option<bool>,
+) -> AppResult<bool> {
+    match answer {
+        Some(closed) => Ok(closed),
+        None => gl_issue_closed_now(repo_path, enc, number)
+            .await
+            .map_err(|_| crate::forge::saved_reply_unreadable("GitLab", AppError::Glab)),
+    }
+}
+
+/// Closes an issue. GitLab has no close reason, so a close records none.
+pub async fn close_issue(repo_path: &str, number: u64) -> AppResult<IssueCloseOutcome> {
+    let enc = encode_project(&project_path(repo_path).await?);
+    if gl_issue_closed_now(repo_path, &enc, number).await? {
+        return Ok(IssueCloseOutcome::AlreadyClosed);
+    }
+    let answer = set_issue_state(repo_path, &enc, number, "close").await?;
+    if !gl_issue_closed_after(repo_path, &enc, number, answer).await? {
+        return Err(gl_state_kept(number, "open"));
+    }
+    Ok(IssueCloseOutcome::Closed(None))
+}
+
+pub async fn reopen_issue(repo_path: &str, number: u64) -> AppResult<IssueReopenOutcome> {
+    let enc = encode_project(&project_path(repo_path).await?);
+    if !gl_issue_closed_now(repo_path, &enc, number).await? {
+        return Ok(IssueReopenOutcome::AlreadyOpen);
+    }
+    let answer = set_issue_state(repo_path, &enc, number, "reopen").await?;
+    if gl_issue_closed_after(repo_path, &enc, number, answer).await? {
+        return Err(gl_state_kept(number, "closed"));
+    }
+    Ok(IssueReopenOutcome::Reopened)
 }
 
 /// Edit an issue's title/description. Mirrors `gh_issue_edit` (empty-title guard;
-/// an empty body clears the description). Validated live: `-f` keeps
-/// multi-line/comma/`=`/`@`/leading-`-` values intact.
+/// an empty body clears the description).
 pub async fn edit_issue(repo_path: &str, number: u64, title: &str, body: &str) -> AppResult<()> {
     let title = title.trim();
     if title.is_empty() {
@@ -5173,15 +9095,28 @@ pub async fn edit_issue(repo_path: &str, number: u64, title: &str, body: &str) -
         ));
     }
     let enc = encode_project(&project_path(repo_path).await?);
+    edit_issue_in(repo_path, &enc, number, title, body).await
+}
+
+/// [`edit_issue`]'s PUT into the project `enc` (an attached edit passes the one it
+/// uploaded to). The title is checked by the caller.
+pub(crate) async fn edit_issue_in(
+    repo_path: &str,
+    enc: &str,
+    number: u64,
+    title: &str,
+    body: &str,
+) -> AppResult<()> {
+    let title = title.trim();
     let endpoint = format!("projects/{enc}/issues/{number}");
-    let title_arg = format!("title={title}");
-    let desc_arg = format!("description={body}");
-    run_glab(
-        Some(repo_path),
-        &[
-            "api", "--method", "PUT", &endpoint, "-f", &title_arg, "-f", &desc_arg,
-        ],
-        GLAB_NETWORK_TIMEOUT,
+    let fields = edit_issue_fields(title, body);
+    glab_write_fields(
+        repo_path,
+        "PUT",
+        &endpoint,
+        &fields,
+        &[],
+        LandedWrite::Saved("issue"),
     )
     .await?;
     Ok(())
@@ -5201,11 +9136,13 @@ pub async fn edit_issue_comment(
     let note_id = parse_note_id(comment_id)?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}/notes/{note_id}");
-    let body_arg = format!("body={body}");
-    run_glab(
-        Some(repo_path),
-        &["api", "--method", "PUT", &endpoint, "-f", &body_arg],
-        GLAB_NETWORK_TIMEOUT,
+    glab_write_fields(
+        repo_path,
+        "PUT",
+        &endpoint,
+        &note_fields(body),
+        &[],
+        LandedWrite::Saved("comment"),
     )
     .await?;
     Ok(())
@@ -5217,10 +9154,10 @@ pub async fn delete_issue_comment(repo_path: &str, number: u64, comment_id: &str
     let note_id = parse_note_id(comment_id)?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}/notes/{note_id}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -5233,10 +9170,10 @@ pub async fn lock_issue(repo_path: &str, number: u64, locked: bool) -> AppResult
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}");
     let lock_arg = format!("discussion_locked={locked}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "PUT", &endpoint, "-f", &lock_arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -5282,20 +9219,19 @@ pub async fn move_issue(repo_path: &str, number: u64, destination: &str) -> AppR
             "could not resolve the destination project \u{201c}{destination}\u{201d}: {e}"
         ))
     })?;
-    let target: GlabMoveTarget = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the destination project",
-                format!("could not parse the destination project: {e}"),
-            )
-        })?;
+    let target: GlabMoveTarget = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the destination project",
+            format!("could not parse the destination project: {e}"),
+        )
+    })?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}/move");
     let target_arg = format!("to_project_id={}", target.id);
-    let moved = run_glab(
-        Some(repo_path),
+    let moved = glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint, "-f", &target_arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await
     .map_err(|e| match e {
@@ -5308,13 +9244,12 @@ pub async fn move_issue(repo_path: &str, number: u64, destination: &str) -> AppR
         ),
         other => other,
     })?;
-    let issue: GlabMovedIssue = serde_json::from_str(&moved.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the moved issue",
-                format!("could not parse the moved issue: {e}"),
-            )
-        })?;
+    let issue: GlabMovedIssue = serde_json::from_str(&moved.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the moved issue",
+            format!("could not parse the moved issue: {e}"),
+        )
+    })?;
     Ok(issue.web_url)
 }
 
@@ -5336,8 +9271,8 @@ pub async fn member_projects(repo_path: &str) -> AppResult<Vec<String>> {
     struct GlabProjectPath {
         path_with_namespace: String,
     }
-    let projects: Vec<GlabProjectPath> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
+    let projects: Vec<GlabProjectPath> =
+        serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
             gl_unreadable(
                 "the projects",
                 format!("could not parse the GitLab projects: {e}"),
@@ -5354,10 +9289,10 @@ pub async fn member_projects(repo_path: &str) -> AppResult<Vec<String>> {
 pub async fn delete_issue(repo_path: &str, number: u64) -> AppResult<()> {
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -5377,8 +9312,8 @@ pub async fn list_milestones(repo_path: &str) -> AppResult<Vec<Milestone>> {
     let endpoint =
         format!("projects/{enc}/milestones?state=active&include_ancestor_groups=true&per_page=100");
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let milestones: Vec<GlabMilestone> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
+    let milestones: Vec<GlabMilestone> =
+        serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
             gl_unreadable(
                 "milestones",
                 format!("could not parse GitLab milestones: {e}"),
@@ -5403,10 +9338,10 @@ pub async fn set_issue_milestone(
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}");
     let milestone_arg = format!("milestone_id={}", milestone.unwrap_or(0));
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "PUT", &endpoint, "-f", &milestone_arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -5422,10 +9357,10 @@ pub async fn set_issue_confidential(
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}");
     let arg = format!("confidential={confidential}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "PUT", &endpoint, "-f", &arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -5455,10 +9390,10 @@ pub async fn set_issue_due_date(
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}");
     let arg = format!("due_date={}", due_date.unwrap_or(""));
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "PUT", &endpoint, "-f", &arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -5930,7 +9865,10 @@ where
     for page in 1..=MAX_DISCUSSION_PAGES {
         let batch: Vec<GlabDiscussion> = match fetch_page(page).await.and_then(|body| {
             serde_json::from_str(&body).map_err(|e| {
-                gl_unreadable("the MR discussions", format!("could not parse discussions: {e}"))
+                gl_unreadable(
+                    "the MR discussions",
+                    format!("could not parse discussions: {e}"),
+                )
             })
         }) {
             Ok(batch) => batch,
@@ -6066,7 +10004,7 @@ pub async fn review_threads(repo_path: &str, number: u64) -> AppResult<ReviewThr
     })
 }
 
-/// Reply in an existing MR discussion (`POST …/discussions/{id}/notes`, `-f body`).
+/// Reply in an existing MR discussion (`POST …/discussions/{id}/notes`).
 pub async fn reply_thread(
     repo_path: &str,
     number: u64,
@@ -6082,11 +10020,13 @@ pub async fn reply_thread(
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint =
         format!("projects/{enc}/merge_requests/{number}/discussions/{discussion_id}/notes");
-    let body_arg = format!("body={body}");
-    run_glab(
-        Some(repo_path),
-        &["api", "--method", "POST", &endpoint, "-f", &body_arg],
-        GLAB_NETWORK_TIMEOUT,
+    glab_write_fields(
+        repo_path,
+        "POST",
+        &endpoint,
+        &note_fields(body),
+        &[],
+        LandedWrite::Posted,
     )
     .await?;
     Ok(())
@@ -6105,10 +10045,10 @@ pub async fn resolve_thread(
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/merge_requests/{number}/discussions/{discussion_id}");
     let resolved_arg = format!("resolved={resolved}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "PUT", &endpoint, "-f", &resolved_arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -6126,6 +10066,42 @@ struct GlabDiffRefs {
     head_sha: String,
 }
 
+/// A string that reads as empty when null or not a string.
+fn tolerant_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string())
+}
+
+/// `diff_refs` that are absent, null or not an object read as None. Each sha reads on
+/// its own, a missing or non-string one as empty, so a null unused field keeps the rest.
+fn tolerant_diff_refs<'de, D>(deserializer: D) -> Result<Option<GlabDiffRefs>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.filter(serde_json::Value::is_object).map(|value| {
+        let field = |name: &str| {
+            value
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        GlabDiffRefs {
+            base_sha: field("base_sha"),
+            start_sha: field("start_sha"),
+            head_sha: field("head_sha"),
+        }
+    }))
+}
+
 /// Fetch an MR's `diff_refs`. Errors clearly when GitLab omits them (a not-yet-diffable
 /// MR), before any write.
 async fn mr_diff_refs(repo_path: &str, enc: &str, number: u64) -> AppResult<GlabDiffRefs> {
@@ -6140,13 +10116,12 @@ async fn mr_diff_refs(repo_path: &str, enc: &str, number: u64) -> AppResult<Glab
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let mr: GlabMrDiffRefs = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the merge request",
-                format!("could not parse the GitLab merge request: {e}"),
-            )
-        })?;
+    let mr: GlabMrDiffRefs = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the merge request",
+            format!("could not parse the GitLab merge request: {e}"),
+        )
+    })?;
     mr.diff_refs.ok_or_else(|| {
         AppError::Glab("this merge request has no diff refs to anchor a comment against.".into())
     })
@@ -6207,7 +10182,8 @@ pub async fn thread_create(
         &[],
         GLAB_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitLab", LandedWrite::Posted))?;
     Ok(())
 }
 
@@ -6256,11 +10232,13 @@ pub async fn review_submit(
     };
 
     // The summary → a plain draft note. Failure here means nothing landed yet.
+    // A draft note stays invisible until `bulk_publish`, so its timeout stays bare.
     if let Some(s) = summary.filter(|s| !s.trim().is_empty()) {
-        let note_arg = format!("note={s}");
-        run_glab(
+        run_glab_ex(
             Some(repo_path),
-            &["api", "--method", "POST", &draft_endpoint, "-f", &note_arg],
+            &json_body_args("POST", &draft_endpoint),
+            Some(&glab_fields_json(&[("note", s.to_string())])),
+            &[],
             GLAB_NETWORK_TIMEOUT,
         )
         .await
@@ -6304,16 +10282,17 @@ pub async fn review_submit(
         )
         .await
         {
+            let (first, rest) = paren_parts(&e);
             return Err(AppError::Glab(format!(
                 "Saved {} of {} review comments as drafts before the failure; the review was \
-                 not submitted. Check the merge request on GitLab before retrying. ({e})",
+                 not submitted. Check the merge request on GitLab before retrying. ({first}){rest}",
                 i, total
             )));
         }
     }
 
     // Publish all drafts at once — only when something was staged (see `staged_any`).
-    // A failure here leaves the drafts staged (invisible).
+    // A failure here leaves the drafts staged (invisible); a timeout may have published them.
     if staged_any {
         let publish_endpoint = format!("{draft_endpoint}/bulk_publish");
         run_glab(
@@ -6322,12 +10301,7 @@ pub async fn review_submit(
             GLAB_NETWORK_TIMEOUT,
         )
         .await
-        .map_err(|e| {
-            AppError::Glab(format!(
-                "The review's draft notes couldn't be published, so the review was not \
-                 submitted. Check the merge request on GitLab before retrying. ({e})"
-            ))
-        })?;
+        .map_err(publish_step_error)?;
     }
 
     // Apply the verdict. Approve / request-changes reuse the existing fns; comment
@@ -6354,10 +10328,7 @@ pub async fn review_submit(
         } else {
             String::new()
         };
-        return Err(AppError::Glab(format!(
-            "The review was posted, but the {action} step failed: {landed}only re-run the \
-             {action} action on GitLab. ({e})"
-        )));
+        return Err(verdict_step_error(e, action, &landed));
     }
 
     Ok(ReviewSubmitOut {
@@ -6365,6 +10336,57 @@ pub async fn review_submit(
         total,
         verdict_applied: verdict != "comment",
     })
+}
+
+/// `review_submit`'s error for a failed publish of the staged draft notes. An unanswered
+/// publish may have submitted the review, so it never says it was not (a blind retry would
+/// publish every note twice). The publish run is a bare `run_glab`, so its timeout is a plain
+/// `Timeout`; the parentheses hold `write_timed_out`'s CLI line read back through
+/// `timed_out_cause`, so that line has one spelling. The result stays kind `Glab`.
+fn publish_step_error(e: AppError) -> AppError {
+    if let AppError::Timeout(seconds) = e {
+        let timed_out = crate::forge::write_timed_out("GitLab", LandedWrite::Changed, seconds);
+        let cause = crate::forge::timed_out_cause(&timed_out)
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        return AppError::Glab(format!(
+            "GitLab didn't answer in time while publishing the review's draft notes, so the \
+             review may or may not have been submitted. Check the merge request on GitLab \
+             before retrying.{cause}"
+        ));
+    }
+    let (first, rest) = paren_parts(&e);
+    AppError::Glab(format!(
+        "The review's draft notes couldn't be published, so the review was not \
+         submitted. Check the merge request on GitLab before retrying. ({first}){rest}"
+    ))
+}
+
+/// `review_submit`'s error for a verdict step that failed after the review posted, with
+/// `landed` naming what posted. A timed-out step may have applied the verdict, so it is
+/// never told to re-run; the parentheses hold its cause, never its hedge a second time.
+/// With nothing landed (a verdict-only review) the timed-out sentence claims no post.
+fn verdict_step_error(e: AppError, action: &str, landed: &str) -> AppError {
+    if matches!(e, AppError::WriteTimedOut(_)) {
+        let cause = crate::forge::timed_out_cause(&e)
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        let posted = if landed.is_empty() {
+            ""
+        } else {
+            "The review was posted, but "
+        };
+        return AppError::Glab(format!(
+            "{posted}GitLab didn't answer in time on the {action} step, so \
+             it may or may not have gone through: {landed}check the merge request on GitLab \
+             before running the {action} action again.{cause}"
+        ));
+    }
+    let (first, rest) = paren_parts(&e);
+    AppError::Glab(format!(
+        "The review was posted, but the {action} step failed: {landed}only re-run the \
+         {action} action on GitLab. ({first}){rest}"
+    ))
 }
 
 /// The award endpoint for a subject: the issue/MR body (`note_id` None) or one
@@ -6410,10 +10432,10 @@ pub async fn add_reaction(
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = award_endpoint(&enc, target, number, note_id)?;
     let name_arg = format!("name={award}");
-    match run_glab(
-        Some(repo_path),
+    match glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint, "-f", &name_arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await
     {
@@ -6460,10 +10482,10 @@ pub async fn remove_reaction(
         return Ok(());
     };
     let del = format!("{endpoint}/{}", mine.id);
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &del],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -6514,32 +10536,119 @@ struct GlabMember {
     avatar_url: String,
 }
 
-/// The project's members (`members/all` = direct + inherited group members).
-async fn project_members(repo_path: &str) -> AppResult<Vec<GlabMember>> {
+/// The project's members (`members/all` = direct + inherited group members), walked
+/// up to `USER_LIST_CEILING`, with the walk's "stopped at the bound" flag.
+async fn project_members(repo_path: &str) -> AppResult<(Vec<GlabMember>, bool)> {
     let enc = encode_project(&project_path(repo_path).await?);
-    let out = run_glab(
-        Some(repo_path),
-        &["api", &format!("projects/{enc}/members/all?per_page=100")],
+    walk_members(|page| {
+        let endpoint = member_page_endpoint(&enc, page);
+        async move {
+            let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
+            Ok(out.stdout_lossy())
+        }
+    })
+    .await
+}
+
+/// The members walk over `fetch_stdout` (one page's body per call), with one call's
+/// `GLAB_NETWORK_TIMEOUT` as the whole walk's budget.
+async fn walk_members<F, Fut>(mut fetch_stdout: F) -> AppResult<(Vec<GlabMember>, bool)>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = AppResult<String>>,
+{
+    crate::forge::walk_numbered_pages(
+        crate::forge::USER_LIST_PAGE_SIZE,
+        crate::forge::USER_LIST_MAX_PAGES,
         GLAB_NETWORK_TIMEOUT,
+        |page| {
+            let stdout = fetch_stdout(page);
+            async move { parse_member_page(&stdout.await?) }
+        },
     )
-    .await?;
-    serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "project members",
-                format!("could not parse GitLab project members: {e}"),
-            )
-        })
+    .await
+}
+
+fn member_page_endpoint(enc: &str, page: usize) -> String {
+    let per_page = crate::forge::USER_LIST_PAGE_SIZE;
+    format!("projects/{enc}/members/all?per_page={per_page}&page={page}")
+}
+
+fn parse_member_page(stdout: &str) -> AppResult<Vec<GlabMember>> {
+    serde_json::from_str(stdout).map_err(|e| {
+        gl_unreadable(
+            "project members",
+            format!("could not parse GitLab project members: {e}"),
+        )
+    })
 }
 
 /// Resolve assignee usernames to GitLab's numeric ids via the project members.
 /// Errors when the members can't be fetched (a 403/timeout must not read as "no
 /// match") or when ANY username fails to resolve (naming the misses) — an assignee
 /// write must never silently drop someone (fail safe; shared by the set + create
-/// paths). A miss is a picker-vs-submit race or a >100-member project (the members
-/// read is capped at one page).
+/// paths). A miss is a picker-vs-submit race or a member past the walk's
+/// `USER_LIST_CEILING`, which the error then names.
 async fn resolve_assignee_ids(repo_path: &str, assignees: &[String]) -> AppResult<Vec<u64>> {
-    let members = project_members(repo_path).await?;
+    let enc = encode_project(&project_path(repo_path).await?);
+    resolve_assignee_ids_in(repo_path, &enc, assignees).await
+}
+
+/// [`resolve_assignee_ids`] against the project `enc` the caller already read, so a
+/// create looks its assignees up in the project it writes to.
+async fn resolve_assignee_ids_in(
+    repo_path: &str,
+    enc: &str,
+    assignees: &[String],
+) -> AppResult<Vec<u64>> {
+    let (members, truncated) = walk_members_until_matched(assignees, |page| {
+        let endpoint = member_page_endpoint(enc, page);
+        async move {
+            let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
+            Ok(out.stdout_lossy())
+        }
+    })
+    .await?;
+    assignee_ids_from(&members, truncated, assignees)
+}
+
+/// [`walk_members`] for a write: the same pages, bound and budget, but it stops at the
+/// first page after which every name in `wanted` has been read, so a write pays only
+/// for the pages its names need. The bool is "stopped at the page bound with a name
+/// still unmatched", the one case where the list may hold that name further on.
+async fn walk_members_until_matched<F, Fut>(
+    wanted: &[String],
+    mut fetch_stdout: F,
+) -> AppResult<(Vec<GlabMember>, bool)>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = AppResult<String>>,
+{
+    let mut missing: std::collections::HashSet<&str> = wanted.iter().map(String::as_str).collect();
+    let start = Instant::now();
+    let mut rows = Vec::new();
+    for page in 1..=crate::forge::USER_LIST_MAX_PAGES {
+        if page > 1 && start.elapsed() >= GLAB_NETWORK_TIMEOUT {
+            return Err(AppError::Timeout(GLAB_NETWORK_TIMEOUT.as_secs()));
+        }
+        let batch = parse_member_page(&fetch_stdout(page).await?)?;
+        let full = batch.len() >= crate::forge::USER_LIST_PAGE_SIZE;
+        for member in &batch {
+            missing.remove(member.username.as_str());
+        }
+        rows.extend(batch);
+        if missing.is_empty() || !full {
+            return Ok((rows, false));
+        }
+    }
+    Ok((rows, true))
+}
+
+fn assignee_ids_from(
+    members: &[GlabMember],
+    truncated: bool,
+    assignees: &[String],
+) -> AppResult<Vec<u64>> {
     let by_name: HashMap<&str, u64> = members
         .iter()
         .map(|m| (m.username.as_str(), m.id))
@@ -6553,45 +10662,24 @@ async fn resolve_assignee_ids(repo_path: &str, assignees: &[String]) -> AppResul
         }
     }
     if !missing.is_empty() {
-        return Err(AppError::Glab(format!(
-            "could not match {} to GitLab project members",
-            missing.join(", ")
-        )));
+        let names = missing.join(", ");
+        return Err(AppError::Glab(if truncated {
+            format!(
+                "could not match {names} to GitLab project members; the member list stops at the first {}",
+                crate::forge::USER_LIST_CEILING
+            )
+        } else {
+            format!("could not match {names} to GitLab project members")
+        }));
     }
     Ok(ids)
 }
 
-/// The project's assignable users as `ForgeUserRef`s (with avatars), mirroring the
-/// reviewer candidates. `members/all` can list a user twice (direct + inherited), so
-/// dedupe by username.
-pub async fn assignable_users(repo_path: &str) -> AppResult<Vec<ForgeUserRef>> {
-    let mut seen = std::collections::HashSet::new();
-    Ok(project_members(repo_path)
-        .await?
+/// Excludes nobody: the viewer stays assignable, and GitLab tolerates the author as a
+/// reviewer. `members/all` can list a user twice (direct + inherited); `build` dedupes.
+fn member_list_from(members: Vec<GlabMember>, truncated: bool) -> ForgeUserList {
+    let refs = members
         .into_iter()
-        .filter(|m| seen.insert(m.username.clone()))
-        .map(|m| ForgeUserRef {
-            id: m.username.clone(),
-            label: m.username,
-            avatar_url: m.avatar_url,
-            is_bot: false,
-        })
-        .collect())
-}
-
-/// The reviewer picker's candidates for a GitLab MR: the project members, keyed by
-/// username (deduped) — the same id space the setter resolves and the MR-detail
-/// read fills. GitLab tolerates the author as a reviewer, so `number` is unused (no
-/// author exclusion, matching the assignee picker).
-pub async fn reviewer_candidates(
-    repo_path: &str,
-    _number: Option<u64>,
-) -> AppResult<Vec<ForgeUserRef>> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<ForgeUserRef> = project_members(repo_path)
-        .await?
-        .into_iter()
-        .filter(|m| seen.insert(m.username.clone()))
         .map(|m| ForgeUserRef {
             id: m.username.clone(),
             label: m.username,
@@ -6599,8 +10687,25 @@ pub async fn reviewer_candidates(
             is_bot: false,
         })
         .collect();
-    out.sort_by_key(|a| a.label.to_lowercase());
-    Ok(out)
+    ForgeUserList::build(refs, "", truncated, crate::forge::USER_LIST_CEILING)
+}
+
+/// The project's assignable users (with avatars), mirroring the reviewer candidates.
+pub async fn assignable_users(repo_path: &str) -> AppResult<ForgeUserList> {
+    let (members, truncated) = project_members(repo_path).await?;
+    Ok(member_list_from(members, truncated))
+}
+
+/// The reviewer picker's candidates for a GitLab MR: the project members, keyed by
+/// username — the same id space the setter resolves and the MR-detail read fills.
+/// GitLab tolerates the author as a reviewer, so `number` is unused (no author
+/// exclusion, matching the assignee picker).
+pub async fn reviewer_candidates(
+    repo_path: &str,
+    _number: Option<u64>,
+) -> AppResult<ForgeUserList> {
+    let (members, truncated) = project_members(repo_path).await?;
+    Ok(member_list_from(members, truncated))
 }
 
 /// Replace an MR's reviewers with `desired` (usernames): resolve username→numeric
@@ -6616,7 +10721,9 @@ pub async fn set_pr_reviewers(repo_path: &str, number: u64, desired: &[String]) 
     } else {
         resolve_assignee_ids(repo_path, desired).await?
     };
-    set_mr_reviewer_ids(repo_path, &enc, number, &ids).await?;
+    set_mr_reviewer_ids(repo_path, &enc, number, &ids)
+        .await
+        .map_err(|e| crate::forge::timed_out_write(e, "GitLab", LandedWrite::Changed))?;
     if desired.is_empty() {
         return Ok(());
     }
@@ -6675,7 +10782,7 @@ pub async fn edit_labels(
         args.push("-f");
         args.push(&remove_arg);
     }
-    run_glab(Some(repo_path), &args, GLAB_NETWORK_TIMEOUT).await?;
+    glab_write(repo_path, &args, LandedWrite::Changed).await?;
     Ok(())
 }
 
@@ -6710,10 +10817,10 @@ async fn set_target_assignees(
             .join(",")
     };
     let arg = format!("assignee_ids={value}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "PUT", &endpoint, "-f", &arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -6790,13 +10897,12 @@ pub async fn repo_visibility(repo_path: &str) -> AppResult<crate::forge::RepoVis
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let p: GlabProjectVisibility = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the project",
-                format!("could not parse the GitLab project: {e}"),
-            )
-        })?;
+    let p: GlabProjectVisibility = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the project",
+            format!("could not parse the GitLab project: {e}"),
+        )
+    })?;
     let is_fork = p.forked_from_project.is_some();
     let parent = p
         .forked_from_project
@@ -6815,10 +10921,10 @@ pub async fn repo_visibility(repo_path: &str) -> AppResult<crate::forge::RepoVis
 /// closed even if the relationship is later re-established.
 pub async fn remove_fork_relationship(repo_path: &str) -> AppResult<()> {
     let enc = encode_project(&project_path(repo_path).await?);
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &format!("projects/{enc}/fork")],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -6849,8 +10955,8 @@ pub async fn repo_star_status(repo_path: &str) -> AppResult<bool> {
             encode_query_value(name)
         );
         let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-        let starred: Vec<GlabStarredProject> = serde_json::from_str(&out.stdout_lossy())
-            .map_err(|e| {
+        let starred: Vec<GlabStarredProject> =
+            serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
                 gl_unreadable(
                     "starred projects",
                     format!("could not parse GitLab starred projects: {e}"),
@@ -6875,10 +10981,10 @@ pub async fn repo_set_star(repo_path: &str, starred: bool) -> AppResult<()> {
     let enc = encode_project(&project_path(repo_path).await?);
     let action = if starred { "star" } else { "unstar" };
     let endpoint = format!("projects/{enc}/{action}");
-    match run_glab(
-        Some(repo_path),
+    match glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await
     {
@@ -6944,6 +11050,22 @@ fn gl_created_project_unreadable(hint: &str, detail: String) -> AppError {
     ))
 }
 
+/// A publishing refusal at the push is the one push failure a retry can't get past, so it
+/// leads with the project left behind (origin is wired by then); every other push error
+/// passes through bare, since the Push button recovers it.
+fn gl_publish_push_error(path: &str, error: AppError) -> AppError {
+    if !crate::git::remote::is_publishing_refusal(&error) {
+        return error;
+    }
+    AppError::Glab(gl_error_message(
+        &format!(
+            "Publishing didn't finish, but the project WAS created at {path} on GitLab and \
+             added as the origin remote."
+        ),
+        error.to_string(),
+    ))
+}
+
 /// Publish a local repo to GitLab: create the project (in the user's namespace),
 /// add it as `origin`, and push the current branch with the one-shot glab
 /// credential helper. Returns the project's web URL. GitLab has no homepage
@@ -6979,22 +11101,8 @@ pub async fn publish_repo(
     // that fires after it would strand an orphaned GitLab project whose name
     // then blocks every retry with "has already been taken".
     let branch = crate::git::remote::publish_branch(repo_path).await?;
-    // An origin remote may have appeared since the UI's (cached) no-origin
-    // check — adding one externally then publishing would otherwise strand an
-    // orphaned project when the post-create `remote add` fails.
-    if crate::git::runner::run_git_raw(
-        Some(repo_path),
-        &["remote", "get-url", "origin"],
-        crate::git::runner::DEFAULT_TIMEOUT,
-    )
-    .await
-    .map(|o| o.code == 0)
-    .unwrap_or(false)
-    {
-        return Err(AppError::InvalidArgument(
-            "this repository already has an origin remote — push to it instead".into(),
-        ));
-    }
+    // An origin remote may have appeared since the UI's (cached) no-origin check.
+    crate::git::remote::refuse_existing_origin(repo_path).await?;
     let me = current_user(repo_path).await?;
 
     let visibility = if private { "--private" } else { "--public" };
@@ -7010,9 +11118,10 @@ pub async fn publish_repo(
             args.push(topic);
         }
     }
+    let project_path = format!("{}/{name}", me.username);
     run_glab(Some(repo_path), &args, GLAB_NETWORK_TIMEOUT)
         .await
-        .map_err(|e| gl_publish_create_error(&format!("{}/{name}", me.username), e))?;
+        .map_err(|e| gl_publish_create_error(&project_path, e))?;
 
     // The project now exists — from here on, any failure must SAY so, or a
     // retry (which re-creates) reads as an inexplicable "name already taken".
@@ -7020,7 +11129,7 @@ pub async fn publish_repo(
 
     // `glab repo create` does not wire a remote (validated live) — resolve the
     // created project's URLs and do it ourselves, then push the current branch.
-    let enc = encode_project(&format!("{}/{name}", me.username));
+    let enc = encode_project(&project_path);
     let out = match run_glab(
         Some(repo_path),
         &["api", &format!("projects/{enc}")],
@@ -7053,7 +11162,8 @@ pub async fn publish_repo(
     }
 
     // A push failure after this point self-recovers: origin exists, so the repo
-    // flips GitLab-ready and the normal Push button takes over.
+    // flips GitLab-ready and the normal Push button takes over. A publishing refusal
+    // is the exception, disclosed under the created project, since a retry can't pass it.
     // A plain-http instance can only get inert `credential.https://…` entries, so skip
     // the injection — and with it a hard `GlabNotFound` that would block the push for
     // nothing. The https path keeps `?`: glab got us this far, so its absence is real.
@@ -7073,14 +11183,16 @@ pub async fn publish_repo(
     // working-tree lock must stay free for staging and commits meanwhile. Empty
     // `cred` because `push_args` already carries the `-c` entries — that also keeps
     // the ambient-auth retry (gated on a non-empty slice) off.
-    crate::git::remote::run_git_mutating_with_creds(
+    crate::git::remote::run_git_mutating_with_creds_for_branch(
         state,
         repo_path,
         &[],
         &push_args,
         crate::git::runner::NETWORK_TIMEOUT,
+        &branch,
     )
-    .await?;
+    .await
+    .map_err(|e| gl_publish_push_error(&project_path, e))?;
 
     Ok(project.web_url)
 }
@@ -7095,11 +11207,22 @@ pub async fn publish_repo(
 // (GitLab has no draft field on create — the response then carries `draft: true`).
 // A created issue's `web_url` comes back in GitLab's newer `/-/work_items/<iid>` form.
 
-/// The created issue/MR fields we need back (GitLab returns the full object).
-#[derive(Deserialize)]
-struct GlabCreated {
-    iid: u64,
-    web_url: String,
+/// The created issue's or MR's `iid` and `web_url`, each read on its own (0 and "" when
+/// absent). An empty reply is created with both unknown; a reply that isn't JSON is the
+/// `created_reply` error, since the item may exist but nothing proves it.
+fn created_ref(stdout: &str, noun: &str, after_push: bool) -> AppResult<PrRef> {
+    let reply = crate::forge::created_reply(stdout, Provider::GitLab, noun, after_push)?;
+    Ok(PrRef {
+        number: reply
+            .get("iid")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        url: reply
+            .get("web_url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    })
 }
 
 /// Create an issue with optional labels (by name), assignees (by username —
@@ -7121,51 +11244,48 @@ pub async fn create_issue(
             "an issue title is required".into(),
         ));
     }
-    let labels_arg = (!labels.is_empty()).then(|| format!("labels={}", labels.join(",")));
-    let mut ids_arg = None;
-    if !assignees.is_empty() {
-        // Full resolution or error — never create with a silently-reduced set.
-        let ids = resolve_assignee_ids(repo_path, assignees).await?;
-        ids_arg = Some(format!(
-            "assignee_ids={}",
-            ids.iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
-    }
     let enc = encode_project(&project_path(repo_path).await?);
+    let ids = create_assignee_ids(repo_path, &enc, assignees).await?;
+    create_issue_in(repo_path, &enc, title, body, labels, &ids, milestone).await
+}
+
+/// Full resolution against the project `enc` or error, never a silently reduced set; no
+/// assignees reads nothing.
+pub(crate) async fn create_assignee_ids(
+    repo_path: &str,
+    enc: &str,
+    assignees: &[String],
+) -> AppResult<Vec<u64>> {
+    if assignees.is_empty() {
+        return Ok(Vec::new());
+    }
+    resolve_assignee_ids_in(repo_path, enc, assignees).await
+}
+
+/// [`create_issue`]'s POST into the project `enc` with assignee ids already resolved, so
+/// an attached create decides both before its uploads. The title is checked by the caller.
+pub(crate) async fn create_issue_in(
+    repo_path: &str,
+    enc: &str,
+    title: &str,
+    body: &str,
+    labels: &[String],
+    ids: &[u64],
+    milestone: Option<u64>,
+) -> AppResult<PrRef> {
+    let title = title.trim();
     let endpoint = format!("projects/{enc}/issues");
-    let title_arg = format!("title={title}");
-    let desc_arg = format!("description={body}");
-    let milestone_arg = milestone.map(|m| format!("milestone_id={m}"));
-    let mut args = vec![
-        "api", "--method", "POST", &endpoint, "-f", &title_arg, "-f", &desc_arg,
-    ];
-    if let Some(a) = &labels_arg {
-        args.push("-f");
-        args.push(a);
-    }
-    if let Some(a) = &ids_arg {
-        args.push("-f");
-        args.push(a);
-    }
-    if let Some(a) = &milestone_arg {
-        args.push("-f");
-        args.push(a);
-    }
-    let out = run_glab(Some(repo_path), &args, GLAB_NETWORK_TIMEOUT).await?;
-    let created: GlabCreated = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the created issue",
-                format!("could not parse the created issue: {e}"),
-            )
-        })?;
-    Ok(PrRef {
-        number: created.iid,
-        url: created.web_url,
-    })
+    let fields = create_issue_fields(title, body, labels, ids, milestone);
+    let out = glab_write_fields(
+        repo_path,
+        "POST",
+        &endpoint,
+        &fields,
+        &[],
+        LandedWrite::Created("issue"),
+    )
+    .await?;
+    created_ref(&out.stdout_lossy(), "issue", false)
 }
 
 /// Push `head` to origin, then open a merge request from `head` into `base`.
@@ -7183,6 +11303,7 @@ pub async fn create_mr(
     draft: bool,
     labels: &[String],
     assignees: &[String],
+    attachments: Option<crate::attachments::AttachmentRefs>,
 ) -> AppResult<PrRef> {
     for b in [base, head] {
         // The shared ref validator (empty / leading `-` / refspec metacharacters);
@@ -7194,16 +11315,12 @@ pub async fn create_mr(
     if title.is_empty() {
         return Err(AppError::InvalidArgument("an MR title is required".into()));
     }
+    let staged = glab_attach_checks(body, attachments, false).await?;
 
-    // Resolve assignee usernames→ids up front (before the push), so a resolution
-    // miss aborts cleanly rather than leaving a branch pushed with no MR opened.
-    let assignee_ids = if assignees.is_empty() {
-        Vec::new()
-    } else {
-        resolve_assignee_ids(repo_path, assignees).await?
-    };
-
-    // An MR needs the branch on the remote first.
+    // Every read the create needs runs before the push, so a miss pushes nothing; only the
+    // uploads re-check their staged files after it. This one `origin` read fixes the project
+    // path the glab endpoints use and the push credentials; glab's host routing and the push
+    // still resolve `origin` on their own.
     let origin =
         crate::git::remote::git_remote_url(repo_path.to_string(), "origin".to_string()).await?;
     // Same http gate as `publish_repo`: inert entries aren't worth a hard `GlabNotFound`.
@@ -7212,6 +11329,16 @@ pub async fn create_mr(
     } else {
         Vec::new()
     };
+    let enc = encode_project(&project_path_from_url(&origin)?);
+    let assignee_ids = create_assignee_ids(repo_path, &enc, assignees).await?;
+    // GitLab drafts are the `Draft:` title prefix (no field on create).
+    let full_title = if draft && !title.to_ascii_lowercase().starts_with("draft:") {
+        format!("Draft: {title}")
+    } else {
+        title.to_string()
+    };
+
+    // An MR needs the branch on the remote first.
     let mut push_args: Vec<&str> = Vec::new();
     for entry in &config {
         push_args.push("-c");
@@ -7219,74 +11346,95 @@ pub async fn create_mr(
     }
     let spec = crate::git::remote::publish_refspec(head);
     push_args.extend(["push", "-u", "origin", &spec]);
+    refuse_moved_origin(repo_path, &origin).await?;
     // NETWORK domain (see `publish_repo`'s push): the `-c` entries ride `push_args`,
     // so the empty `cred` slice changes neither the command nor the ambient retry.
-    crate::git::remote::run_git_mutating_with_creds(
+    crate::git::remote::run_git_mutating_with_creds_for_branch(
         state,
         repo_path,
         &[],
         &push_args,
         crate::git::runner::NETWORK_TIMEOUT,
+        head,
     )
     .await?;
 
-    // GitLab drafts are the `Draft:` title prefix (no field on create).
-    let full_title = if draft && !title.to_ascii_lowercase().starts_with("draft:") {
-        format!("Draft: {title}")
-    } else {
-        title.to_string()
+    // Uploads run after the push, so a failed push uploads nothing; a refused image
+    // leaves the branch pushed, and the error says so.
+    let body = match &staged {
+        Some(s) => upload_and_rewrite(repo_path, &enc, body, s, UploadVerb::AfterPush)
+            .await
+            .map_err(mr_post_error)?,
+        None => body.to_string(),
     };
-    let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/merge_requests");
-    let source_arg = format!("source_branch={head}");
-    let target_arg = format!("target_branch={base}");
-    let title_arg = format!("title={full_title}");
-    let desc_arg = format!("description={body}");
-    let mut args = vec![
-        "api",
-        "--method",
+    let fields = create_mr_fields(head, base, &full_title, &body, labels, &assignee_ids);
+    let out = glab_write_fields(
+        repo_path,
         "POST",
         &endpoint,
-        "-f",
-        &source_arg,
-        "-f",
-        &target_arg,
-        "-f",
-        &title_arg,
-        "-f",
-        &desc_arg,
-    ];
-    // Labels travel as a comma-joined name list; assignees as comma-joined ids
-    // (resolved above). Omitted entirely when empty so create behavior is unchanged.
-    let labels_arg = format!("labels={}", labels.join(","));
-    if !labels.is_empty() {
-        args.push("-f");
-        args.push(&labels_arg);
+        &fields,
+        &[],
+        LandedWrite::CreatedAfterPush("merge request"),
+    )
+    .await
+    .map_err(mr_post_error)?;
+    // An unread reply keeps the staged images, as a timed-out POST does.
+    let created = created_ref(&out.stdout_lossy(), "merge request", true)?;
+    if let Some(s) = &staged {
+        crate::attachments::release_posted(s, &[]).await;
     }
-    let assignees_arg = format!(
-        "assignee_ids={}",
-        assignee_ids
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    if !assignee_ids.is_empty() {
-        args.push("-f");
-        args.push(&assignees_arg);
+    Ok(created)
+}
+
+/// `create_mr`'s Err after the push (an upload or the POST), led by the push fact so a
+/// retry needn't re-push. Only the POST passes a timeout (its may-have-landed sentence) or a
+/// missing glab through: `glab_upload` makes every run error an `upload_refusal`, so an
+/// upload's error always takes the lead. The frontend keys on the lead
+/// (`BRANCH_PUSHED_FAILED_LEAD`); keep in step.
+fn mr_post_error(e: AppError) -> AppError {
+    if matches!(e, AppError::WriteTimedOut(_) | AppError::GlabNotFound) {
+        return e;
     }
-    let out = run_glab(Some(repo_path), &args, GLAB_NETWORK_TIMEOUT).await?;
-    let created: GlabCreated = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the created merge request",
-                format!("could not parse the created merge request: {e}"),
-            )
-        })?;
-    Ok(PrRef {
-        number: created.iid,
-        url: created.web_url,
-    })
+    let detail = crate::forge::error_detail(e);
+    AppError::Glab(format!(
+        "The branch was pushed, but creating the merge request failed: {detail}"
+    ))
+}
+
+/// `create_mr`'s refusal when `origin` no longer reads as the URL its project and push
+/// credentials came from.
+const MOVED_ORIGIN_REFUSAL: &str = "The origin remote doesn't match the one this merge request was prepared for, so nothing was pushed. Try again.";
+
+/// `fresh` is the same `origin` as `captured`: the raw URLs, trimmed, are equal. A project
+/// path compare would pass a host or scheme change that the push credentials depend on.
+fn origin_unchanged(captured: &str, fresh: &str) -> bool {
+    captured.trim() == fresh.trim()
+}
+
+/// Refuses the create when an uncached read of `origin` differs from `captured` (the
+/// remote-URL cache could answer with the capture itself), dropping the cached URL so a
+/// retry reads the new one. A failed or timed-out read reports "nothing was pushed" under
+/// kind `glab`, so it never reads as a failed push. It narrows the window to the push's lock
+/// wait and git's own read of `origin`, and cannot close it.
+async fn refuse_moved_origin(repo_path: &str, captured: &str) -> AppResult<()> {
+    let out = crate::git::runner::run_git(
+        Some(repo_path),
+        &["remote", "get-url", "origin"],
+        crate::git::runner::DEFAULT_TIMEOUT,
+    )
+    .await
+    .map_err(|e| {
+        let detail = crate::forge::error_detail(e);
+        AppError::Glab(format!(
+            "Couldn't read the origin remote, so nothing was pushed: {detail}"
+        ))
+    })?;
+    if origin_unchanged(captured, &out.stdout_lossy()) {
+        return Ok(());
+    }
+    crate::git::remote::invalidate_remote_url_cache(repo_path, "origin");
+    Err(AppError::Glab(MOVED_ORIGIN_REFUSAL.into()))
 }
 
 // ── Pipelines (CI, read) ──────────────────────────────────────────────────────
@@ -7320,7 +11468,7 @@ fn map_ci_status(s: &str) -> (String, String) {
         "running" => ("in_progress", ""),
         "pending" => ("pending", ""),
         "created" | "preparing" => ("queued", ""),
-        "waiting_for_resource" | "scheduled" => ("waiting", ""),
+        "waiting_for_resource" | "scheduled" | "waiting_for_callback" => ("waiting", ""),
         // Canceling must stay active so polling reaches the final canceled state.
         "canceling" => ("in_progress", ""),
         // Unknown/new GitLab state — treat as finished-neutral rather than guess.
@@ -7533,6 +11681,8 @@ fn from_glab_pipeline(p: GlabPipeline) -> WorkflowRun {
         updated_at: p.updated_at,
         url: p.web_url,
         head_sha: p.sha,
+        // The list payload carries no user.
+        actor: None,
     }
 }
 
@@ -7579,8 +11729,19 @@ fn from_glab_job(j: GlabJob) -> RunJob {
     }
 }
 
-/// One page of pipelines for this repo, newest first; optionally scoped to one
-/// branch. `page` is 1-based.
+/// GitLab has no per-workflow entity, so a workflow facet is refused before any
+/// network rather than answered with every pipeline.
+fn refuse_workflow_facet(filters: &RunFilters) -> AppResult<()> {
+    if filters.workflow_id.is_some() {
+        return Err(AppError::InvalidArgument(
+            "GitLab pipelines have no workflow filter".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// One page of pipelines for this repo, newest first; optionally narrowed by
+/// `filters` (event → `source`, actor → `username`). `page` is 1-based.
 ///
 /// `total_count` stays `None`: GitLab reports totals in response HEADERS
 /// (`X-Total`), and `glab api` hands back only the body. `has_more` is therefore a
@@ -7590,21 +11751,33 @@ pub async fn run_page(
     repo_path: &str,
     limit: u32,
     page: u32,
-    branch: Option<String>,
+    filters: RunFilters,
 ) -> AppResult<CiRunPage> {
+    refuse_workflow_facet(&filters)?;
     let enc = encode_project(&project_path(repo_path).await?);
     let per_page = limit.clamp(1, 100);
     let page = page.max(1);
     let mut endpoint = format!("projects/{enc}/pipelines?per_page={per_page}&page={page}");
-    if let Some(b) = branch.as_deref().filter(|s| !s.is_empty()) {
-        // Percent-encode: a branch with a query-significant char (`&`, `#`, `?`, `=`,
-        // `%`) would otherwise corrupt the query and silently return the wrong
-        // (unfiltered) pipeline set. `%2F` for `/` is accepted by GitLab's `ref`.
-        endpoint.push_str(&format!("&ref={}", encode_query_value(b)));
+    // Percent-encode every value: a query-significant char (`&`, `#`, `?`, `=`, `%`)
+    // would otherwise corrupt the query and silently return the wrong (unfiltered)
+    // pipeline set. `%2F` for `/` is accepted by GitLab's `ref`.
+    for (key, value) in [
+        ("ref", &filters.branch),
+        ("source", &filters.event),
+        ("status", &filters.status),
+        ("username", &filters.actor),
+    ] {
+        if let Some(v) = value.as_deref().filter(|s| !s.is_empty()) {
+            endpoint.push_str(&format!("&{key}={}", encode_query_value(v)));
+        }
     }
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let pipelines: Vec<GlabPipeline> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| gl_unreadable("pipelines", format!("could not parse GitLab pipelines: {e}")))?;
+    let pipelines: Vec<GlabPipeline> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "pipelines",
+            format!("could not parse GitLab pipelines: {e}"),
+        )
+    })?;
     let has_more = pipelines.len() == per_page as usize;
     Ok(CiRunPage {
         runs: pipelines.into_iter().map(from_glab_pipeline).collect(),
@@ -7620,7 +11793,11 @@ pub async fn list_runs(
     limit: u32,
     branch: Option<String>,
 ) -> AppResult<Vec<WorkflowRun>> {
-    Ok(run_page(repo_path, limit, 1, branch).await?.runs)
+    let filters = RunFilters {
+        branch,
+        ..Default::default()
+    };
+    Ok(run_page(repo_path, limit, 1, filters).await?.runs)
 }
 
 /// One pipeline with its jobs, mapped onto `RunDetail` (jobs have empty `steps`).
@@ -7632,13 +11809,12 @@ pub async fn view_run(repo_path: &str, run_id: u64) -> AppResult<RunDetail> {
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let p: GlabPipeline = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the pipeline",
-                format!("could not parse GitLab pipeline: {e}"),
-            )
-        })?;
+    let p: GlabPipeline = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the pipeline",
+            format!("could not parse GitLab pipeline: {e}"),
+        )
+    })?;
 
     // Jobs — GitLab returns newest-first; reverse to execution order (stage order),
     // matching how view_pr reorders commits oldest-first.
@@ -7869,10 +12045,10 @@ fn failed_logs_outcome(
 pub async fn retry_run(repo_path: &str, run_id: u64) -> AppResult<()> {
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/pipelines/{run_id}/retry");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -7883,10 +12059,10 @@ pub async fn retry_run(repo_path: &str, run_id: u64) -> AppResult<()> {
 pub async fn cancel_run(repo_path: &str, run_id: u64) -> AppResult<()> {
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/pipelines/{run_id}/cancel");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -7899,10 +12075,10 @@ pub async fn cancel_run(repo_path: &str, run_id: u64) -> AppResult<()> {
 pub async fn play_job(repo_path: &str, job_id: u64) -> AppResult<()> {
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/jobs/{job_id}/play");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -7913,10 +12089,10 @@ pub async fn play_job(repo_path: &str, job_id: u64) -> AppResult<()> {
 pub async fn retry_job(repo_path: &str, job_id: u64) -> AppResult<()> {
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/jobs/{job_id}/retry");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -7969,7 +12145,8 @@ pub async fn run_pipeline(
         &[],
         GLAB_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitLab", LandedWrite::Created("pipeline")))?;
     Ok(())
 }
 
@@ -8146,8 +12323,12 @@ pub async fn view_release(repo_path: &str, tag: &str) -> AppResult<ReleaseDetail
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let r: GlabRelease = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| gl_unreadable("the release", format!("could not parse GitLab release: {e}")))?;
+    let r: GlabRelease = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the release",
+            format!("could not parse GitLab release: {e}"),
+        )
+    })?;
     Ok(release_details(r))
 }
 
@@ -8165,42 +12346,40 @@ pub async fn create_release(
     crate::git::ops::validate_tag_name(tag)?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/releases");
-    let mut args: Vec<String> = vec![
-        "api".into(),
-        "--method".into(),
-        "POST".into(),
-        endpoint,
-        "-f".into(),
-        format!("tag_name={tag}"),
-    ];
-    if !target.trim().is_empty() {
-        args.push("-f".into());
-        args.push(format!("ref={}", target.trim()));
-    }
-    if !title.trim().is_empty() {
-        args.push("-f".into());
-        args.push(format!("name={}", title.trim()));
-    }
-    if !notes.trim().is_empty() {
-        args.push("-f".into());
-        args.push(format!("description={notes}"));
-    }
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = run_glab(Some(repo_path), &arg_refs, GLAB_NETWORK_TIMEOUT).await?;
-    let r: GlabRelease = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the created release",
-                format!("could not parse created GitLab release: {e}"),
-            )
-        })?;
-    Ok(r.links.self_url)
+    let out = glab_write_fields(
+        repo_path,
+        "POST",
+        &endpoint,
+        &release_create_fields(tag, target, title, notes),
+        &[],
+        LandedWrite::Created("release"),
+    )
+    .await?;
+    created_release_url(&out.stdout_lossy())
 }
 
-/// Edit a release's title and/or notes. Empty fields are left unchanged (the gh
-/// path likewise only passes non-empty `--title`/`--notes`); when both are empty
-/// there's nothing to send, so it's a no-op.
-pub async fn edit_release(repo_path: &str, tag: &str, title: &str, notes: &str) -> AppResult<()> {
+/// A created release's `_links.self`, or "" when an empty or JSON reply doesn't carry it;
+/// a reply that isn't JSON is the `created_reply` error, since the release may exist but
+/// nothing proves it.
+fn created_release_url(stdout: &str) -> AppResult<String> {
+    let reply = crate::forge::created_reply(stdout, Provider::GitLab, "release", false)?;
+    Ok(reply
+        .pointer("/_links/self")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string())
+}
+
+/// Edit a release's title and/or notes. Empty fields are left unchanged, except that
+/// `clear_notes` with empty notes empties them (as on the gh path); with nothing to
+/// send it's a no-op.
+pub async fn edit_release(
+    repo_path: &str,
+    tag: &str,
+    title: &str,
+    notes: &str,
+    clear_notes: bool,
+) -> AppResult<()> {
     if tag.is_empty() {
         return Err(AppError::InvalidArgument("a tag is required".into()));
     }
@@ -8208,20 +12387,19 @@ pub async fn edit_release(repo_path: &str, tag: &str, title: &str, notes: &str) 
     let enc = encode_project(&project_path(repo_path).await?);
     let enc_tag = encode_query_value(tag);
     let endpoint = format!("projects/{enc}/releases/{enc_tag}");
-    let mut args: Vec<String> = vec!["api".into(), "--method".into(), "PUT".into(), endpoint];
-    if !title.trim().is_empty() {
-        args.push("-f".into());
-        args.push(format!("name={}", title.trim()));
-    }
-    if !notes.trim().is_empty() {
-        args.push("-f".into());
-        args.push(format!("description={notes}"));
-    }
-    if args.len() == 4 {
+    let fields = release_edit_fields(title, notes, clear_notes);
+    if fields.is_empty() {
         return Ok(());
     }
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_glab(Some(repo_path), &arg_refs, GLAB_NETWORK_TIMEOUT).await?;
+    glab_write_fields(
+        repo_path,
+        "PUT",
+        &endpoint,
+        &fields,
+        &[],
+        LandedWrite::Saved("release"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -8235,18 +12413,18 @@ pub async fn delete_release(repo_path: &str, tag: &str, cleanup_tag: bool) -> Ap
     let enc = encode_project(&project_path(repo_path).await?);
     let enc_tag = encode_query_value(tag);
     let endpoint = format!("projects/{enc}/releases/{enc_tag}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     if cleanup_tag {
         let tag_endpoint = format!("projects/{enc}/repository/tags/{enc_tag}");
-        run_glab(
-            Some(repo_path),
+        glab_write(
+            repo_path,
             &["api", "--method", "DELETE", &tag_endpoint],
-            GLAB_NETWORK_TIMEOUT,
+            LandedWrite::Changed,
         )
         .await?;
     }
@@ -8269,10 +12447,10 @@ pub async fn upload_release_asset(repo_path: &str, tag: &str, file_path: &str) -
                 .into(),
         ));
     }
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["release", "upload", tag, file_path],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -8306,22 +12484,21 @@ pub async fn delete_release_asset(repo_path: &str, tag: &str, asset_name: &str) 
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let links: Vec<Link> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "release assets",
-                format!("could not parse GitLab release assets: {e}"),
-            )
-        })?;
+    let links: Vec<Link> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "release assets",
+            format!("could not parse GitLab release assets: {e}"),
+        )
+    })?;
     let link = links
         .into_iter()
         .find(|l| l.name == asset_name)
         .ok_or_else(|| AppError::Glab(format!("no release asset named {asset_name}")))?;
     let del_endpoint = format!("projects/{enc}/releases/{enc_tag}/assets/links/{}", link.id);
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &del_endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -8388,14 +12565,12 @@ fn access_error_detail(error: &AppError) -> String {
 /// `Ok(Some(level))` when it answered, `Ok(None)` on a 404 (GitLab saying the
 /// viewer is genuinely not a member), `Err(reason)` when it couldn't answer.
 async fn membership_access_level(repo_path: &str, enc: &str) -> Result<Option<u8>, String> {
-    let user = current_user(repo_path)
-        .await
-        .map_err(|e| {
-            format!(
-                "could not identify the signed-in GitLab user: {}",
-                access_error_detail(&e),
-            )
-        })?;
+    let user = current_user(repo_path).await.map_err(|e| {
+        format!(
+            "could not identify the signed-in GitLab user: {}",
+            access_error_detail(&e),
+        )
+    })?;
     let endpoint = format!("projects/{enc}/members/all/{}", user.id);
     let out = run_glab_raw(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT)
         .await
@@ -8412,7 +12587,10 @@ async fn membership_access_level(repo_path: &str, enc: &str) -> Result<Option<u8
         }
         let msg = out.stderr.trim();
         return Err(if msg.is_empty() {
-            format!("glab exited with code {} reading project membership", out.code)
+            format!(
+                "glab exited with code {} reading project membership",
+                out.code
+            )
         } else {
             msg.lines().collect::<Vec<_>>().join(" ")
         });
@@ -8433,13 +12611,12 @@ async fn effective_access_level(repo_path: &str, enc: &str) -> AppResult<Effecti
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let p: GlabProjectPermissions = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the project",
-                format!("could not parse the GitLab project: {e}"),
-            )
-        })?;
+    let p: GlabProjectPermissions = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the project",
+            format!("could not parse the GitLab project: {e}"),
+        )
+    })?;
     let mut level = p
         .permissions
         .map(|perms| {
@@ -8630,13 +12807,12 @@ pub async fn repo_settings(repo_path: &str) -> AppResult<GitLabRepoSettings> {
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let p: GlabProjectSettings = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the project",
-                format!("could not parse the GitLab project: {e}"),
-            )
-        })?;
+    let p: GlabProjectSettings = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the project",
+            format!("could not parse the GitLab project: {e}"),
+        )
+    })?;
     Ok(settings_from_project(p))
 }
 
@@ -8697,65 +12873,21 @@ pub async fn update_repo_settings(
     }
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}");
-    let description = format!("description={}", input.description);
-    let topics = format!("topics={}", input.topics.join(","));
-    let issues = format!("issues_access_level={}", input.issues_access_level);
-    let mrs = format!(
-        "merge_requests_access_level={}",
-        input.merge_requests_access_level
-    );
-    let wiki = format!("wiki_access_level={}", input.wiki_access_level);
-    let snippets = format!("snippets_access_level={}", input.snippets_access_level);
-    let forking = format!("forking_access_level={}", input.forking_access_level);
-    let merge_method = format!("merge_method={}", input.merge_method);
-    let squash = format!("squash_option={}", input.squash_option);
-    let remove_source = format!(
-        "remove_source_branch_after_merge={}",
-        input.remove_source_branch_after_merge
-    );
-    let pipeline = format!(
-        "only_allow_merge_if_pipeline_succeeds={}",
-        input.only_allow_merge_if_pipeline_succeeds
-    );
-    let discussions = format!(
-        "only_allow_merge_if_all_discussions_are_resolved={}",
-        input.only_allow_merge_if_all_discussions_are_resolved
-    );
-    let mut args: Vec<&str> = vec!["api", "--method", "PUT", &endpoint];
-    for arg in [
-        &description,
-        &topics,
-        &issues,
-        &mrs,
-        &wiki,
-        &snippets,
-        &forking,
-        &merge_method,
-        &squash,
-        &remove_source,
-        &pipeline,
-        &discussions,
-    ] {
-        args.push("-f");
-        args.push(arg);
-    }
-    // Only send a default branch when one is chosen (an empty project has none).
-    let default_branch = input
-        .default_branch
-        .as_deref()
-        .map(|b| format!("default_branch={b}"));
-    if let Some(db) = &default_branch {
-        args.push("-f");
-        args.push(db);
-    }
-    let out = run_glab(Some(repo_path), &args, GLAB_NETWORK_TIMEOUT).await?;
-    let p: GlabProjectSettings = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the updated project",
-                format!("could not parse the updated project: {e}"),
-            )
-        })?;
+    let out = glab_write_fields(
+        repo_path,
+        "PUT",
+        &endpoint,
+        &repo_settings_fields(&input),
+        &[],
+        LandedWrite::Saved("project settings"),
+    )
+    .await?;
+    let p: GlabProjectSettings = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the updated project",
+            format!("could not parse the updated project: {e}"),
+        )
+    })?;
     Ok(settings_from_project(p))
 }
 
@@ -8932,7 +13064,10 @@ async fn rewrite_origin_after(
         let display_url = displayed_origin_url(&new_url);
         let e = e
             .to_string()
-            .replace(&origin.stored_url, &displayed_origin_url(&origin.stored_url))
+            .replace(
+                &origin.stored_url,
+                &displayed_origin_url(&origin.stored_url),
+            )
             .replace(
                 &origin.expanded_url,
                 &displayed_origin_url(&origin.expanded_url),
@@ -9074,12 +13209,12 @@ pub async fn rename_repo(state: &AppState, repo_path: &str, new_name: &str) -> A
     let endpoint = format!("projects/{enc}");
     let name_arg = format!("name={new_name}");
     let path_arg = format!("path={new_name}");
-    let out = run_glab(
-        Some(repo_path),
+    let out = glab_write(
+        repo_path,
         &[
             "api", "--method", "PUT", &endpoint, "-f", &name_arg, "-f", &path_arg,
         ],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     let new_path = updated_project_path(&out.stdout)
@@ -9093,10 +13228,10 @@ pub async fn set_archived(repo_path: &str, archived: bool) -> AppResult<()> {
     let enc = encode_project(&project_path(repo_path).await?);
     let action = if archived { "archive" } else { "unarchive" };
     let endpoint = format!("projects/{enc}/{action}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -9114,10 +13249,10 @@ pub async fn set_visibility(repo_path: &str, visibility: &str) -> AppResult<()> 
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}");
     let vis_arg = format!("visibility={visibility}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "PUT", &endpoint, "-f", &vis_arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -9136,10 +13271,10 @@ pub async fn transfer_repo(state: &AppState, repo_path: &str, namespace: &str) -
     let enc = encode_project(&origin.path);
     let ns = encode_query_value(namespace);
     let endpoint = format!("projects/{enc}/transfer?namespace={ns}");
-    let out = run_glab(
-        Some(repo_path),
+    let out = glab_write(
+        repo_path,
         &["api", "--method", "PUT", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     let new_path = updated_project_path(&out.stdout)
@@ -9152,10 +13287,10 @@ pub async fn transfer_repo(state: &AppState, repo_path: &str, namespace: &str) -
 pub async fn delete_repo(repo_path: &str) -> AppResult<()> {
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -9200,8 +13335,10 @@ async fn member_pages(repo_path: &str, enc: &str, path: &str) -> AppResult<Vec<G
     for page in 1..=10 {
         let endpoint = format!("projects/{enc}/{path}?per_page=100&page={page}");
         let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-        let batch: Vec<GlabProjectMember> = serde_json::from_str(&out.stdout_lossy())
-            .map_err(|e| gl_unreadable("members", format!("could not parse GitLab members: {e}")))?;
+        let batch: Vec<GlabProjectMember> =
+            serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+                gl_unreadable("members", format!("could not parse GitLab members: {e}"))
+            })?;
         let done = batch.len() < 100;
         members.extend(batch);
         if done {
@@ -9268,13 +13405,12 @@ pub async fn add_member(repo_path: &str, username: &str, access_level: u8) -> Ap
         id: u64,
         username: String,
     }
-    let users: Vec<GlabUser> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the user lookup",
-                format!("could not parse the GitLab user lookup: {e}"),
-            )
-        })?;
+    let users: Vec<GlabUser> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the user lookup",
+            format!("could not parse the GitLab user lookup: {e}"),
+        )
+    })?;
     let user = users
         .into_iter()
         .find(|u| u.username.eq_ignore_ascii_case(username))
@@ -9283,12 +13419,12 @@ pub async fn add_member(repo_path: &str, username: &str, access_level: u8) -> Ap
     let endpoint = format!("projects/{enc}/members");
     let user_arg = format!("user_id={}", user.id);
     let level_arg = format!("access_level={access_level}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &[
             "api", "--method", "POST", &endpoint, "-f", &user_arg, "-f", &level_arg,
         ],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -9303,10 +13439,10 @@ pub async fn update_member(repo_path: &str, user_id: &str, access_level: u8) -> 
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/members/{user_id}");
     let level_arg = format!("access_level={access_level}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "PUT", &endpoint, "-f", &level_arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -9319,10 +13455,10 @@ pub async fn remove_member(repo_path: &str, user_id: &str) -> AppResult<()> {
         .map_err(|_| AppError::InvalidArgument("invalid member id".into()))?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/members/{user_id}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -9470,7 +13606,8 @@ pub async fn create_hook(repo_path: &str, input: GitLabHookInput) -> AppResult<(
         &[],
         GLAB_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitLab", LandedWrite::Created("webhook")))?;
     Ok(())
 }
 
@@ -9488,7 +13625,8 @@ pub async fn update_hook(repo_path: &str, hook_id: &str, input: GitLabHookInput)
         &[],
         GLAB_NETWORK_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitLab", LandedWrite::Saved("webhook")))?;
     Ok(())
 }
 
@@ -9498,10 +13636,10 @@ pub async fn delete_hook(repo_path: &str, hook_id: &str) -> AppResult<()> {
         .map_err(|_| AppError::InvalidArgument("invalid webhook id".into()))?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/hooks/{hook_id}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -9522,10 +13660,10 @@ pub async fn test_hook(repo_path: &str, hook_id: &str, trigger: &str) -> AppResu
     }
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/hooks/{hook_id}/test/{trigger}");
-    match run_glab(
-        Some(repo_path),
+    match glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await
     {
@@ -9573,8 +13711,8 @@ pub async fn hook_events(repo_path: &str, hook_id: &str) -> AppResult<Vec<GitLab
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/hooks/{hook_id}/events?per_page=20");
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let events: Vec<serde_json::Value> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
+    let events: Vec<serde_json::Value> =
+        serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
             gl_unreadable(
                 "the delivery log",
                 format!("could not parse the delivery log: {e}"),
@@ -9629,10 +13767,10 @@ pub async fn hook_event_resend(repo_path: &str, hook_id: &str, event_id: &str) -
         .map_err(|_| AppError::InvalidArgument("invalid delivery id".into()))?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/hooks/{hook_id}/events/{event_id}/resend");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "POST", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -9679,13 +13817,12 @@ pub async fn list_variables(repo_path: &str) -> AppResult<Vec<GitLabVariable>> {
     for page in 1..=10 {
         let endpoint = format!("projects/{enc}/variables?per_page=100&page={page}");
         let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-        let batch: Vec<GlabVariable> = serde_json::from_str(&out.stdout_lossy())
-            .map_err(|e| {
-                gl_unreadable(
-                    "variables",
-                    format!("could not parse GitLab variables: {e}"),
-                )
-            })?;
+        let batch: Vec<GlabVariable> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+            gl_unreadable(
+                "variables",
+                format!("could not parse GitLab variables: {e}"),
+            )
+        })?;
         let done = batch.len() < 100;
         vars.extend(batch);
         if done {
@@ -9788,6 +13925,7 @@ pub async fn set_variable(
         GLAB_NETWORK_TIMEOUT,
     )
     .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitLab", LandedWrite::Changed))
     .map_err(|e| match e {
         // GitLab's curt 400 on an unmaskable value — spell out what it wants.
         AppError::Glab(msg) if masked && is_mask_rejection(&msg) => AppError::Glab(
@@ -9802,10 +13940,10 @@ pub async fn delete_variable(repo_path: &str, key: &str, scope: &str) -> AppResu
     validate_variable_key(key)?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/variables/{key}{}", scope_filter(scope));
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -9948,13 +14086,13 @@ pub async fn create_protected_branch(
     let push_arg = format!("push_access_level={push_access_level}");
     let merge_arg = format!("merge_access_level={merge_access_level}");
     let force_arg = format!("allow_force_push={allow_force_push}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &[
             "api", "--method", "POST", &endpoint, "-f", &name_arg, "-f", &push_arg, "-f",
             &merge_arg, "-f", &force_arg,
         ],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -9976,10 +14114,10 @@ pub async fn update_protected_branch(
         encode_query_value(name)
     );
     let force_arg = format!("allow_force_push={allow_force_push}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "PATCH", &endpoint, "-f", &force_arg],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -9992,10 +14130,10 @@ pub async fn delete_protected_branch(repo_path: &str, name: &str) -> AppResult<(
         "projects/{enc}/protected_branches/{}",
         encode_query_value(name)
     );
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -10096,13 +14234,12 @@ async fn time_stats(
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/{}/{number}/time_stats", target.segment());
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let s: GlabTimeStats = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "time stats",
-                format!("could not parse GitLab time stats: {e}"),
-            )
-        })?;
+    let s: GlabTimeStats = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "time stats",
+            format!("could not parse GitLab time stats: {e}"),
+        )
+    })?;
     Ok(from_glab_time_stats(s))
 }
 
@@ -10129,14 +14266,32 @@ async fn write_time(
         args.push("-f");
         args.push(&duration_arg);
     }
-    let out = run_glab(Some(repo_path), &args, GLAB_NETWORK_TIMEOUT).await?;
-    let s: GlabTimeStats = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "time stats",
-                format!("could not parse GitLab time stats: {e}"),
-            )
-        })?;
+    let write = if suffix == "add_spent_time" {
+        LandedWrite::Created("time entry")
+    } else {
+        LandedWrite::Changed
+    };
+    let out = glab_write(repo_path, &args, write).await?;
+    if suffix == "add_spent_time" {
+        return added_time_stats(&out.stdout_lossy());
+    }
+    let s: GlabTimeStats = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "time stats",
+            format!("could not parse GitLab time stats: {e}"),
+        )
+    })?;
+    Ok(from_glab_time_stats(s))
+}
+
+/// An accepted add-spent-time's reply: it adds an entry, so a reply that isn't time stats
+/// is the create hedge (the entry may exist). The estimate and reset routes are edits, for
+/// which that sentence would be false, so they keep `gl_unreadable`.
+fn added_time_stats(stdout: &str) -> AppResult<GitLabTimeStats> {
+    let reply = crate::forge::created_reply(stdout, Provider::GitLab, "time entry", false)?;
+    let s: GlabTimeStats = serde_json::from_value(reply).map_err(|_| {
+        crate::forge::created_reply_unreadable(Provider::GitLab, "time entry", false)
+    })?;
     Ok(from_glab_time_stats(s))
 }
 
@@ -10274,13 +14429,12 @@ pub async fn issue_links(repo_path: &str, number: u64) -> AppResult<Vec<GitLabLi
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}/links");
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let links: Vec<GlabLinkedIssue> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "issue links",
-                format!("could not parse GitLab issue links: {e}"),
-            )
-        })?;
+    let links: Vec<GlabLinkedIssue> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "issue links",
+            format!("could not parse GitLab issue links: {e}"),
+        )
+    })?;
     Ok(links.into_iter().map(from_glab_linked_issue).collect())
 }
 
@@ -10292,8 +14446,8 @@ pub async fn link_issue(repo_path: &str, number: u64, target_number: u64) -> App
     let endpoint = format!("projects/{enc}/issues/{number}/links");
     let target_project_arg = format!("target_project_id={path}");
     let target_issue_arg = format!("target_issue_iid={target_number}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &[
             "api",
             "--method",
@@ -10304,7 +14458,7 @@ pub async fn link_issue(repo_path: &str, number: u64, target_number: u64) -> App
             "-f",
             &target_issue_arg,
         ],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -10314,10 +14468,10 @@ pub async fn link_issue(repo_path: &str, number: u64, target_number: u64) -> App
 pub async fn unlink_issue(repo_path: &str, number: u64, link_id: &str) -> AppResult<()> {
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}/links/{link_id}");
-    run_glab(
-        Some(repo_path),
+    glab_write(
+        repo_path,
         &["api", "--method", "DELETE", &endpoint],
-        GLAB_NETWORK_TIMEOUT,
+        LandedWrite::Changed,
     )
     .await?;
     Ok(())
@@ -10385,7 +14539,10 @@ fn gl_search_repo_from_value(item: &serde_json::Value) -> Option<ForgeSearchRepo
         full_name,
         // visibility public|internal|private — anything but public shows the lock.
         private: item.get("visibility").and_then(Value::as_str) != Some("public"),
-        archived: item.get("archived").and_then(Value::as_bool).unwrap_or(false),
+        archived: item
+            .get("archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         // Presence of forked_from_project → this is a fork.
         fork: item
             .get("forked_from_project")
@@ -10418,13 +14575,12 @@ pub async fn search_repos(query: &str, sort: &str, page: u32) -> AppResult<Forge
         )
     };
     let out = run_glab(None, &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the project search results",
-                format!("could not parse GitLab project search: {e}"),
-            )
-        })?;
+    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the project search results",
+            format!("could not parse GitLab project search: {e}"),
+        )
+    })?;
     let items = value.as_array().cloned().unwrap_or_default();
     let returned = items.len();
     let repos = items.iter().filter_map(gl_search_repo_from_value).collect();
@@ -10448,6 +14604,25 @@ fn fork_failure(code: i32, stderr: &str) -> AppError {
     })
 }
 
+/// An accepted fork's reply, which must name the new project: one that isn't JSON or
+/// carries no `path_with_namespace` is the create hedge, since the fork may exist but
+/// nothing proves which one.
+fn forked_project(stdout: &str) -> AppResult<serde_json::Value> {
+    let reply = crate::forge::created_reply(stdout, Provider::GitLab, "fork", false)?;
+    let named = reply
+        .get("path_with_namespace")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|p| !p.is_empty());
+    if !named {
+        return Err(crate::forge::created_reply_unreadable(
+            Provider::GitLab,
+            "fork",
+            false,
+        ));
+    }
+    Ok(reply)
+}
+
 /// Fork a GitLab project by `owner/name` into the caller's namespace. `glab api -X
 /// POST projects/{enc}/fork` returns the new project; we poll `projects/{id}` until
 /// `import_status == "finished"` (bounded 5×2s → `ready`). A 409 (already forked)
@@ -10460,17 +14635,17 @@ pub async fn fork_repo(owner: &str, name: &str) -> AppResult<ForgeForkResult> {
     let endpoint = format!("projects/{enc}/fork");
     // A conflict (already forked) exits non-zero with a 409 — surface a clear message
     // instead of an opaque glab error or a fabricated success.
-    let out = run_glab_raw(None, &["api", "--method", "POST", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
+    let out = run_glab_raw(
+        None,
+        &["api", "--method", "POST", &endpoint],
+        GLAB_NETWORK_TIMEOUT,
+    )
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitLab", LandedWrite::Created("fork")))?;
     if out.code != 0 {
         return Err(fork_failure(out.code, &out.stderr));
     }
-    let fork: Value = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the forked project",
-                format!("could not parse the forked project: {e}"),
-            )
-        })?;
+    let fork = forked_project(&out.stdout_lossy())?;
     let full_name = fork
         .get("path_with_namespace")
         .and_then(Value::as_str)
@@ -10481,15 +14656,16 @@ pub async fn fork_repo(owner: &str, name: &str) -> AppResult<ForgeForkResult> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let web_url = fork.get("web_url").and_then(Value::as_str).map(str::to_string);
+    let web_url = fork
+        .get("web_url")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     // Readiness: the fork's `import_status` starts non-"finished" while GitLab copies
     // the repository. Poll by numeric id (5×2s). A missing id → treat the initial
     // status as authoritative.
     let ready = match fork.get("id").and_then(Value::as_u64) {
         Some(id) => poll_fork_ready(id).await,
-        None => {
-            fork.get("import_status").and_then(Value::as_str) == Some("finished")
-        }
+        None => fork.get("import_status").and_then(Value::as_str) == Some("finished"),
     };
     Ok(ForgeForkResult {
         full_name,
@@ -10512,7 +14688,8 @@ async fn poll_fork_ready(id: u64) -> bool {
         if let Ok(out) = run_glab_raw(None, &["api", &endpoint], GLAB_TIMEOUT).await {
             if out.code == 0 {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out.stdout_lossy()) {
-                    if v.get("import_status").and_then(serde_json::Value::as_str) == Some("finished")
+                    if v.get("import_status").and_then(serde_json::Value::as_str)
+                        == Some("finished")
                     {
                         return true;
                     }
@@ -10544,7 +14721,13 @@ pub async fn star_repo(owner: &str, name: &str, star: bool) -> AppResult<()> {
     let enc = encode_project(&format!("{owner}/{name}"));
     let action = if star { "star" } else { "unstar" };
     let endpoint = format!("projects/{enc}/{action}");
-    let out = run_glab_raw(None, &["api", "--method", "POST", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
+    let out = run_glab_raw(
+        None,
+        &["api", "--method", "POST", &endpoint],
+        GLAB_NETWORK_TIMEOUT,
+    )
+    .await
+    .map_err(|e| crate::forge::timed_out_write(e, "GitLab", LandedWrite::Changed))?;
     star_result(out.code, &out.stderr)
 }
 
@@ -10560,13 +14743,12 @@ pub async fn starred(owner: &str, name: &str) -> AppResult<bool> {
     let enc = encode_query_value(name);
     let endpoint = format!("projects?starred=true&search={enc}&per_page=100");
     let out = run_glab(None, &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let value: Value = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "starred projects",
-                format!("could not parse starred projects: {e}"),
-            )
-        })?;
+    let value: Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "starred projects",
+            format!("could not parse starred projects: {e}"),
+        )
+    })?;
     let hit = value
         .as_array()
         .map(|arr| {
@@ -10668,13 +14850,12 @@ pub async fn fork_activity(repo_path: &str) -> AppResult<ForgeForkActivity> {
         run_glab(Some(repo_path), &project_args, GLAB_NETWORK_TIMEOUT),
         run_glab(Some(repo_path), &forks_args, GLAB_NETWORK_TIMEOUT),
     );
-    let list: serde_json::Value = serde_json::from_str(&forks?.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the fork list",
-                format!("could not parse the GitLab fork list: {e}"),
-            )
-        })?;
+    let list: serde_json::Value = serde_json::from_str(&forks?.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the fork list",
+            format!("could not parse the GitLab fork list: {e}"),
+        )
+    })?;
     let forks: Vec<ForgeForkEntry> = list
         .as_array()
         .map(|items| items.iter().filter_map(fork_entry_from_project).collect())
@@ -11001,6 +15182,403 @@ mod tests {
     use super::*;
 
     #[test]
+    fn issue_close_state_read_refuses_guesses() {
+        assert!(!gl_issue_is_closed(r#"{"state":"opened"}"#).unwrap());
+        assert!(gl_issue_is_closed(r#"{"state":"closed"}"#).unwrap());
+        for unreadable in ["{}", r#"{"state":"open"}"#, r#"{"state":null}"#, "not json"] {
+            let refused = gl_issue_is_closed(unreadable);
+            assert!(
+                matches!(&refused, Err(AppError::Glab(_))),
+                "{unreadable}: {refused:?}"
+            );
+        }
+    }
+
+    fn gitlab_rs_source() -> String {
+        let src = include_str!("gitlab.rs").replace("\r\n", "\n");
+        let src = src.split("\nmod tests {").next().unwrap().to_string();
+        assert!(
+            !src.contains("fn issue_close_reports_no_reason"),
+            "tests stripped"
+        );
+        src
+    }
+
+    /// The state read and the write address one issue: the caller resolves the
+    /// project once and hands it to both.
+    #[test]
+    fn issue_state_read_and_write_share_one_project() {
+        use crate::github::issue::tests::{assert_mutants_fail, flat_body, in_order};
+        let src = gitlab_rs_source();
+        let pinned = |src: &str| {
+            let read = flat_body(src, "gl_issue_closed_now");
+            let write = flat_body(src, "set_issue_state");
+            read.contains(
+                "let out = run_glab( Some(repo_path), \
+                 &[\"api\", &format!(\"projects/{enc}/issues/{number}\")], GLAB_NETWORK_TIMEOUT, )",
+            ) && read.ends_with("gl_issue_is_closed(&out.stdout_lossy())")
+                && !read.contains("project_path(")
+                && in_order(
+                    &write,
+                    &[
+                        "let endpoint = format!(\"projects/{enc}/issues/{number}\");",
+                        "let state_arg = format!(\"state_event={event}\");",
+                        "&[\"api\", \"--method\", \"PUT\", &endpoint, \"-f\", &state_arg],",
+                    ],
+                )
+                && write.ends_with("Ok(gl_issue_is_closed(&out.stdout_lossy()).ok())")
+                && !write.contains("project_path(")
+        };
+        assert_mutants_fail(
+            &src,
+            "async fn gl_issue_closed_now(",
+            &[
+                ("issues/{number}", "issues/1"),
+                ("Some(repo_path),", "None,"),
+                (
+                    "gl_issue_is_closed(&out.stdout_lossy())\n}",
+                    "gl_issue_is_closed(&out.stdout_lossy()).or(Ok(false))\n}",
+                ),
+            ],
+            pinned,
+        );
+        assert_mutants_fail(
+            &src,
+            "async fn set_issue_state(",
+            &[
+                ("issues/{number}", "issues/1"),
+                (
+                    "&endpoint, \"-f\"",
+                    "&format!(\"projects/{enc}/issues/1\"), \"-f\"",
+                ),
+                (
+                    "Ok(gl_issue_is_closed(&out.stdout_lossy()).ok())",
+                    "Ok(None)",
+                ),
+                // Appended after the intact expression, so only the tail check kills it.
+                (
+                    "Ok(gl_issue_is_closed(&out.stdout_lossy()).ok())\n}",
+                    "Ok(gl_issue_is_closed(&out.stdout_lossy()).ok()).map(|_| None)\n}",
+                ),
+                ("state_event={event}", "state_event=close"),
+            ],
+            pinned,
+        );
+    }
+
+    /// GitLab has no close reason: its close is never handed one, resolves the
+    /// project once, reads the state before writing, and reports `Closed(None)`.
+    #[test]
+    fn issue_close_reports_no_reason() {
+        use crate::github::issue::tests::{assert_mutants_fail, flat_body, in_order};
+        let src = gitlab_rs_source();
+        let pinned = |src: &str| {
+            let flat = flat_body(src, "close_issue");
+            flat.starts_with(
+                "fn close_issue(repo_path: &str, number: u64) -> AppResult<IssueCloseOutcome> {",
+            ) && in_order(
+                &flat,
+                &[
+                    "let enc = encode_project(&project_path(repo_path).await?);",
+                    "if gl_issue_closed_now(repo_path, &enc, number).await? { \
+                     return Ok(IssueCloseOutcome::AlreadyClosed); }",
+                    "let answer = set_issue_state(repo_path, &enc, number, \"close\").await?;",
+                    "if !gl_issue_closed_after(repo_path, &enc, number, answer).await? { \
+                     return Err(gl_state_kept(number, \"open\")); }",
+                ],
+            ) && flat.matches("Closed(").count() == 1
+                && flat.matches("return ").count() == 2
+                && flat.matches("let answer").count() == 1
+                && flat.ends_with("Ok(IssueCloseOutcome::Closed(None))")
+        };
+        assert_mutants_fail(
+            &src,
+            "pub async fn close_issue(",
+            &[
+                (
+                    "Closed(None)",
+                    "Closed(Some(super::CloseReason::Completed))",
+                ),
+                (
+                    "number: u64) -> AppResult<IssueCloseOutcome>",
+                    "number: u64, _r: u8) -> AppResult<IssueCloseOutcome>",
+                ),
+                ("return Ok(IssueCloseOutcome::AlreadyClosed);", ""),
+                ("&enc, number).await?", "&enc, 1).await?"),
+                ("\"close\").await?", "\"close\").await.unwrap_or(None)"),
+                ("if !gl_issue_closed_after(", "if gl_issue_closed_after("),
+                ("number, answer)", "number, Some(true))"),
+                (
+                    "if !gl_issue_closed_after(",
+                    "let answer = Some(true); if !gl_issue_closed_after(",
+                ),
+                (
+                    "if !gl_issue_closed_after(",
+                    "let answer = answer.or(Some(true)); if !gl_issue_closed_after(",
+                ),
+            ],
+            pinned,
+        );
+    }
+
+    /// The reopen resolves the project once, reads the state before writing, and
+    /// refuses an answer that kept the issue closed.
+    #[test]
+    fn issue_reopen_reports_what_it_did() {
+        use crate::github::issue::tests::{assert_mutants_fail, flat_body, in_order};
+        let src = gitlab_rs_source();
+        let pinned = |src: &str| {
+            let flat = flat_body(src, "reopen_issue");
+            flat.matches("return ").count() == 2
+                && flat.matches("let answer").count() == 1
+                && in_order(
+                    &flat,
+                    &[
+                        "let enc = encode_project(&project_path(repo_path).await?);",
+                        "if !gl_issue_closed_now(repo_path, &enc, number).await? { \
+                         return Ok(IssueReopenOutcome::AlreadyOpen); }",
+                        "let answer = set_issue_state(repo_path, &enc, number, \"reopen\").await?;",
+                        "if gl_issue_closed_after(repo_path, &enc, number, answer).await? { \
+                         return Err(gl_state_kept(number, \"closed\")); }",
+                        "Ok(IssueReopenOutcome::Reopened)",
+                    ],
+                )
+        };
+        assert_mutants_fail(
+            &src,
+            "pub async fn reopen_issue(",
+            &[
+                ("if !gl_issue_closed_now(", "if gl_issue_closed_now("),
+                ("return Ok(IssueReopenOutcome::AlreadyOpen);", ""),
+                ("\"reopen\").await?", "\"reopen\").await.unwrap_or(None)"),
+                ("if gl_issue_closed_after(", "if !gl_issue_closed_after("),
+                ("number, answer)", "number, Some(false))"),
+                (
+                    "if gl_issue_closed_after(",
+                    "let answer = Some(false); if gl_issue_closed_after(",
+                ),
+                (
+                    "if gl_issue_closed_after(",
+                    "let answer = answer.or(Some(false)); if gl_issue_closed_after(",
+                ),
+                (
+                    "let enc =",
+                    "return Ok(IssueReopenOutcome::Reopened); let enc =",
+                ),
+            ],
+            pinned,
+        );
+    }
+
+    /// An unreadable PUT answer is settled by re-reading the same issue, and a
+    /// failed re-read is the shared may-be-saved error, never a guessed state.
+    #[test]
+    fn an_unreadable_state_answer_is_read_back() {
+        use crate::github::issue::tests::{assert_mutants_fail, flat_body};
+        let src = gitlab_rs_source();
+        let pinned = |src: &str| {
+            flat_body(src, "gl_issue_closed_after")
+                == "fn gl_issue_closed_after( repo_path: &str, enc: &str, number: u64, \
+                    answer: Option<bool>, ) -> AppResult<bool> { match answer { \
+                    Some(closed) => Ok(closed), \
+                    None => gl_issue_closed_now(repo_path, enc, number) .await \
+                    .map_err(|_| crate::forge::saved_reply_unreadable(\"GitLab\", AppError::Glab)), }"
+        };
+        assert_mutants_fail(
+            &src,
+            "async fn gl_issue_closed_after(",
+            &[
+                ("Some(closed) => Ok(closed)", "Some(closed) => Ok(!closed)"),
+                ("enc, number)\n", "enc, 1)\n"),
+                (
+                    ".await\n            .map_err(",
+                    ".await\n            .or(Ok(true))\n            .map_err(",
+                ),
+                (
+                    "None => gl_issue_closed_now",
+                    "None => Ok(true), _ => gl_issue_closed_now",
+                ),
+                (
+                    "crate::forge::saved_reply_unreadable(\"GitLab\", AppError::Glab)",
+                    "AppError::Glab(\"unconfirmed\".into())",
+                ),
+            ],
+            pinned,
+        );
+    }
+
+    #[test]
+    fn a_kept_state_names_the_issue_and_the_likely_cause() {
+        let kept = gl_state_kept(7, "closed").to_string();
+        assert!(kept.contains("GitLab kept issue #7 closed."), "{kept}");
+        assert!(kept.contains("discussion may be locked"), "{kept}");
+    }
+
+    fn member(id: u64, username: &str) -> GlabMember {
+        GlabMember {
+            id,
+            username: username.into(),
+            avatar_url: String::new(),
+        }
+    }
+
+    #[test]
+    fn forge_user_list_member_endpoint_carries_page_size_and_page() {
+        let endpoint = member_page_endpoint("g%2Fp", 3);
+        assert_eq!(endpoint, "projects/g%2Fp/members/all?per_page=100&page=3");
+        assert!(endpoint.contains(&format!("per_page={}", crate::forge::USER_LIST_PAGE_SIZE)));
+    }
+
+    #[test]
+    fn forge_user_list_member_page_parses() {
+        let rows = parse_member_page(
+            r#"[{"id":7,"username":"amy","avatar_url":null},{"id":9,"username":"bob","avatar_url":"https://x/b.png"}]"#,
+        )
+        .expect("parses");
+        assert_eq!(rows.len(), 2);
+        let first = &rows[0];
+        assert_eq!(first.id, 7);
+        assert_eq!(first.username, "amy");
+        assert_eq!(first.avatar_url, "", "a null avatar reads as empty");
+        assert_eq!(rows[1].avatar_url, "https://x/b.png");
+        assert!(parse_member_page("[]").expect("parses").is_empty());
+        assert!(parse_member_page("not json").is_err());
+    }
+
+    /// Canned member page `page` (1-based) of `sizes[page - 1]` rows, named `u<page>-<i>`.
+    fn canned_member_page(sizes: &[usize], page: usize) -> String {
+        let rows = sizes.get(page - 1).copied().unwrap_or(0);
+        let body: Vec<String> = (0..rows)
+            .map(|i| format!(r#"{{"id":{i},"username":"u{page}-{i}"}}"#))
+            .collect();
+        format!("[{}]", body.join(","))
+    }
+
+    /// Walks canned member pages of `sizes[n]` rows each.
+    async fn walk_canned_members(sizes: &[usize]) -> (Vec<GlabMember>, bool) {
+        walk_members(|page| {
+            let body = canned_member_page(sizes, page);
+            async move { Ok(body) }
+        })
+        .await
+        .expect("walks")
+    }
+
+    /// The resolver's walk over canned pages, with the number of pages it requested.
+    async fn resolve_walk_canned(sizes: &[usize], wanted: &[&str]) -> (Vec<u64>, bool, usize) {
+        let wanted: Vec<String> = wanted.iter().map(|w| w.to_string()).collect();
+        let requests = std::cell::Cell::new(0);
+        let (members, truncated) = walk_members_until_matched(&wanted, |page| {
+            requests.set(requests.get() + 1);
+            let body = canned_member_page(sizes, page);
+            async move { Ok(body) }
+        })
+        .await
+        .expect("walks");
+        let ids = members.iter().map(|m| m.id).collect();
+        (ids, truncated, requests.get())
+    }
+
+    #[tokio::test]
+    async fn forge_user_list_resolver_walk_stops_at_the_last_requested_name() {
+        let full = [100; 12];
+        // Control: the picker's full walk over the same pages requests every page.
+        let requests = std::cell::Cell::new(0);
+        walk_members(|page| {
+            requests.set(requests.get() + 1);
+            let body = canned_member_page(&full, page);
+            async move { Ok(body) }
+        })
+        .await
+        .expect("walks");
+        assert_eq!(requests.get(), crate::forge::USER_LIST_MAX_PAGES);
+
+        let (ids, truncated, requests) = resolve_walk_canned(&full, &["u3-40", "u1-2"]).await;
+        assert_eq!((ids.len(), truncated, requests), (300, false, 3));
+
+        // A short page ends the list, matched or not.
+        let (_, truncated, requests) = resolve_walk_canned(&[100, 7, 100], &["ghost"]).await;
+        assert_eq!((truncated, requests), (false, 2));
+    }
+
+    /// A name past the cap still reaches the resolver as a miss on a cut list.
+    #[tokio::test]
+    async fn forge_user_list_resolver_walk_reports_a_miss_past_the_cap() {
+        let (_, truncated, requests) = resolve_walk_canned(&[100; 12], &["u1-0", "u11-0"]).await;
+        assert_eq!(
+            (truncated, requests),
+            (true, crate::forge::USER_LIST_MAX_PAGES)
+        );
+
+        let wanted: Vec<String> = vec!["u1-0".into(), "u11-0".into()];
+        let (members, truncated) = walk_members_until_matched(&wanted, |page| {
+            let body = canned_member_page(&[100; 12], page);
+            async move { Ok(body) }
+        })
+        .await
+        .expect("walks");
+        let err = assignee_ids_from(&members, truncated, &wanted).expect_err("the miss fails");
+        assert_eq!(
+            err.to_string(),
+            AppError::Glab(
+                "could not match u11-0 to GitLab project members; the member list stops at the first 1000"
+                    .into()
+            )
+            .to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn forge_user_list_gitlab_walk_carries_its_flag_to_the_members() {
+        let (members, truncated) = walk_canned_members(&[100; 12]).await;
+        assert_eq!((members.len(), truncated), (1000, true));
+
+        let (members, truncated) = walk_canned_members(&[100, 7]).await;
+        assert_eq!((members.len(), truncated), (107, false));
+    }
+
+    #[test]
+    fn forge_user_list_gitlab_members_keep_every_username() {
+        let list = member_list_from(
+            vec![member(1, "me"), member(2, "amy"), member(1, "me")],
+            false,
+        );
+        let ids: Vec<&str> = list.users.iter().map(|u| u.id.as_str()).collect();
+        assert_eq!(ids, ["amy", "me"], "nobody excluded; deduped and sorted");
+        assert!(!list.truncated);
+        assert_eq!(list.ceiling, crate::forge::USER_LIST_CEILING);
+        assert!(member_list_from(vec![member(1, "a")], true).truncated);
+    }
+
+    #[test]
+    fn forge_user_list_resolver_names_misses_and_the_cap() {
+        let members = [member(7, "amy"), member(9, "bob")];
+        let all = assignee_ids_from(&members, false, &["bob".into(), "amy".into()]);
+        assert_eq!(all.expect("all found"), [9, 7]);
+
+        let one = assignee_ids_from(&members, false, &["amy".into(), "zed".into()])
+            .expect_err("a miss fails the whole write");
+        assert_eq!(
+            one.to_string(),
+            AppError::Glab("could not match zed to GitLab project members".into()).to_string()
+        );
+
+        let two = assignee_ids_from(&members, true, &["zed".into(), "amy".into(), "yan".into()])
+            .expect_err("misses past the cap fail too");
+        assert_eq!(
+            two.to_string(),
+            AppError::Glab(
+                "could not match zed, yan to GitLab project members; the member list stops at the first 1000"
+                    .into()
+            )
+            .to_string()
+        );
+
+        let none = assignee_ids_from(&members, true, &[]).expect("empty");
+        assert!(none.is_empty());
+    }
+
+    #[test]
     fn rewritten_origin_preserves_transport_authority_and_git_suffix() {
         for (old_url, new_path, expected) in [
             (
@@ -11063,11 +15641,7 @@ mod tests {
                 "newgroup/proj",
                 "git@[2001:db8::1]:newgroup/proj.git",
             ),
-            (
-                "gl:group/proj.git",
-                "group/renamed",
-                "gl:group/renamed.git",
-            ),
+            ("gl:group/proj.git", "group/renamed", "gl:group/renamed.git"),
             (
                 "git@gitlab_work:g/p.git",
                 "g/renamed",
@@ -11228,7 +15802,7 @@ mod tests {
     }
 
     async fn origin_test_git(repo: &str, args: &[&str]) -> String {
-        crate::git::runner::run_git(Some(repo), args, crate::git::runner::DEFAULT_TIMEOUT)
+        crate::git::runner::run_git(Some(repo), args, crate::git::runner::TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy()
@@ -11252,11 +15826,19 @@ mod tests {
         let (_dir, repo) = origin_test_repo("git+ssh://git@[2001:db8::1]:2222/g/p.git").await;
         origin_test_git(
             &repo,
-            &["config", "--add", "remote.origin.url", "https://second/g/p.git"],
+            &[
+                "config",
+                "--add",
+                "remote.origin.url",
+                "https://second/g/p.git",
+            ],
         )
         .await;
         let origin = project_origin_before_move(&repo).await.unwrap();
-        assert_eq!(origin.stored_url, "git+ssh://git@[2001:db8::1]:2222/g/p.git");
+        assert_eq!(
+            origin.stored_url,
+            "git+ssh://git@[2001:db8::1]:2222/g/p.git"
+        );
         assert_eq!(origin.expanded_url, origin.stored_url);
         rewrite_origin_after(
             &AppState::default(),
@@ -11318,7 +15900,10 @@ mod tests {
         assert!(error.contains("Transferred on GitLab"));
         assert!(error.contains("set it to https://host/other/renamed.git manually"));
         assert!(!error.contains("TEST_TOKEN"));
-        assert_eq!(std::fs::read(dir.path().join(".git/config")).unwrap(), before);
+        assert_eq!(
+            std::fs::read(dir.path().join(".git/config")).unwrap(),
+            before
+        );
     }
 
     /// The compare-and-set write rides the config-write retry: a first-attempt loss
@@ -11458,7 +16043,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(std::fs::read(dir.path().join(".git/config")).unwrap(), before);
+        assert_eq!(
+            std::fs::read(dir.path().join(".git/config")).unwrap(),
+            before
+        );
     }
 
     #[tokio::test]
@@ -11562,7 +16150,10 @@ mod tests {
             ),
             (
                 "503",
-                exit(1, r#"Post "https://gitlab.com/oauth/token": Service Unavailable"#),
+                exit(
+                    1,
+                    r#"Post "https://gitlab.com/oauth/token": Service Unavailable"#,
+                ),
                 Err(unreachable),
             ),
             (
@@ -11616,13 +16207,183 @@ mod tests {
             Some("GitLab CLI timed out after 120s."),
         );
         let hedge = message.lines().last().unwrap();
-        assert!(hedge.contains("project demo may have been created"), "{hedge}");
+        assert!(
+            hedge.contains("project demo may have been created"),
+            "{hedge}"
+        );
         assert!(hedge.contains("Check your GitLab projects before retrying"));
-        assert!(!message.to_ascii_lowercase().contains("was created"), "{message}");
+        assert!(
+            !message.to_ascii_lowercase().contains("was created"),
+            "{message}"
+        );
         assert!(matches!(
             gl_publish_create_error("demo", AppError::GlabNotFound),
             AppError::GlabNotFound,
         ));
+    }
+
+    /// `publish_repo`'s local guards precede its first network call, pinned by source:
+    /// no test may run it (`glab api user` follows the origin check). The mutation
+    /// controls run on the carved text.
+    #[test]
+    fn gitlab_publish_guards_precede_the_network_existing_origin() {
+        fn guards_precede(body: &str) -> bool {
+            let network = [
+                "current_user(",
+                "run_glab(",
+                "clone_credential_config(",
+                "run_git_mutating_with_creds_for_branch(",
+            ]
+            .iter()
+            .filter_map(|marker| body.find(marker))
+            .min();
+            let origin = body.find("refuse_existing_origin(repo_path).await?;");
+            let fail_open = body.lines().any(|line| {
+                line.contains("refuse_existing_origin(")
+                    && (line.contains("unwrap_or(") || line.contains(".ok()"))
+            });
+            match (body.find("publish_branch("), origin, network) {
+                (Some(branch), Some(origin), Some(network)) => {
+                    branch < network && origin < network && !fail_open
+                }
+                _ => false,
+            }
+        }
+        fn without(body: &str, needle: &str) -> String {
+            body.lines()
+                .filter(|line| !line.contains(needle))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        fn moved_after(body: &str, needle: &str, anchor: &str) -> String {
+            let moved = body.lines().find(|line| line.contains(needle)).unwrap();
+            let mut out = Vec::new();
+            for line in body.lines().filter(|line| !line.contains(needle)) {
+                out.push(line);
+                if line.contains(anchor) {
+                    out.push(moved);
+                }
+            }
+            out.join("\n")
+        }
+        let body =
+            crate::github::repo_meta::tests::wiring_body(include_str!("gitlab.rs"), "publish_repo");
+        assert!(guards_precede(&body), "{body}");
+        assert!(
+            !body.contains("\"get-url\""),
+            "the inline origin read is gone"
+        );
+        let mutants = [
+            (
+                "origin check deleted",
+                without(&body, "refuse_existing_origin("),
+            ),
+            (
+                "origin check after current_user",
+                moved_after(&body, "refuse_existing_origin(", "current_user("),
+            ),
+            ("publish_branch deleted", without(&body, "publish_branch(")),
+        ];
+        for (what, mutant) in mutants {
+            assert_ne!(mutant, body, "{what}: the mutation changed nothing");
+            assert!(!guards_precede(&mutant), "{what}");
+        }
+    }
+
+    /// A publishing refusal at the publish push leads with the created project on line
+    /// one (kind glab), its own sentence on line two; any other push error passes bare.
+    #[test]
+    fn gl_publish_push_error_discloses_only_publishing_refusals() {
+        const LEAD: &str = "Publishing didn't finish, but the project WAS created at me/demo \
+                            on GitLab and added as the origin remote.";
+        for refusal in [
+            AppError::BranchKeptLocal {
+                branch: "feat/x".into(),
+            },
+            AppError::BranchIsAgentSession {
+                branch: "gd/session/x".into(),
+            },
+        ] {
+            let own = refusal.to_string();
+            let AppError::Glab(message) = gl_publish_push_error("me/demo", refusal) else {
+                panic!("{own}: a refusal after the create is disclosed as glab");
+            };
+            let lines: Vec<&str> = message.lines().collect();
+            assert_eq!(lines, [LEAD, own.as_str()], "{own}");
+            assert!(lines[0].contains("WAS created"));
+            for absent in ["push manually", "retry", "\u{2014}"] {
+                assert!(!lines[0].contains(absent), "{absent}: {message}");
+            }
+        }
+        for other in [
+            AppError::Git {
+                code: 128,
+                stderr: "fatal: unable to access origin".into(),
+            },
+            AppError::Timeout(5),
+        ] {
+            let own = other.to_string();
+            let passed = gl_publish_push_error("me/demo", other);
+            assert!(
+                matches!(
+                    passed,
+                    AppError::Git { code: 128, .. } | AppError::Timeout(5)
+                ),
+                "{own}: {passed:?}"
+            );
+            assert_eq!(passed.to_string(), own);
+        }
+    }
+
+    /// `publish_repo`'s push maps its error through the disclosure helper, and the helper
+    /// discloses only the shared publishing refusals; pinned by source (no test may run
+    /// the route), with the mutation controls on the carved text.
+    #[test]
+    fn gitlab_publish_discloses_a_refusal_at_the_push() {
+        use crate::github::repo_meta::tests::wiring_body;
+        const RUNNER: &str = "run_git_mutating_with_creds_for_branch(";
+        const MAP: &str = "gl_publish_push_error(&project_path, e)";
+        fn mapped_after_the_push(body: &str) -> bool {
+            let Some(push) = body.find(RUNNER) else {
+                return false;
+            };
+            let tail = &body[push..];
+            let ok = tail.find("Ok(").unwrap_or(tail.len());
+            tail[..ok].contains(MAP)
+        }
+        fn helper_discloses(body: &str) -> bool {
+            body.contains("is_publishing_refusal(&") && body.contains("added as the origin remote.")
+        }
+        let source = include_str!("gitlab.rs");
+        let body = wiring_body(source, "publish_repo");
+        let helper = wiring_body(source, "gl_publish_push_error");
+        assert!(mapped_after_the_push(&body), "{body}");
+        assert!(helper_discloses(&helper), "{helper}");
+
+        let map_line = body.lines().find(|line| line.contains(MAP)).unwrap();
+        let deleted: String = body
+            .lines()
+            .filter(|line| !line.contains(MAP))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut moved = Vec::new();
+        for line in body.lines().filter(|line| !line.contains(MAP)) {
+            if line.contains(RUNNER) {
+                moved.push(map_line);
+            }
+            moved.push(line);
+        }
+        let moved = moved.join("\n");
+        for (what, mutant) in [
+            ("map_err deleted", deleted),
+            ("map_err above the push", moved),
+        ] {
+            assert_ne!(mutant, body, "{what}: the mutation changed nothing");
+            assert!(!mapped_after_the_push(&mutant), "{what}");
+        }
+        let blind = helper.replace("is_publishing_refusal(&", "matches_nothing(&");
+        assert_ne!(blind, helper, "the helper mutation changed nothing");
+        assert!(!helper_discloses(&blind), "refusal check removed");
     }
 
     #[test]
@@ -11640,7 +16401,10 @@ mod tests {
             let first = message.lines().next().unwrap();
             assert!(first.contains("WAS created"), "{first}");
             assert!(first.contains("alice/demo"), "{first}");
-            assert_eq!(message, format!("Publishing didn't finish, but {hint}.\n{detail}"));
+            assert_eq!(
+                message,
+                format!("Publishing didn't finish, but {hint}.\n{detail}")
+            );
         }
     }
 
@@ -11784,14 +16548,22 @@ mod tests {
             let _ = crate::git::runner::run_git(
                 Some(repo),
                 args,
-                crate::git::runner::DEFAULT_TIMEOUT,
+                crate::git::runner::TEST_GIT_HANG_GUARD,
             )
             .await;
         }
 
         for (tag, remote, want) in [
-            ("https", "https://gitlab.com/group/sub/repo.git", "https://gitlab.com/group/sub/repo"),
-            ("scp", "git@gitlab.com:group/sub/repo.git", "https://gitlab.com/group/sub/repo"),
+            (
+                "https",
+                "https://gitlab.com/group/sub/repo.git",
+                "https://gitlab.com/group/sub/repo",
+            ),
+            (
+                "scp",
+                "git@gitlab.com:group/sub/repo.git",
+                "https://gitlab.com/group/sub/repo",
+            ),
             (
                 "self-managed",
                 "https://gitlab.acme.corp:8443/team/svc.git",
@@ -11812,27 +16584,21 @@ mod tests {
     }
 
     /// The MR edit PUT sends `target_branch` only when retargeting — the no-base
-    /// form must stay byte-identical to the title/description-only request.
+    /// form must stay the title/description-only request.
     #[test]
-    fn edit_mr_args_append_target_branch_only_when_given() {
-        let plain = edit_mr_args("projects/9/merge_requests/7", "T", "D", None);
+    fn edit_mr_fields_carry_target_branch_only_when_given() {
+        let plain = edit_mr_fields("T", "D", None);
         assert_eq!(
             plain,
-            vec![
-                "api",
-                "--method",
-                "PUT",
-                "projects/9/merge_requests/7",
-                "-f",
-                "title=T",
-                "-f",
-                "description=D",
-            ]
+            vec![("title", "T".to_string()), ("description", "D".to_string())]
         );
 
-        let retarget = edit_mr_args("projects/9/merge_requests/7", "T", "D", Some("main"));
+        let retarget = edit_mr_fields("T", "D", Some("main"));
         assert_eq!(retarget[..plain.len()], plain[..]);
-        assert_eq!(retarget[plain.len()..], ["-f", "target_branch=main"]);
+        assert_eq!(
+            retarget[plain.len()..],
+            [("target_branch", "main".to_string())]
+        );
     }
 
     /// The hook body carries the secret token only when the form supplied one:
@@ -11875,7 +16641,9 @@ mod tests {
             "glab: map[message:map[value:[is invalid]]]"
         ));
         assert!(is_mask_rejection("value is invalid"));
-        assert!(is_mask_rejection("masked variables must be at least 8 characters"));
+        assert!(is_mask_rejection(
+            "masked variables must be at least 8 characters"
+        ));
         assert!(!is_mask_rejection(
             "glab: map[message:map[key:[has already been taken]]]"
         ));
@@ -11934,10 +16702,7 @@ mod tests {
         let rows = chain_of(&[(7, "feat-a", "main"), (8, "feat-b", "feat-a")]);
         assert_eq!(
             rows,
-            vec![
-                (7, "mr-7".to_string(), 1, 2),
-                (8, "mr-7".to_string(), 2, 2),
-            ]
+            vec![(7, "mr-7".to_string(), 1, 2), (8, "mr-7".to_string(), 2, 2)]
         );
         // Three deep, and list order must not matter.
         let rows = chain_of(&[
@@ -12023,7 +16788,10 @@ mod tests {
         // …and the real chain still marks, bottom→top.
         let bottom = prs[1].stack.as_ref().expect("MR 7 is the chain bottom");
         let top = prs[2].stack.as_ref().expect("MR 8 is the chain top");
-        assert_eq!((bottom.id.as_str(), bottom.position, bottom.size), ("mr-7", 1, 2));
+        assert_eq!(
+            (bottom.id.as_str(), bottom.position, bottom.size),
+            ("mr-7", 1, 2)
+        );
         assert_eq!((top.id.as_str(), top.position, top.size), ("mr-7", 2, 2));
     }
 
@@ -12041,7 +16809,10 @@ mod tests {
 
         let (stack, members) = mr_stack_from_rows(&open, 2);
         let stack = stack.expect("MR 2 is in a chain");
-        assert_eq!((stack.id.as_str(), stack.position, stack.size), ("mr-1", 2, 2));
+        assert_eq!(
+            (stack.id.as_str(), stack.position, stack.size),
+            ("mr-1", 2, 2)
+        );
         // Only the SAME chain's rows, sorted bottom→top — never the other chain's.
         assert_eq!(
             members.iter().map(|m| m.number).collect::<Vec<_>>(),
@@ -12756,7 +17527,7 @@ mod tests {
         pages[1] = second.to_string();
         let responses = page_responses(ISSUE_WALK_ENDPOINT, pages);
         let requested = std::sync::Mutex::new(Vec::new());
-        let rows = unfiltered_issues_with(
+        let (rows, capped) = unfiltered_issues_with(
             "group%2Frepo",
             "closed",
             Some(200),
@@ -12767,6 +17538,7 @@ mod tests {
         assert_eq!(rows.len(), 200);
         assert_eq!(rows.iter().filter(|i| i.number == 7).count(), 1);
         assert_eq!(requested.into_inner().unwrap().len(), 3);
+        assert!(!capped);
     }
 
     #[tokio::test]
@@ -12793,7 +17565,7 @@ mod tests {
             );
             let responses = vec![(endpoint.clone(), body)];
             let requested = std::sync::Mutex::new(Vec::new());
-            let rows = unfiltered_issues_with(
+            let (rows, capped) = unfiltered_issues_with(
                 "group%2Frepo",
                 "opened",
                 limit,
@@ -12803,18 +17575,21 @@ mod tests {
             .unwrap();
             assert_eq!(rows.len(), count as usize);
             assert_eq!(requested.into_inner().unwrap(), [endpoint]);
+            assert!(!capped);
         }
     }
 
     #[tokio::test]
     async fn unfiltered_issue_pages_walk_past_100() {
-        for (count, limit, returned, pages_read) in [(260, 250, 250, 3), (900, 900, 500, 5)] {
+        for (count, limit, returned, pages_read, horizon) in
+            [(260, 250, 250, 3, false), (900, 900, 500, 5, true)]
+        {
             let responses = page_responses(
                 ISSUE_WALK_ENDPOINT,
                 closed_state_pages("closed", 1, count, 5000),
             );
             let requested = std::sync::Mutex::new(Vec::new());
-            let rows = unfiltered_issues_with(
+            let (rows, capped) = unfiltered_issues_with(
                 "group%2Frepo",
                 "closed",
                 Some(limit),
@@ -12827,6 +17602,7 @@ mod tests {
                 (1..=returned).collect::<Vec<_>>()
             );
             assert!(rows.iter().all(|i| i.state == "CLOSED"));
+            assert_eq!(capped, horizon, "limit {limit}");
             assert_eq!(
                 requested.into_inner().unwrap(),
                 responses
@@ -12835,6 +17611,53 @@ mod tests {
                     .map(|(url, _)| url.clone())
                     .collect::<Vec<_>>()
             );
+        }
+    }
+
+    /// The cap flag reports a walk that stopped at its horizon short of the limit,
+    /// and only that: a limit the horizon meets, a short page and a single request
+    /// all report false.
+    #[tokio::test]
+    async fn unfiltered_issue_pages_report_the_horizon_cap() {
+        for (count, limit, returned, capped_at) in [
+            (500, 550, 500, true),
+            (600, 550, 500, true),
+            (500, 500, 500, false),
+            (260, 400, 260, false),
+        ] {
+            let responses = page_responses(
+                ISSUE_WALK_ENDPOINT,
+                closed_state_pages("closed", 1, count, 5000),
+            );
+            let requested = std::sync::Mutex::new(Vec::new());
+            let (rows, capped) = unfiltered_issues_with(
+                "group%2Frepo",
+                "closed",
+                Some(limit),
+                list_page_fetch(&responses, &requested),
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), returned, "{count}/{limit}");
+            assert_eq!(capped, capped_at, "{count}/{limit}");
+        }
+        let endpoint = "projects/group%2Frepo/issues?state=closed&per_page=100".to_string();
+        for limit in [Some(100), Some(50), None] {
+            let per_page = limit.unwrap_or(100);
+            let endpoint = endpoint.replace("per_page=100", &format!("per_page={per_page}"));
+            let rows: Vec<_> = (1..=u64::from(per_page)).map(|iid| (iid, 5000)).collect();
+            let responses = vec![(endpoint, walk_page(&rows))];
+            let requested = std::sync::Mutex::new(Vec::new());
+            let (rows, capped) = unfiltered_issues_with(
+                "group%2Frepo",
+                "closed",
+                limit,
+                list_page_fetch(&responses, &requested),
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), per_page as usize);
+            assert!(!capped, "{limit:?}");
         }
     }
 
@@ -13147,7 +17970,11 @@ mod tests {
         // is exhausted and newer than both, so it must not set the boundary.
         let leg_pages = |first: u64, newest: u32| closed_state_pages("opened", first, 500, newest);
         let (leg0, leg1) = (leg_pages(1, 5000), leg_pages(2001, 4800));
-        let leg2 = walk_page(&(0..10).map(|i| (3001 + i, 5100 - i as u32)).collect::<Vec<_>>());
+        let leg2 = walk_page(
+            &(0..10)
+                .map(|i| (3001 + i, 5100 - i as u32))
+                .collect::<Vec<_>>(),
+        );
         let walk = walk_legs_bounded_with(
             &walk_plan(3),
             Some(2000),
@@ -13894,14 +18721,20 @@ mod tests {
             assert!(!glab_output_is_404("", transport), "{transport}");
         }
         assert!(glab_output_is_404("404 Not Found", ""));
-        assert!(glab_output_is_404("", r#"{"message":"404 File Not Found"}"#));
+        assert!(glab_output_is_404(
+            "",
+            r#"{"message":"404 File Not Found"}"#
+        ));
     }
 
     #[test]
     fn glab_output_404_distinguishes_absence_from_other_failures() {
         // glab's 404 shapes (stderr line and/or JSON body).
         assert!(glab_output_is_404("404 Not Found", ""));
-        assert!(glab_output_is_404("", "{\"message\":\"404 File Not Found\"}"));
+        assert!(glab_output_is_404(
+            "",
+            "{\"message\":\"404 File Not Found\"}"
+        ));
         // Auth / rate-limit / 5xx must surface, not read as "no README".
         assert!(!glab_output_is_404("401 Unauthorized", ""));
         assert!(!glab_output_is_404("429 Too Many Requests", ""));
@@ -13953,7 +18786,10 @@ mod tests {
             "web_url": "https://gitlab.com/grp/pretty-name"
         });
         let r = gl_search_repo_from_value(&item).expect("parses");
-        assert_eq!(r.name, "pretty-name", "name must be the slug, not the display name");
+        assert_eq!(
+            r.name, "pretty-name",
+            "name must be the slug, not the display name"
+        );
         assert_eq!(r.owner, "grp");
         assert_eq!(r.full_name, "grp/pretty-name");
         // The load-bearing identity every by-owner/name command relies on.
@@ -13997,7 +18833,10 @@ mod tests {
         );
         // A ported instance keys on the authority — git won't match a portless key.
         let ported = gitlab_credential_entries("gitlab.example.com:8443", "/abs/glab");
-        assert_eq!(ported[0], "credential.https://gitlab.example.com:8443.helper=");
+        assert_eq!(
+            ported[0],
+            "credential.https://gitlab.example.com:8443.helper="
+        );
         assert_eq!(
             ported[1],
             "credential.https://gitlab.example.com:8443.helper=!\"/abs/glab\" auth git-credential"
@@ -14013,22 +18852,26 @@ mod tests {
         // The trap `clone_credential_config` threads: glab's `hosts:` keys are
         // port-stripped, so the gate needs the bare host while the key needs the port.
         let url = "https://gitlab.example.com:8443/g/s/r.git";
-        assert_eq!(crate::forge::remote_host(url).as_deref(), Some("gitlab.example.com"));
+        assert_eq!(
+            crate::forge::remote_host(url).as_deref(),
+            Some("gitlab.example.com")
+        );
         assert_eq!(
             crate::forge::remote_authority(url).as_deref(),
             Some("gitlab.example.com:8443"),
         );
         let entries =
             gitlab_credential_entries(&crate::forge::remote_authority(url).unwrap(), "/abs/glab");
-        assert_eq!(entries[0], "credential.https://gitlab.example.com:8443.helper=");
+        assert_eq!(
+            entries[0],
+            "credential.https://gitlab.example.com:8443.helper="
+        );
     }
 
     #[test]
     fn a_crafted_authority_emits_no_entries_at_all() {
         // Fail OPEN to ambient rather than installing an attacker's `!`-shell helper.
-        assert!(
-            gitlab_credential_entries("gitlab.com:443.helper=!evil #", "/abs/glab").is_empty()
-        );
+        assert!(gitlab_credential_entries("gitlab.com:443.helper=!evil #", "/abs/glab").is_empty());
         assert!(gitlab_credential_entries("gitlab.com;evil", "/abs/glab").is_empty());
     }
 
@@ -14063,7 +18906,10 @@ mod tests {
         match map_approval_note("approved this merge request", a(), d()) {
             Some(ForgeTimelineEventOut::Approved { actor, .. }) => {
                 // The username fills both id and label; the avatar rides along.
-                assert_eq!((actor.id.as_str(), actor.label.as_str()), ("theBGuy", "theBGuy"));
+                assert_eq!(
+                    (actor.id.as_str(), actor.label.as_str()),
+                    ("theBGuy", "theBGuy")
+                );
                 assert_eq!(actor.avatar_url, "https://gl/u/theBGuy.png");
             }
             _ => panic!("expected Approved"),
@@ -14099,9 +18945,11 @@ mod tests {
         };
         // `resource_label_events` returns `color` with a leading `#`; the
         // `Labeled.color` contract is bare hex.
-        match map_label_event(ev(r##"{"action":"add","created_at":"2026-06-30T00:35:46.215Z",
+        match map_label_event(ev(
+            r##"{"action":"add","created_at":"2026-06-30T00:35:46.215Z",
             "user":{"username":"theBGuy"},
-            "label":{"name":"enhancement","color":"#5cb85c"}}"##)) {
+            "label":{"name":"enhancement","color":"#5cb85c"}}"##,
+        )) {
             Some(ForgeTimelineEventOut::Labeled {
                 label,
                 color,
@@ -14139,11 +18987,11 @@ mod tests {
             );
         }
         // `action` absent entirely (serde default) is the same skip.
-        assert!(map_label_event(ev(
-            r##"{"created_at":"2026-06-30T00:35:46.215Z",
-                "label":{"name":"enhancement","color":"#5cb85c"}}"##
-        ))
-        .is_none());
+        assert!(
+            map_label_event(ev(r##"{"created_at":"2026-06-30T00:35:46.215Z",
+                "label":{"name":"enhancement","color":"#5cb85c"}}"##))
+            .is_none()
+        );
     }
 
     #[test]
@@ -14195,11 +19043,16 @@ mod tests {
         }
         assert!(matches!(
             map_issue_system_note("mentioned in issue #150", a(), d()),
-            Some(ForgeTimelineEventOut::CrossReferenced { source_number: 150, .. })
+            Some(ForgeTimelineEventOut::CrossReferenced {
+                source_number: 150,
+                ..
+            })
         ));
         // Cross-PROJECT mentions carry a project path the neutral shape can't
         // express — they must NOT match as a same-project reference.
-        assert!(map_issue_system_note("mentioned in merge request group/proj!7", a(), d()).is_none());
+        assert!(
+            map_issue_system_note("mentioned in merge request group/proj!7", a(), d()).is_none()
+        );
         assert!(map_issue_system_note("mentioned in issue group/proj#7", a(), d()).is_none());
         // A non-numeric tail is not a reference.
         assert!(map_issue_system_note("mentioned in issue #abc", a(), d()).is_none());
@@ -14223,7 +19076,10 @@ mod tests {
                 "body {body}"
             );
         }
-        for body in ["unlocked the discussion in this issue", "unlocked this issue"] {
+        for body in [
+            "unlocked the discussion in this issue",
+            "unlocked this issue",
+        ] {
             assert!(
                 matches!(
                     map_issue_system_note(body, a(), d()),
@@ -14249,7 +19105,8 @@ mod tests {
         };
         match map_issue_milestone_event(ev(r#"{"action":"add",
             "created_at":"2026-08-23T00:00:00Z","user":{"username":"theBGuy"},
-            "milestone":{"title":"v1.0"}}"#)) {
+            "milestone":{"title":"v1.0"}}"#))
+        {
             Some(ForgeTimelineEventOut::Milestoned {
                 milestone,
                 added,
@@ -14757,10 +19614,12 @@ mod tests {
             "state": "merged",
             "author": { "username": "alice" },
             "labels": ["enhancement", "ui"],
-            "created_at": "2026-07-01T10:00:00Z"
+            "created_at": "2026-07-01T10:00:00Z",
+            "sha": "0123456789abcdef0123456789abcdef01234567"
         }"#;
         let p = from_glab_mr(serde_json::from_str(json).unwrap());
         assert_eq!(p.number, 7);
+        assert_eq!(p.head_sha, "0123456789abcdef0123456789abcdef01234567");
         assert_eq!(p.base_ref_name, "main");
         assert_eq!(p.head_ref_name, "feature/dark");
         assert_eq!(p.state, "MERGED");
@@ -14772,8 +19631,8 @@ mod tests {
         assert!(!p.cross_repository);
     }
 
-    /// A fork MR's source project differs from its target; either id absent (an
-    /// older cached shape) must read as same-repo, never as a fork.
+    /// A fork MR's source project differs from its target, or GitLab nulled it (a
+    /// deleted fork); without a target id the row never reads as a fork.
     #[test]
     fn cross_repository_compares_mr_project_ids() {
         let mr = |ids: &str| -> PrInfo {
@@ -14787,10 +19646,15 @@ mod tests {
         assert!(mr(r#","source_project_id":42,"target_project_id":7"#).cross_repository);
         // Same project → a plain branch MR.
         assert!(!mr(r#","source_project_id":7,"target_project_id":7"#).cross_repository);
-        // Either side missing or null → false rather than a guess.
-        assert!(!mr(r#","target_project_id":7"#).cross_repository);
+        // A null (or absent) source beside a target → a deleted fork.
+        assert!(mr(r#","source_project_id":null,"target_project_id":7"#).cross_repository);
+        assert!(mr(r#","target_project_id":7"#).cross_repository);
+        // No target id → false rather than a guess.
         assert!(!mr(r#","source_project_id":42"#).cross_repository);
-        assert!(!mr(r#","source_project_id":null,"target_project_id":7"#).cross_repository);
+        assert!(!mr(r#","source_project_id":42,"target_project_id":null"#).cross_repository);
+        // An absent or null head sha maps to the "" sentinel, never an error.
+        assert_eq!(mr("").head_sha, "");
+        assert_eq!(mr(r#","sha":null"#).head_sha, "");
     }
 
     #[test]
@@ -14805,7 +19669,10 @@ mod tests {
         assert_eq!(pipeline_status_to_ci(Some("RUNNING")), "pending");
         assert_eq!(pipeline_status_to_ci(Some("PENDING")), "pending");
         assert_eq!(pipeline_status_to_ci(Some("PREPARING")), "pending");
-        assert_eq!(pipeline_status_to_ci(Some("WAITING_FOR_RESOURCE")), "pending");
+        assert_eq!(
+            pipeline_status_to_ci(Some("WAITING_FOR_RESOURCE")),
+            "pending"
+        );
         // Case-insensitive; unknown → pending (never a false green).
         assert_eq!(pipeline_status_to_ci(Some("running")), "pending");
         assert_eq!(pipeline_status_to_ci(Some("SOMETHING_NEW")), "pending");
@@ -14824,10 +19691,9 @@ mod tests {
         assert_eq!(path, "gitlab-org/gitlab");
 
         // Multi-level (nested sub-group) path is normal for GitLab.
-        let (host, path) = parse_mr_url_project(
-            "https://gitlab.example.com/group/sub/project/-/merge_requests/3",
-        )
-        .unwrap();
+        let (host, path) =
+            parse_mr_url_project("https://gitlab.example.com/group/sub/project/-/merge_requests/3")
+                .unwrap();
         assert_eq!(host, "gitlab.example.com");
         assert_eq!(path, "group/sub/project");
 
@@ -14856,25 +19722,8 @@ mod tests {
     fn mr_state_maps_to_neutral() {
         assert_eq!(map_mr_state("opened"), "OPEN");
         assert_eq!(map_mr_state("closed"), "CLOSED");
-        assert_eq!(map_mr_state("locked"), "CLOSED");
+        assert_eq!(map_mr_state("locked"), "MERGING");
         assert_eq!(map_mr_state("merged"), "MERGED");
-    }
-
-    // The auto-merge read's mapping lives inline in the async `mr_merge_state`,
-    // which can't run without a live glab; these mirror it on the internal
-    // deserialize struct so the field mapping (incl. the null → "" fallback) is
-    // covered by a pure test.
-    fn to_public_merge_state(mr: GlabMrMergeState) -> GitLabMrMergeState {
-        let (pipeline_status, pipeline_url) = mr
-            .head_pipeline
-            .map(|p| (p.status, p.web_url))
-            .unwrap_or_default();
-        GitLabMrMergeState {
-            auto_merge_enabled: mr.merge_when_pipeline_succeeds,
-            detailed_merge_status: mr.detailed_merge_status,
-            pipeline_status,
-            pipeline_url,
-        }
     }
 
     #[test]
@@ -14882,6 +19731,7 @@ mod tests {
         // The live shape while armed with a running pipeline.
         let json = r#"{
             "iid": 6,
+            "state": "opened",
             "merge_when_pipeline_succeeds": true,
             "detailed_merge_status": "ci_still_running",
             "head_pipeline": {
@@ -14889,28 +19739,88 @@ mod tests {
                 "web_url": "https://gitlab.com/g/r/-/pipelines/42"
             }
         }"#;
-        let s = to_public_merge_state(serde_json::from_str(json).unwrap());
+        let s = merge_state_from(serde_json::from_str(json).unwrap());
         assert!(s.auto_merge_enabled);
         assert_eq!(s.detailed_merge_status, "ci_still_running");
         assert_eq!(s.pipeline_status, "running");
         assert_eq!(s.pipeline_url, "https://gitlab.com/g/r/-/pipelines/42");
+        assert!(!s.locked);
+        assert_eq!(s.state, "OPEN");
     }
 
     #[test]
     fn mr_merge_state_tolerates_nulls_and_missing_pipeline() {
         // GitLab nulls the scalars and sends a null head_pipeline for an MR with
-        // no pipeline — all four fields fall back to false / "".
+        // no pipeline — every field falls back to false / "".
         let json = r#"{
             "iid": 6,
+            "state": null,
             "merge_when_pipeline_succeeds": null,
             "detailed_merge_status": null,
             "head_pipeline": null
         }"#;
-        let s = to_public_merge_state(serde_json::from_str(json).unwrap());
+        let s = merge_state_from(serde_json::from_str(json).unwrap());
         assert!(!s.auto_merge_enabled);
         assert_eq!(s.detailed_merge_status, "");
         assert_eq!(s.pipeline_status, "");
         assert_eq!(s.pipeline_url, "");
+        assert!(!s.locked);
+        assert_eq!(s.state, "");
+    }
+
+    /// `locked` is the raw mid-merge state alone; `state` is the neutral mapping the
+    /// slim merge-state read returns, so a locked MR says MERGING there.
+    #[test]
+    fn mr_merge_state_reports_the_lock_beside_the_neutral_state() {
+        let read = |state: serde_json::Value| {
+            merge_state_from(
+                serde_json::from_value(serde_json::json!({"iid": 6, "state": state})).unwrap(),
+            )
+        };
+        for (raw, locked, state) in [
+            ("locked", true, "MERGING"),
+            ("merged", false, "MERGED"),
+            ("closed", false, "CLOSED"),
+            ("opened", false, "OPEN"),
+        ] {
+            let s = read(serde_json::json!(raw));
+            assert_eq!((s.locked, s.state.as_str()), (locked, state), "{raw}");
+        }
+        let s = read(serde_json::Value::Null);
+        assert_eq!((s.locked, s.state.as_str()), (false, ""));
+        let absent = merge_state_from(serde_json::from_str(r#"{"iid": 6}"#).unwrap());
+        assert_eq!((absent.locked, absent.state.as_str()), (false, ""));
+    }
+
+    #[test]
+    fn mr_merge_state_wire_keys_are_camel_case() {
+        let s = merge_state_from(
+            serde_json::from_str(
+                r#"{"state": "locked", "head_pipeline": {"status": "running", "web_url": "u"}}"#,
+            )
+            .unwrap(),
+        );
+        let wire = serde_json::to_value(&s).unwrap();
+        let mut keys: Vec<&str> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "autoMergeEnabled",
+                "detailedMergeStatus",
+                "locked",
+                "pipelineStatus",
+                "pipelineUrl",
+                "state",
+            ]
+        );
+        assert_eq!(wire["locked"], serde_json::json!(true));
+        assert_eq!(wire["state"], serde_json::json!("MERGING"));
     }
 
     /// `has_conflicts` OUTRANKS `detailed_merge_status`: the detailed status
@@ -14967,9 +19877,14 @@ mod tests {
 
         // merge_error wins the detail slot; an empty one falls back to the status.
         assert_eq!(
-            map_gl_mergeability("opened", Some(true), "broken_status", Some("Merge conflict"))
-                .detail
-                .as_deref(),
+            map_gl_mergeability(
+                "opened",
+                Some(true),
+                "broken_status",
+                Some("Merge conflict")
+            )
+            .detail
+            .as_deref(),
             Some("Merge conflict")
         );
         assert_eq!(
@@ -15029,7 +19944,9 @@ mod tests {
             let mr: GlabMrChanges =
                 serde_json::from_str(&format!("{{ {base}, {fields} }}")).unwrap();
             assert_eq!(
-                mr.head_pipeline.unwrap().cross_project_id(mr.target_project_id),
+                mr.head_pipeline
+                    .unwrap()
+                    .cross_project_id(mr.target_project_id),
                 expected,
                 "{fields}"
             );
@@ -15125,6 +20042,45 @@ mod tests {
         assert_eq!(mr_create_note_from("not json"), None);
     }
 
+    /// The view refuses what the diff proof tolerates: a null or omitted
+    /// `target_branch` names no destination for the merge.
+    #[test]
+    fn the_mr_view_refuses_a_payload_naming_no_target_branch() {
+        let core = r#""iid":6,"web_url":"u","title":"t","source_branch":"feat","state":"opened","changes":[]"#;
+        for branch in [r#","target_branch":null"#, "", r#","target_branch":"""#] {
+            let Err(err) = mr_view_changes(&format!("{{{core}{branch}}}")) else {
+                panic!("{branch}: the view parsed");
+            };
+            let err = err.to_string();
+            assert!(err.contains("named no target branch"), "{branch}: {err}");
+        }
+        let mr = mr_view_changes(&format!(r#"{{{core},"target_branch":"main"}}"#)).unwrap();
+        assert_eq!(mr.target_branch, "main");
+    }
+
+    /// A null, omitted or non-string `target_branch` reads as unreadable, so the
+    /// payload still parses and a contradicting head answers moved.
+    #[test]
+    fn an_unreadable_target_branch_keeps_the_head_contradiction() {
+        let (head, other, base) = ("1".repeat(40), "2".repeat(40), "a".repeat(40));
+        let refs =
+            format!(r#""diff_refs":{{"base_sha":"{base}","start_sha":null,"head_sha":"{other}"}}"#);
+        let core = r#""iid":6,"web_url":"u","title":"t","source_branch":"feat","state":"opened","#;
+        for branch in [r#""target_branch":null,"#, "", r#""target_branch":7,"#] {
+            let body = format!("{{{core}{branch}{refs}}}");
+            let mr: GlabMrChanges = serde_json::from_str(&body).unwrap();
+            assert_eq!(mr.target_branch, "");
+            let proof = |want: &str| {
+                changes_payload_at(&body, want, "main", Some(&base))
+                    .unwrap()
+                    .1
+            };
+            assert_eq!(proof(&head), HeadProof::Moved, "{branch}");
+            // The head agrees, but the branch can't be read: nothing proves it.
+            assert_eq!(proof(&other), HeadProof::Unproven, "{branch}");
+        }
+    }
+
     /// The `/changes` payload the MR view already fetches carries the conflict and
     /// project-id fields, so the detail view costs no extra HTTP.
     #[test]
@@ -15164,6 +20120,21 @@ mod tests {
         .unwrap();
         assert_eq!(absent.source_project_id, None);
         assert_eq!(absent.target_project_id, None);
+
+        // The fork verdict: a null source beside a target is a deleted fork.
+        let cross =
+            |m: &GlabMrChanges| mr_cross_repository(m.source_project_id, m.target_project_id);
+        assert!(cross(&mr));
+        assert!(!cross(&same));
+        assert!(!cross(&absent));
+        let gone: GlabMrChanges = serde_json::from_str(
+            r#"{"iid":6,"web_url":"u","title":"t","target_branch":"main",
+                "source_branch":"feat","state":"opened",
+                "source_project_id":null,"target_project_id":1}"#,
+        )
+        .unwrap();
+        assert!(cross(&gone));
+        assert!(!mr_cross_repository(Some(2), None));
     }
 
     #[test]
@@ -15238,7 +20209,7 @@ mod tests {
                 false
             )
             .as_deref(),
-            Some("The merge request changed while merging — refresh and retry.")
+            Some("This merge request got new commits after it was loaded, so nothing was merged. Check them and merge again.")
         );
         // A 405 on the arming path means no auto-merge strategy was available AND the
         // head pipeline isn't passing; which strategies exist is version- and
@@ -15265,61 +20236,43 @@ mod tests {
         }
     }
 
-    /// A plain merge sends neither auto-merge param, and `sha` rides along only when
-    /// non-empty — the stale-view guard is opt-in, an empty `sha=` would be rejected.
+    fn no_messages() -> crate::forge::MergeMessages {
+        crate::forge::MergeMessages::default()
+    }
+
+    fn gl_msg(title: &str, body: &str) -> crate::forge::MergeMessage {
+        crate::forge::MergeMessage {
+            title: title.into(),
+            body: body.into(),
+        }
+    }
+
+    fn owned(fields: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+        fields.iter().map(|(k, v)| (*k, v.to_string())).collect()
+    }
+
+    /// A plain merge sends neither auto-merge field, and `sha` rides along only when
+    /// non-empty — the stale-view guard is opt-in, an empty `sha` would be rejected.
     #[test]
-    fn merge_mr_args_send_no_auto_merge_params_unless_arming() {
-        let plain = merge_mr_args("projects/9/merge_requests/7/merge", true, false, None, false);
+    fn merge_mr_fields_send_no_auto_merge_params_unless_arming() {
+        let plain = merge_mr_fields(true, false, None, false, &no_messages());
         assert_eq!(
             plain,
-            vec![
-                "api",
-                "--method",
-                "PUT",
-                "projects/9/merge_requests/7/merge",
-                "-f",
-                "squash=true",
-                "-f",
-                "should_remove_source_branch=false",
-            ]
+            owned(&[("squash", "true"), ("should_remove_source_branch", "false")])
         );
-        assert!(!plain.iter().any(|a| a.contains("auto_merge")));
-        assert!(
-            !plain
-                .iter()
-                .any(|a| a.contains("merge_when_pipeline_succeeds"))
-        );
+        assert!(!plain.iter().any(|(k, _)| k.contains("message")));
 
-        let empty_sha = merge_mr_args(
-            "projects/9/merge_requests/7/merge",
-            true,
-            false,
-            Some(""),
-            false,
-        );
+        let empty_sha = merge_mr_fields(true, false, Some(""), false, &no_messages());
         assert_eq!(empty_sha, plain);
 
-        let guarded = merge_mr_args(
-            "projects/9/merge_requests/7/merge",
-            false,
-            true,
-            Some("abc123"),
-            false,
-        );
+        let guarded = merge_mr_fields(false, true, Some("abc123"), false, &no_messages());
         assert_eq!(
             guarded,
-            vec![
-                "api",
-                "--method",
-                "PUT",
-                "projects/9/merge_requests/7/merge",
-                "-f",
-                "squash=false",
-                "-f",
-                "should_remove_source_branch=true",
-                "-f",
-                "sha=abc123",
-            ]
+            owned(&[
+                ("squash", "false"),
+                ("should_remove_source_branch", "true"),
+                ("sha", "abc123"),
+            ])
         );
     }
 
@@ -15328,41 +20281,853 @@ mod tests {
     /// the pair into a single arm. `auto_merge` alone would merge a pre-17.11 MR
     /// outright. Everything else must be byte-identical to the plain merge.
     #[test]
-    fn merge_mr_args_arm_with_both_auto_merge_params() {
-        let plain = merge_mr_args(
-            "projects/9/merge_requests/7/merge",
-            false,
-            true,
-            Some("abc123"),
-            false,
-        );
-        let arming = merge_mr_args(
-            "projects/9/merge_requests/7/merge",
-            false,
-            true,
-            Some("abc123"),
-            true,
-        );
+    fn merge_mr_fields_arm_with_both_auto_merge_params() {
+        let plain = merge_mr_fields(false, true, Some("abc123"), false, &no_messages());
+        let arming = merge_mr_fields(false, true, Some("abc123"), true, &no_messages());
         assert_eq!(arming[..plain.len()], plain[..]);
         assert_eq!(
             arming[plain.len()..],
-            [
+            owned(&[
+                ("merge_when_pipeline_succeeds", "true"),
+                ("auto_merge", "true")
+            ])[..]
+        );
+    }
+
+    #[test]
+    fn merge_mr_fields_carry_each_message_as_one_string() {
+        let messages = crate::forge::MergeMessages {
+            squash: Some(gl_msg("S", "sb")),
+            merge: Some(gl_msg("M", "")),
+        };
+        let fields = merge_mr_fields(true, false, None, false, &messages);
+        assert_eq!(
+            fields[fields.len() - 2..],
+            owned(&[
+                ("squash_commit_message", "S\n\nsb"),
+                ("merge_commit_message", "M")
+            ])[..]
+        );
+        let json: serde_json::Value = serde_json::from_str(&glab_fields_json(&fields)).unwrap();
+        assert_eq!(json["squash_commit_message"], "S\n\nsb");
+
+        for (squash, merge, key, text) in [
+            (
+                Some(gl_msg("S", "sb")),
+                None,
+                "squash_commit_message",
+                "S\n\nsb",
+            ),
+            (
+                None,
+                Some(gl_msg("M", "mb")),
+                "merge_commit_message",
+                "M\n\nmb",
+            ),
+        ] {
+            let one = crate::forge::MergeMessages { squash, merge };
+            let fields = merge_mr_fields(false, false, None, false, &one);
+            assert_eq!(fields.last(), Some(&(key, text.to_string())), "{key}");
+            let messages = fields
+                .iter()
+                .filter(|(k, _)| k.ends_with("_commit_message"));
+            assert_eq!(messages.count(), 1, "{key}");
+        }
+
+        let arming = merge_mr_fields(true, false, None, true, &messages);
+        for key in [
+            "merge_when_pipeline_succeeds",
+            "auto_merge",
+            "squash_commit_message",
+            "merge_commit_message",
+        ] {
+            assert!(arming.iter().any(|(k, _)| *k == key), "{key}");
+        }
+    }
+
+    #[test]
+    fn merge_shape_from_reads_null_and_absent_settings_as_empty() {
+        let shape = merge_shape_from(r#"{"merge_method":"merge","squash_option":null}"#).unwrap();
+        assert_eq!(shape.squash_option, "");
+        assert_eq!(
+            merge_shape_from(r#"{"merge_method":"ff"}"#)
+                .unwrap()
+                .squash_option,
+            ""
+        );
+        let shape = merge_shape_from(r#"{"squash_option":"always"}"#).unwrap();
+        assert_eq!(shape.merge_method, "");
+        match gl_merge_commits(&shape, true) {
+            Err(AppError::Glab(t)) => assert_eq!(
+                t,
+                "GitLab didn't report this project's merge method, so this app can't tell which commits the merge writes."
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(merge_shape_from("not json").is_err());
+    }
+
+    #[test]
+    fn effective_squash_lets_never_and_always_override_the_strategy() {
+        for requested in [true, false] {
+            assert!(!effective_squash("never", requested).unwrap());
+            assert!(effective_squash("always", requested).unwrap());
+            for option in ["default_on", "default_off", ""] {
+                assert_eq!(effective_squash(option, requested).unwrap(), requested);
+            }
+        }
+        assert!(matches!(
+            effective_squash("sometimes", true),
+            Err(AppError::Glab(_))
+        ));
+    }
+
+    #[test]
+    fn gl_policy_squash_sends_what_a_forced_policy_requires() {
+        for requested in [false, true] {
+            assert!(gl_policy_squash("always", requested), "always {requested}");
+            assert!(!gl_policy_squash("never", requested), "never {requested}");
+            for option in ["default_on", "default_off", "", "sometimes"] {
+                assert_eq!(
+                    gl_policy_squash(option, requested),
+                    requested,
+                    "{option} {requested}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gl_merge_commits_follow_the_project_settings() {
+        use crate::forge::MergeCommitKind::{Merge, Squash};
+        for method in ["merge", "rebase_merge", "ff"] {
+            for option in ["never", "always", "default_on", "default_off", ""] {
+                for requested in [true, false] {
+                    let shape = GlMergeShape {
+                        merge_method: method.into(),
+                        squash_option: option.into(),
+                    };
+                    let squash = match option {
+                        "never" => false,
+                        "always" => true,
+                        _ => requested,
+                    };
+                    let expected = match (method, squash) {
+                        ("ff", true) => vec![Squash],
+                        ("ff", false) => vec![],
+                        (_, true) => vec![Squash, Merge],
+                        (_, false) => vec![Merge],
+                    };
+                    assert_eq!(
+                        gl_merge_commits(&shape, requested).unwrap(),
+                        expected,
+                        "{method} {option} {requested}"
+                    );
+                }
+            }
+        }
+        // The settings outrank the strategy.
+        let shape = |m: &str, o: &str| GlMergeShape {
+            merge_method: m.into(),
+            squash_option: o.into(),
+        };
+        assert_eq!(
+            gl_merge_commits(&shape("merge", "never"), true).unwrap(),
+            [Merge]
+        );
+        assert_eq!(
+            gl_merge_commits(&shape("merge", "always"), false).unwrap(),
+            [Squash, Merge]
+        );
+        match gl_merge_commits(&shape("fast_forward_only", ""), true) {
+            Err(AppError::Glab(t)) => assert_eq!(
+                t,
+                "GitLab reported a merge method this app doesn't know (\"fast_forward_only\"), so it can't tell which commits the merge writes."
+            ),
+            other => panic!("{other:?}"),
+        }
+        match gl_merge_commits(&shape("", ""), true) {
+            Err(AppError::Glab(t)) => {
+                assert_eq!(
+                    t,
+                    "GitLab didn't report this project's merge method, so this app can't tell which commits the merge writes."
+                );
+                assert!(!t.contains('"'));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn gl_message_slots_ok_refuses_a_message_for_an_unwritten_commit() {
+        use crate::forge::MergeCommitKind::{Merge, Squash};
+        let squash = crate::forge::MergeMessages {
+            squash: Some(gl_msg("s", "")),
+            merge: None,
+        };
+        let merge = crate::forge::MergeMessages {
+            squash: None,
+            merge: Some(gl_msg("m", "")),
+        };
+        let both = crate::forge::MergeMessages {
+            squash: Some(gl_msg("s", "")),
+            merge: Some(gl_msg("m", "")),
+        };
+        let refusal = |r: AppResult<()>| match r {
+            Err(AppError::InvalidArgument(t)) => t,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            refusal(gl_message_slots_ok(&[Merge], "never", &squash)),
+            "This GitLab project never squashes merge requests, so there is no squash commit to take a message."
+        );
+        assert_eq!(
+            refusal(gl_message_slots_ok(&[Merge], "default_off", &squash)),
+            crate::forge::MERGE_SLOT_UNUSED
+        );
+        assert_eq!(
+            refusal(gl_message_slots_ok(&[], "default_off", &squash)),
+            crate::forge::MERGE_SLOT_UNUSED
+        );
+        let ff = "This GitLab project fast-forwards its merges, so there is no merge commit to take a message.";
+        assert_eq!(refusal(gl_message_slots_ok(&[Squash], "", &merge)), ff);
+        assert_eq!(refusal(gl_message_slots_ok(&[], "", &merge)), ff);
+        assert!(gl_message_slots_ok(&[Squash, Merge], "", &both).is_ok());
+        assert!(gl_message_slots_ok(&[Squash, Merge], "", &merge).is_ok());
+        assert!(gl_message_slots_ok(&[Squash, Merge], "always", &squash).is_ok());
+        assert!(gl_message_slots_ok(&[], "", &no_messages()).is_ok());
+    }
+
+    #[test]
+    fn merge_shape_unknown_wraps_every_error_under_one_lead() {
+        let lead = "Couldn't check which commits this merge writes, so nothing was merged. ";
+        let unknown = mr_message_commits("weird", true).unwrap_err();
+        let unknown_text = unknown.to_string();
+        for e in [
+            AppError::Timeout(30),
+            AppError::GlabNotFound,
+            AppError::Glab("x".into()),
+            unknown,
+        ] {
+            let detail = e.to_string();
+            match merge_shape_unknown(e) {
+                AppError::Glab(t) => {
+                    assert!(t.starts_with(lead), "{t}");
+                    assert!(t.ends_with(&detail), "{t}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(unknown_text.contains("weird"));
+        match merge_shape_unknown(AppError::InvalidArgument("m".into())) {
+            AppError::Glab(t) => assert_eq!(t, format!("{lead}m")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A successful glab run that printed `stdout`, as `run_glab` returns it.
+    fn glab_read(stdout: &[u8]) -> AppResult<GlabOutput> {
+        Ok(GlabOutput {
+            stdout: stdout.to_vec(),
+            stderr: String::new(),
+            code: 0,
+        })
+    }
+
+    #[test]
+    fn gl_merge_guard_outcome_refuses_all_but_an_open_or_unknown_merge_request() {
+        let outcome = |body: &str| gl_merge_guard_outcome(glab_read(body.as_bytes()));
+        let refused = |body: &str| match outcome(body) {
+            Err(AppError::Glab(t)) => t,
+            other => panic!("{body}: {other:?}"),
+        };
+        assert!(
+            outcome(r#"{"iid":1,"state":"opened","detailed_merge_status":"mergeable"}"#).is_ok()
+        );
+        assert_eq!(
+            refused(r#"{"iid":1,"state":"closed","detailed_merge_status":"not_open"}"#),
+            GL_CLOSED_REFUSAL
+        );
+        assert_eq!(
+            refused(r#"{"iid":1,"state":"merged","detailed_merge_status":"not_open"}"#),
+            GL_MERGED_REFUSAL
+        );
+        assert_eq!(refused(r#"{"iid":1,"state":"locked"}"#), GL_LOCKED_REFUSAL);
+        for body in [
+            r#"{"state":"reopened"}"#,
+            r#"{"state":null}"#,
+            "{}",
+            r#"{"state":5}"#,
+            r#"{"state":"Closed"}"#,
+        ] {
+            assert!(outcome(body).is_ok(), "{body}");
+        }
+        for body in ["[]", "\"x\"", "null", "not json", ""] {
+            let text = refused(body);
+            assert_eq!(text.lines().next(), Some(GL_UNCONFIRMED_LEAD), "{body}");
+            assert!(text.lines().nth(1).is_some_and(|l| !l.is_empty()), "{body}");
+        }
+    }
+
+    /// An invalid UTF-8 byte anywhere in the body, the state value included, is a failed
+    /// read, never an unknown state that proceeds.
+    #[test]
+    fn gl_merge_guard_outcome_refuses_a_body_that_is_not_utf8() {
+        for body in [
+            &b"{\"state\":\"clos\xFFed\"}"[..],
+            b"{\"state\":\"opened\",\"title\":\"\xC3\"}",
+        ] {
+            match gl_merge_guard_outcome(glab_read(body)) {
+                Err(AppError::Glab(t)) => {
+                    assert_eq!(t.lines().next(), Some(GL_UNCONFIRMED_LEAD), "{body:?}")
+                }
+                other => panic!("{body:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn gl_merge_guard_outcome_splits_unreachable_from_unconfirmed() {
+        let refused = |e: AppError| match gl_merge_guard_outcome(Err(e)) {
+            Err(AppError::Glab(t)) => t,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            refused(AppError::Timeout(30)),
+            format!("{GL_UNREACHABLE_LEAD}\nGitLab CLI timed out after 30s.")
+        );
+        let offline = r#"Get "https://gitlab.com/api/v4/projects/1/merge_requests/1": dial tcp 140.82.112.6:443: i/o timeout"#;
+        assert_eq!(
+            refused(AppError::Glab(offline.into())),
+            format!("{GL_UNREACHABLE_LEAD}\n{offline}")
+        );
+        // A throttle that also names a network failure is not a transport failure.
+        let limited = "glab: 429 Too Many Requests: connection refused";
+        assert_eq!(
+            refused(AppError::Glab(limited.into())),
+            format!("{GL_UNCONFIRMED_LEAD}\n{limited}")
+        );
+        let missing = "glab: 404 Not Found (HTTP 404)";
+        assert_eq!(
+            refused(AppError::Glab(missing.into())),
+            format!("{GL_UNCONFIRMED_LEAD}\n{missing}")
+        );
+        assert_eq!(
+            refused(AppError::Command("spawn failed".into())),
+            format!("{GL_UNCONFIRMED_LEAD}\nspawn failed")
+        );
+        assert!(matches!(
+            gl_merge_guard_outcome(Err(AppError::GlabNotFound)),
+            Err(AppError::GlabNotFound)
+        ));
+    }
+
+    /// Pins the refusal copy; the help guide's merge paragraph paraphrases it.
+    #[test]
+    fn gl_merge_refusal_consts_keep_their_text() {
+        assert_eq!(GL_CLOSED_REFUSAL, "This merge request was closed on GitLab, so nothing was merged. Reopen it if you still want to merge it.");
+        assert_eq!(
+            GL_MERGED_REFUSAL,
+            "This merge request was already merged on GitLab, so there was nothing left to merge."
+        );
+        assert_eq!(GL_LOCKED_REFUSAL, "This merge request is already being merged on GitLab, so this merge wasn't sent. Check it again in a moment to see the result.");
+        assert_eq!(GL_UNREACHABLE_LEAD, "Couldn't reach GitLab to confirm this merge request is still open, so nothing was merged. Try again.");
+        assert_eq!(GL_UNCONFIRMED_LEAD, "Couldn't confirm this merge request is still open on GitLab, so nothing was merged. Try again.");
+    }
+
+    const MR_GUARD: &str = "gl_merge_guard_outcome(mr_guard_read(repo_path, &enc, number).await)?;";
+    const MR_ATTR_PUT: &str = "\"PUT\", &mr_endpoint";
+    const MR_MERGE_PUT: &str = "json_body_args(\"PUT\", &endpoint)";
+
+    /// Over a flattened merge body: the state guard runs, propagating its refusal, after
+    /// the project-shape read and before the attributes PUT and the merge PUT.
+    fn merge_body_guards_state_first(body: &str) -> bool {
+        let at = |needle: &str| body.find(needle);
+        let (Some(guard), Some(shape), Some(attr), Some(merge)) = (
+            at(MR_GUARD),
+            at("project_merge_shape("),
+            at(MR_ATTR_PUT),
+            at(MR_MERGE_PUT),
+        ) else {
+            return false;
+        };
+        body.matches(MR_GUARD).count() == 1
+            && !body.contains(&format!("let _ = {}", MR_GUARD.trim_end_matches("?;")))
+            && shape < guard
+            && guard < attr
+            && guard < merge
+    }
+
+    #[test]
+    fn merge_mr_inner_reads_state_before_any_write() {
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = flat(&crate::github::repo_meta::tests::wiring_body(
+            include_str!("gitlab.rs"),
+            "merge_mr_inner",
+        ));
+        assert!(merge_body_guards_state_first(&body), "{body}");
+        let removed = body.replacen(&format!("{MR_GUARD} "), "", 1);
+        let moved_after = |anchor: &str| {
+            let from = removed.find(anchor).unwrap();
+            let at = from + removed[from..].find(';').unwrap() + 1;
+            format!("{} {MR_GUARD}{}", &removed[..at], &removed[at..])
+        };
+        let shape_read = "let read = project_merge_shape(";
+        let mutants = [
+            ("removed", removed.clone()),
+            (
+                "before the shape read",
+                removed.replacen(shape_read, &format!("{MR_GUARD} {shape_read}"), 1),
+            ),
+            ("after the attributes run", moved_after(MR_ATTR_PUT)),
+            (
+                "fail-open .ok()",
+                body.replacen(MR_GUARD, &MR_GUARD.replace(")?;", ").ok();"), 1),
+            ),
+            (
+                "fail-open let _",
+                body.replacen(
+                    MR_GUARD,
+                    &format!("let _ = {};", MR_GUARD.trim_end_matches("?;")),
+                    1,
+                ),
+            ),
+        ];
+        for (what, mutant) in mutants {
+            assert_ne!(mutant, body, "{what}");
+            assert!(!merge_body_guards_state_first(&mutant), "{what}: {mutant}");
+        }
+    }
+
+    /// The merge body: the project read and the slot check run before the first write,
+    /// the run takes a stdin JSON body, and the message text is only ever a field value.
+    fn merge_body_checks_first(body: &str) -> bool {
+        let Some(first_run) = body.find("run_glab(") else {
+            return false;
+        };
+        body.contains("json_body_args(\"PUT\", &endpoint)")
+            && body.contains("Some(&glab_fields_json(&fields))")
+            && !body.contains("merge_commit_message")
+            && !body.contains("squash_commit_message")
+            && [
+                "project_merge_shape(",
+                "merge_shape_unknown",
+                "gl_message_slots_ok(",
+            ]
+            .iter()
+            .all(|c| body.find(c).is_some_and(|at| at < first_run))
+    }
+
+    #[test]
+    fn merge_mr_inner_checks_messages_before_writing_and_sends_a_stdin_body() {
+        let body = crate::github::repo_meta::tests::wiring_body(
+            include_str!("gitlab.rs"),
+            "merge_mr_inner",
+        );
+        assert!(merge_body_checks_first(&body), "{body}");
+        assert!(!merge_body_checks_first(&body.replacen(
+            "json_body_args(\"PUT\", &endpoint)",
+            "&[\"api\", \"--method\", \"PUT\", &endpoint]",
+            1
+        )));
+        let call = "gl_message_slots_ok(&kinds, &shape.squash_option, messages)?;";
+        assert!(body.contains(call), "{body}");
+        let moved = body.replacen(call, "", 1);
+        let at = moved.find("run_glab(").unwrap() + "run_glab(".len();
+        let moved = format!("{}{call} {}", &moved[..at], &moved[at..]);
+        assert!(moved.contains("run_glab("), "{moved}");
+        assert!(!merge_body_checks_first(&moved));
+
+        assert!(merge_body_wires_messages(&body), "{body}");
+        for (from, to) in [
+            (" || messages.merge", " && messages.merge"),
+            (
+                "gl_merge_commits(&shape, squash)",
+                "gl_merge_commits(&shape, true)",
+            ),
+            (".map_err(merge_shape_unknown)", ""),
+            (
+                "when_pipeline_succeeds, messages)",
+                "when_pipeline_succeeds, &crate::forge::MergeMessages::default())",
+            ),
+        ] {
+            let mutant = body.replacen(from, to, 1);
+            assert_ne!(mutant, body, "{from}");
+            assert!(!merge_body_wires_messages(&mutant), "{from}");
+        }
+    }
+
+    /// The message check reads both slots and the strategy's squash flag, wraps both
+    /// reads under one lead, and the PUT's fields carry the caller's messages.
+    fn merge_body_wires_messages(body: &str) -> bool {
+        body.contains("if messages.squash.is_some() || messages.merge.is_some() {")
+            && body.contains("gl_merge_commits(&shape, squash).map_err(merge_shape_unknown)?")
+            && body.matches("map_err(merge_shape_unknown)").count() == 2
+            && body.contains(
+                "merge_mr_fields(squash, delete_branch, sha, when_pipeline_succeeds, messages)",
+            )
+    }
+
+    const MERGE_SETTINGS_READ: &str = "let read = project_merge_shape(repo_path, &enc).await;";
+    const MERGE_SENT_SQUASH: &str =
+        "let squash = shape.map_or(squash, |s| gl_policy_squash(&s.squash_option, squash));";
+
+    /// Over a whitespace-flattened merge body: the settings read precedes the first write,
+    /// and `squash` is rebound to the policy's value once, ahead of the attribute PUT's
+    /// argument and the merge PUT's fields.
+    fn merge_body_sends_the_policy_squash(body: &str) -> bool {
+        let at = |needle: &str| body.find(needle);
+        let (Some(read), Some(sent), Some(put), Some(attr), Some(fields)) = (
+            at(MERGE_SETTINGS_READ),
+            at(MERGE_SENT_SQUASH),
+            at("run_glab("),
+            at("let attr_squash_arg = format!(\"squash={squash}\");"),
+            at("merge_mr_fields(squash, delete_branch,"),
+        ) else {
+            return false;
+        };
+        body.matches("let squash =").count() == 2
+            && read < sent
+            && sent < attr
+            && attr < put
+            && sent < fields
+    }
+
+    /// Only a merge carrying a message refuses on a failed settings read; one without
+    /// keeps the strategy's flag.
+    fn merge_body_falls_back_without_a_message(body: &str) -> bool {
+        body.contains("let shape = read.map_err(merge_shape_unknown)?;")
+            && body.contains("Some(shape) } else { read.ok() };")
+    }
+
+    #[test]
+    fn merge_mr_inner_sends_the_policy_squash_and_falls_back_without_a_message() {
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = flat(&crate::github::repo_meta::tests::wiring_body(
+            include_str!("gitlab.rs"),
+            "merge_mr_inner",
+        ));
+        assert!(merge_body_sends_the_policy_squash(&body), "{body}");
+        assert!(merge_body_falls_back_without_a_message(&body), "{body}");
+
+        // Moves `line` to just after the first `anchor`.
+        let moved_after = |line: &str, anchor: &str| {
+            let without = body.replacen(&format!("{line} "), "", 1);
+            let at = without.find(anchor).unwrap() + anchor.len();
+            format!("{} {line}{}", &without[..at], &without[at..])
+        };
+        let attr_arg = "let attr_squash_arg = format!(\"squash={squash}\");";
+        let attr_put_done = "GLAB_NETWORK_TIMEOUT, ) .await?;";
+        let mutants = [
+            (
+                "the attribute PUT sends the request",
+                body.replacen(
+                    attr_arg,
+                    "let attr_squash_arg = format!(\"squash={}\", gl_requested_squash(strategy)?);",
+                    1,
+                ),
+            ),
+            (
+                "the policy value bound after the attribute argument",
+                moved_after(MERGE_SENT_SQUASH, attr_arg),
+            ),
+            (
+                "the merge fields take the request",
+                body.replacen(
+                    "merge_mr_fields(squash, delete_branch,",
+                    "merge_mr_fields(gl_requested_squash(strategy)?, delete_branch,",
+                    1,
+                ),
+            ),
+            (
+                "the settings read after the attribute PUT",
+                moved_after(MERGE_SETTINGS_READ, attr_put_done),
+            ),
+        ];
+        for (what, mutant) in mutants {
+            assert_ne!(mutant, body, "{what}");
+            assert!(
+                !merge_body_sends_the_policy_squash(&mutant),
+                "{what}: {mutant}"
+            );
+        }
+        let propagates = body.replacen("else { read.ok() }", "else { Some(read?) }", 1);
+        assert_ne!(propagates, body);
+        assert!(!merge_body_falls_back_without_a_message(&propagates));
+    }
+
+    #[test]
+    fn gl_requested_squash_is_the_one_strategy_check() {
+        assert!(!gl_requested_squash("merge").unwrap());
+        assert!(gl_requested_squash("squash").unwrap());
+        match gl_requested_squash("rebase") {
+            Err(AppError::InvalidArgument(t)) => assert_eq!(
+                t,
+                "GitLab merges via the project's configured method; 'rebase' isn't a per-MR option"
+            ),
+            other => panic!("{other:?}"),
+        }
+        let source = include_str!("gitlab.rs");
+        for name in ["merge_mr_inner", "mr_merge_message_defaults"] {
+            let body = crate::github::repo_meta::tests::wiring_body(source, name);
+            assert!(
+                body.contains("let squash = gl_requested_squash(strategy)?;"),
+                "{body}"
+            );
+            assert!(!body.contains("isn't a per-MR option"), "{body}");
+        }
+    }
+
+    #[test]
+    fn gl_default_commits_pairs_each_kind_with_its_own_default() {
+        use crate::forge::MergeCommitKind::{Merge, Squash};
+        let s = Some(gl_msg("squash text", "sb"));
+        let m = Some(gl_msg("merge text", "mb"));
+        let both = gl_default_commits(vec![Squash, Merge], (s.clone(), m.clone()));
+        assert_eq!(both.len(), 2);
+        assert_eq!((both[0].kind, both[0].message.clone()), (Squash, s.clone()));
+        assert_eq!((both[1].kind, both[1].message.clone()), (Merge, m.clone()));
+        assert!(both.iter().all(|c| c.exact));
+        let merge_only = gl_default_commits(vec![Merge], (s.clone(), m.clone()));
+        assert_eq!(merge_only.len(), 1);
+        assert_eq!(merge_only[0].message, m);
+        let squash_only = gl_default_commits(vec![Squash], (s.clone(), None));
+        assert_eq!(squash_only[0].message, s);
+        assert!(gl_default_commits(Vec::new(), (s, m)).is_empty());
+        // The pair as the reader hands it to the call.
+        let body = r#"{"data":{"project":{"mergeRequest":{"defaultMergeCommitMessage":"M","defaultSquashCommitMessage":"S"}}}}"#;
+        let read = gl_default_commits(vec![Squash, Merge], mr_default_messages_from(body));
+        assert_eq!(read[0].message, Some(gl_msg("S", "")));
+        assert_eq!(read[1].message, Some(gl_msg("M", "")));
+    }
+
+    #[test]
+    fn mr_default_messages_from_reads_each_field_on_its_own() {
+        let live = r#"{"data":{"project":{"mergeRequest":{"defaultMergeCommitMessage":"Merge branch 'feature/dark-mode' into 'main'\n\nAdd dark mode toggle\n\nCloses #1\n\nSee merge request theBGuy/gitdesktop-gitlab-demo!1","defaultSquashCommitMessage":"Add dark mode toggle\n"}}}}"#;
+        let (squash, merge) = mr_default_messages_from(live);
+        assert_eq!(squash, Some(gl_msg("Add dark mode toggle", "")));
+        assert_eq!(
+            merge,
+            Some(gl_msg(
+                "Merge branch 'feature/dark-mode' into 'main'",
+                "Add dark mode toggle\n\nCloses #1\n\nSee merge request theBGuy/gitdesktop-gitlab-demo!1"
+            ))
+        );
+        let null_squash = r#"{"data":{"project":{"mergeRequest":{"defaultMergeCommitMessage":"M","defaultSquashCommitMessage":null}}}}"#;
+        let (squash, merge) = mr_default_messages_from(null_squash);
+        assert_eq!(squash, None);
+        assert_eq!(merge, Some(gl_msg("M", "")));
+        assert_eq!(
+            mr_default_messages_from(r#"{"errors":[{"message":"no"}]}"#),
+            (None, None)
+        );
+        assert_eq!(mr_default_messages_from("not json"), (None, None));
+    }
+
+    #[test]
+    fn mr_default_head_from_reads_only_a_full_object_id() {
+        let sha1 = "c3bcab13".repeat(5);
+        let sha256 = "0123456789abcdef".repeat(4);
+        let body = |head: &str| {
+            format!(
+                r#"{{"data":{{"project":{{"mergeRequest":{{"iid":"1"{head},"defaultSquashCommitMessage":"S"}}}}}}}}"#
+            )
+        };
+        let present = body(&format!(r#","diffHeadSha":"{sha1}""#));
+        assert_eq!(mr_default_head_from(&present), Some(sha1.clone()));
+        let long = body(&format!(r#","diffHeadSha":"{sha256}""#));
+        assert_eq!(mr_default_head_from(&long), Some(sha256));
+        assert_eq!(mr_default_head_from(&body(r#","diffHeadSha":null"#)), None);
+        assert_eq!(mr_default_head_from(&body("")), None);
+        for bad in [
+            "",
+            "c3bcab13",
+            "zz",
+            &format!("{sha1}0"),
+            &sha1.replace('c', "g"),
+        ] {
+            let malformed = body(&format!(r#","diffHeadSha":"{bad}""#));
+            assert_eq!(mr_default_head_from(&malformed), None, "{bad}");
+        }
+        assert_eq!(
+            mr_default_head_from(r#"{"data":{"project":{"mergeRequest":null}}}"#),
+            None
+        );
+        assert_eq!(mr_default_head_from("not json"), None);
+    }
+
+    #[test]
+    fn mr_defaults_outcome_errors_unless_the_schema_refused_a_field() {
+        let sha = "c3bcab13".repeat(5);
+        let good = format!(
+            r#"{{"data":{{"project":{{"mergeRequest":{{"iid":"1","diffHeadSha":"{sha}","defaultMergeCommitMessage":"M","defaultSquashCommitMessage":"S"}}}}}}}}"#
+        );
+        let ((squash, merge), head) = mr_defaults_outcome(Ok(good)).unwrap();
+        assert_eq!(squash, Some(gl_msg("S", "")));
+        assert_eq!(merge, Some(gl_msg("M", "")));
+        assert_eq!(head, Some(sha));
+        let missing = r#"{"data":{"project":{"mergeRequest":null}}}"#.to_string();
+        assert_eq!(
+            mr_defaults_outcome(Ok(missing)).unwrap(),
+            ((None, None), None)
+        );
+        let partial = r#"{"data":{"project":{"mergeRequest":{"diffHeadSha":null}}}}"#;
+        assert_eq!(
+            mr_defaults_outcome(Ok(partial.to_string())).unwrap(),
+            ((None, None), None)
+        );
+        let no_project = r#"{"data":{"project":null}}"#;
+        assert_eq!(
+            mr_defaults_outcome(Ok(no_project.to_string())).unwrap(),
+            ((None, None), None)
+        );
+        for body in ["not json", "", "{\"data\":"] {
+            assert!(
+                matches!(
+                    mr_defaults_outcome(Ok(body.to_string())),
+                    Err(AppError::Glab(t))
+                        if t.starts_with("Couldn't read the default commit messages from GitLab.\n")
+                ),
+                "{body}"
+            );
+        }
+        for body in [
+            r#"{"status":"error","message":"Internal server error"}"#,
+            r#"{"data":null}"#,
+            r#"{"data":[]}"#,
+            "[]",
+            "null",
+            "\"text\"",
+        ] {
+            assert!(
+                matches!(
+                    mr_defaults_outcome(Ok(body.to_string())),
+                    Err(AppError::Glab(t))
+                        if t.starts_with("Couldn't read the default commit messages from GitLab.\n")
+                            && t.contains("the defaults query carried no data")
+                ),
+                "{body}"
+            );
+        }
+        // glab 1.105.0's stderr for a field the server's schema lacks.
+        let schema =
+            "glab: Field 'defaultSquashCommitMessage' doesn't exist on type 'MergeRequest'";
+        assert_eq!(
+            mr_defaults_outcome(Err(AppError::Glab(schema.into()))).unwrap(),
+            ((None, None), None)
+        );
+        assert!(matches!(
+            mr_defaults_outcome(Err(AppError::Timeout(120))),
+            Err(AppError::Timeout(120))
+        ));
+        let refused = "glab: connection refused";
+        assert!(matches!(
+            mr_defaults_outcome(Err(AppError::Glab(refused.into()))),
+            Err(AppError::Glab(t)) if t == refused
+        ));
+    }
+
+    /// The production read sends this argv: the head and both defaults in one
+    /// document, and every caller value as a raw `-f` variable.
+    #[test]
+    fn mr_defaults_read_sends_its_values_as_raw_variables_and_selects_the_head() {
+        use crate::github::repo_meta::tests::wiring_body;
+        let args = mr_defaults_args("group/sub/proj", 42);
+        let query = args[3].strip_prefix("query=").expect("query slot");
+        assert!(!query.contains('"'), "{query}");
+        assert!(
+            query.contains("mergeRequest(iid: $iid){ diffHeadSha "),
+            "{query}"
+        );
+        assert!(query.contains("defaultMergeCommitMessage"), "{query}");
+        assert!(query.contains("defaultSquashCommitMessage"), "{query}");
+        assert!(query.contains("$iid:String!"), "{query}");
+        assert!(query.contains("query($path:ID!,"), "{query}");
+        assert!(query.contains("project(fullPath: $path)"), "{query}");
+        assert_eq!(
+            args.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "api",
+                "graphql",
                 "-f",
-                "merge_when_pipeline_succeeds=true",
+                args[3].as_str(),
                 "-f",
-                "auto_merge=true",
+                "path=group/sub/proj",
+                "-f",
+                "iid=42"
             ]
         );
-        // `-f` is glab's raw field: no leading-`@` file-read magic on any value.
-        assert!(!arming.iter().any(|a| a == "-F"));
+        let body = wiring_body(include_str!("gitlab.rs"), "mr_merge_message_defaults");
+        assert!(body.contains("mr_defaults_args(&path, number)"), "{body}");
+        assert!(body.contains("run_glab(Some(repo_path), &argv,"), "{body}");
+        // The parsed head reaches the answer; only the fast-forward arm carries none.
+        assert!(
+            body.contains("let (defaults, head_sha) = mr_defaults_outcome(run)?;"),
+            "{body}"
+        );
+        assert!(
+            body.contains("reason: None,\n        head_sha,\n"),
+            "{body}"
+        );
+        assert_eq!(body.matches("head_sha: None").count(), 1, "{body}");
+    }
+
+    #[test]
+    fn reword_merge_refusal_rewords_only_documented_glab_refusals() {
+        let text = |e: AppError| match e {
+            AppError::Glab(t) => t,
+            other => panic!("{other:?}"),
+        };
+        let blocked =
+            "GitLab is blocking this merge — the merge request isn't in a mergeable state yet.";
+        let r405 = "glab: 405 Method Not Allowed (HTTP 405)";
+        assert_eq!(
+            text(reword_merge_refusal(AppError::Glab(r405.into()), false)),
+            blocked
+        );
+        assert_eq!(
+            text(reword_merge_refusal(AppError::Glab(r405.into()), true)),
+            r405
+        );
+        assert_eq!(
+            text(reword_merge_refusal(AppError::Glab("glab: HTTP 409".into()), false)),
+            "This merge request got new commits after it was loaded, so nothing was merged. Check them and merge again."
+        );
+        assert_eq!(
+            text(reword_merge_refusal(
+                AppError::Glab("glab exited with code 1".into()),
+                false
+            )),
+            "glab exited with code 1"
+        );
+        assert!(matches!(
+            reword_merge_refusal(AppError::Timeout(30), false),
+            AppError::Timeout(30)
+        ));
     }
 
     #[tokio::test]
     async fn auto_merge_rejects_invalid_strategy() {
         // The arm path shares merge_mr's strategy validation — "rebase" is not a
         // per-MR option and must fail before any remote call.
-        let r = auto_merge_mr("C:/nonexistent", 1, "rebase", false, None).await;
+        let r = auto_merge_mr("C:/nonexistent", 1, "rebase", false, None, &no_messages()).await;
         assert!(matches!(r, Err(AppError::InvalidArgument(_))));
+    }
+
+    /// GitLab's own unknown-strategy refusal answers ahead of every slot row and read.
+    #[tokio::test]
+    async fn merge_refuses_an_unknown_strategy_before_its_message_checks() {
+        let messages = crate::forge::MergeMessages {
+            squash: Some(gl_msg("s", "")),
+            merge: None,
+        };
+        match merge_mr("C:/nonexistent", 1, "rebase", false, None, &messages).await {
+            Err(AppError::InvalidArgument(t)) => assert_eq!(
+                t,
+                "GitLab merges via the project's configured method; 'rebase' isn't a per-MR option"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -15464,6 +21229,33 @@ mod tests {
     }
 
     #[test]
+    fn ci_status_documented_names_have_explicit_lifecycles() {
+        for (name, status, conclusion) in [
+            ("created", "queued", ""),
+            ("waiting_for_resource", "waiting", ""),
+            ("preparing", "queued", ""),
+            ("waiting_for_callback", "waiting", ""),
+            ("pending", "pending", ""),
+            ("running", "in_progress", ""),
+            ("success", "completed", "success"),
+            ("failed", "completed", "failure"),
+            ("canceling", "in_progress", ""),
+            ("canceled", "completed", "cancelled"),
+            ("skipped", "completed", "skipped"),
+            ("manual", "completed", "action_required"),
+            ("scheduled", "waiting", ""),
+        ] {
+            assert_eq!(
+                map_ci_status(name),
+                (status.into(), conclusion.into()),
+                "{name}"
+            );
+        }
+        assert_eq!(map_ci_status("cancelled"), map_ci_status("canceled"));
+        assert_eq!(map_ci_status("novel"), ("completed".into(), "".into()));
+    }
+
+    #[test]
     fn ci_status_maps_to_neutral_two_field_model() {
         assert_eq!(
             map_ci_status("success"),
@@ -15518,6 +21310,28 @@ mod tests {
         assert_eq!(run.status, "completed");
         assert_eq!(run.conclusion, "failure");
         assert_eq!(run.head_sha, "abc123");
+        assert!(run.actor.is_none(), "the list payload carries no user");
+    }
+
+    #[test]
+    fn refuse_workflow_facet_refuses_only_a_workflow_id() {
+        let workflow = RunFilters {
+            workflow_id: Some(1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            refuse_workflow_facet(&workflow),
+            Err(AppError::InvalidArgument(_))
+        ));
+        let others = RunFilters {
+            branch: Some("main".into()),
+            event: Some("push".into()),
+            status: Some("failed".into()),
+            actor: Some("casey".into()),
+            ..Default::default()
+        };
+        assert!(refuse_workflow_facet(&others).is_ok());
+        assert!(refuse_workflow_facet(&RunFilters::default()).is_ok());
     }
 
     #[test]
@@ -15551,8 +21365,7 @@ mod tests {
 
         // A real answer, however short, still reads.
         assert!(pipeline_jobs_from("[]").unwrap().is_empty());
-        let jobs =
-            pipeline_jobs_from(r#"[{"id":7,"status":"failed","name":"test"}]"#).unwrap();
+        let jobs = pipeline_jobs_from(r#"[{"id":7,"status":"failed","name":"test"}]"#).unwrap();
         assert_eq!((jobs[0].id, jobs[0].status.as_str()), (7, "failed"));
     }
 
@@ -15567,13 +21380,16 @@ mod tests {
 
     #[test]
     fn pipeline_checks_body_preserves_failed_and_empty_reads() {
-        for body in ["", "<html>502 Bad Gateway</html>", r#"{"message":"404 Not found"}"#] {
+        for body in [
+            "",
+            "<html>502 Bad Gateway</html>",
+            r#"{"message":"404 Not found"}"#,
+        ] {
             assert!(checks_from_body(body, 42, false).is_err(), "{body}");
         }
         assert!(checks_from_body("[]", 42, false).unwrap().is_empty());
         let checks =
-            checks_from_body(r#"[{"id":7,"status":"failed","name":"test"}]"#, 42, false)
-                .unwrap();
+            checks_from_body(r#"[{"id":7,"status":"failed","name":"test"}]"#, 42, false).unwrap();
         assert_eq!(checks[0].name, "test");
         assert_eq!(checks[0].status, "FAILURE");
         assert_eq!(checks[0].run_id.as_deref(), Some("42"));
@@ -15634,11 +21450,8 @@ mod tests {
             assert!(outcome.is_err());
             assert!(discussions.is_empty());
             assert_eq!(requested, [1]);
-            let ((discussions, outcome), requested) = walk_discussions(vec![
-                Some(discussions_page(DISCUSSIONS_PER_PAGE)),
-                failure,
-            ])
-            .await;
+            let ((discussions, outcome), requested) =
+                walk_discussions(vec![Some(discussions_page(DISCUSSIONS_PER_PAGE)), failure]).await;
             assert!(outcome.is_err());
             assert_eq!(discussions.len(), DISCUSSIONS_PER_PAGE);
             assert_eq!(discussions[0].id, "0");
@@ -15724,8 +21537,11 @@ mod tests {
         assert_eq!(requested, [1, 2]);
 
         // An unreadable later page is the same failure, never a 100-job pipeline.
-        let (jobs, _) =
-            walk_jobs(vec![Some(jobs_page(1, 100)), Some("<html>502</html>".into())]).await;
+        let (jobs, _) = walk_jobs(vec![
+            Some(jobs_page(1, 100)),
+            Some("<html>502</html>".into()),
+        ])
+        .await;
         assert!(jobs.is_err());
 
         // Through the checks fold, a failed later page reads as unknown checks.
@@ -15798,9 +21614,7 @@ mod tests {
         assert!(capped.ends_with("tailtail"));
         let output = append_jobs_read_limit(capped.clone(), true);
         assert!(output.starts_with(&capped));
-        assert!(output.ends_with(
-            "\nThis pipeline may have more jobs than the newest 300 checked."
-        ));
+        assert!(output.ends_with("\nThis pipeline may have more jobs than the newest 300 checked."));
     }
 
     #[test]
@@ -15870,10 +21684,29 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_mr_sha_takes_the_newest_commit_of_a_capped_first_page() {
+        // SYNTHETIC: a full 100-row page, newest first, as the commits endpoint lists.
+        let ids: Vec<String> = (0..100).map(|i| format!("{:040x}", 1000 - i)).collect();
+        let page: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "title": "commit"}))
+            .collect();
+        let (commits, unknown, truncated) =
+            read_or_unknown(mr_commits_from(&serde_json::to_string(&page).unwrap()));
+        assert_eq!((unknown, truncated), (true, true));
+        let (commits, head) = mr_commits_and_head(String::new(), commits);
+        assert_eq!(head.as_deref(), Some(ids[0].as_str()));
+        assert_eq!(commits[0].oid, ids[99]);
+        // A named sha wins over the list.
+        let named = "f".repeat(40);
+        let (_, head) = mr_commits_and_head(named.clone(), commits);
+        assert_eq!(head, Some(named));
+    }
+
+    #[test]
     fn mr_reviewer_verdict_failures_are_unknown() {
         // SYNTHETIC: a failed read, a known empty list and an approved reviewer.
-        let (states, unknown) =
-            reviewer_states_or_unknown(Err(AppError::Glab("HTTP 502".into())));
+        let (states, unknown) = reviewer_states_or_unknown(Err(AppError::Glab("HTTP 502".into())));
         assert!(states.is_empty());
         assert!(unknown);
         let (states, unknown) = reviewer_states_or_unknown(Ok(Vec::new()));
@@ -15890,15 +21723,19 @@ mod tests {
 
     #[test]
     fn mr_comments_body_preserves_failed_and_empty_reads() {
-        for body in ["", "<html>502 Bad Gateway</html>", r#"{"message":"404 Not found"}"#] {
+        for body in [
+            "",
+            "<html>502 Bad Gateway</html>",
+            r#"{"message":"404 Not found"}"#,
+        ] {
             let (comments, unknown, truncated) = comments_or_unknown(mr_comments_from(body, None));
             assert!(comments.is_empty(), "{body}");
             assert_eq!((unknown, truncated), (true, false), "{body}");
         }
         // A failed fetch folds the same way as an unreadable body.
-        let (comments, unknown, truncated) = comments_or_unknown(Err::<(Vec<PrThreadOut>, bool), _>(
-            AppError::Glab("HTTP 502".into()),
-        ));
+        let (comments, unknown, truncated) = comments_or_unknown(
+            Err::<(Vec<PrThreadOut>, bool), _>(AppError::Glab("HTTP 502".into())),
+        );
         assert!(comments.is_empty());
         assert_eq!((unknown, truncated), (true, false));
 
@@ -16038,6 +21875,272 @@ mod tests {
         let out = reconstruct_file_diff(&c);
         assert!(out.contains("--- a/gone.txt\n"));
         assert!(out.contains("+++ /dev/null\n"));
+    }
+
+    const DIFF_AT_HEAD: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const DIFF_AT_BASE: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    const DIFF_AT_OTHER: &str = "1111111111111111111111111111111111111111";
+
+    fn changes_body(refs: &str, target: &str) -> String {
+        format!(
+            r#"{{"iid":6,"web_url":"u","title":"t","target_branch":"{target}",
+            "source_branch":"feat","state":"opened"{refs},"changes":[
+            {{"old_path":"a.txt","new_path":"a.txt","diff":"@@ -1 +1 @@\n-x\n+y\n"}},
+            {{"old_path":"n.md","new_path":"n.md","new_file":true,"diff":"@@ -0,0 +1 @@\n+hi"}}]}}"#
+        )
+    }
+
+    fn refs(base: &str, head: &str) -> String {
+        format!(r#","diff_refs":{{"base_sha":"{base}","start_sha":"{base}","head_sha":"{head}"}}"#)
+    }
+
+    const CHANGES_TEXT: &str = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\n\
+        diff --git a/n.md b/n.md\nnew file mode 100644\n--- /dev/null\n+++ b/n.md\n@@ -0,0 +1 @@\n+hi\n";
+
+    #[test]
+    fn the_changes_rebuild_is_the_by_number_diff() {
+        for refs in ["".to_string(), refs(DIFF_AT_BASE, DIFF_AT_HEAD)] {
+            let mr: GlabMrChanges = serde_json::from_str(&changes_body(&refs, "main")).unwrap();
+            assert_eq!(changes_diff(&mr), CHANGES_TEXT);
+            let (text, _) =
+                changes_payload_at(&changes_body(&refs, "main"), DIFF_AT_HEAD, "main", None)
+                    .unwrap();
+            assert_eq!(text, CHANGES_TEXT);
+        }
+    }
+
+    #[test]
+    fn diff_refs_prove_the_payload_only_for_the_callers_comparison() {
+        let proof = |refs: &str, target: &str, head: &str, base_sha: Option<&str>| {
+            let (text, proof) =
+                changes_payload_at(&changes_body(refs, target), head, "main", base_sha).unwrap();
+            assert_eq!(text.is_empty(), proof == HeadProof::Moved, "{refs}");
+            proof
+        };
+        let full = refs(DIFF_AT_BASE, DIFF_AT_HEAD);
+        for unreadable in [
+            "".to_string(),
+            r#","diff_refs":null"#.to_string(),
+            r#","diff_refs":"x""#.to_string(),
+            r#","diff_refs":{"base_sha":null,"head_sha":null}"#.to_string(),
+            refs(DIFF_AT_BASE, ""),
+            refs(DIFF_AT_BASE, "abc1234"),
+        ] {
+            assert_eq!(
+                proof(&unreadable, "main", DIFF_AT_HEAD, None),
+                HeadProof::Unproven,
+                "{unreadable}"
+            );
+        }
+        assert_eq!(proof(&full, "main", DIFF_AT_HEAD, None), HeadProof::Proven);
+        assert_eq!(
+            proof(
+                &full,
+                "main",
+                &DIFF_AT_HEAD.to_ascii_uppercase(),
+                Some(&DIFF_AT_BASE.to_ascii_uppercase())
+            ),
+            HeadProof::Proven
+        );
+        assert_eq!(proof(&full, "main", DIFF_AT_OTHER, None), HeadProof::Moved);
+        assert_eq!(
+            proof(&full, "develop", DIFF_AT_HEAD, None),
+            HeadProof::Moved
+        );
+        assert_eq!(
+            proof(&full, "main", DIFF_AT_HEAD, Some(DIFF_AT_OTHER)),
+            HeadProof::Moved
+        );
+        // A defaulted target branch or base sha is missing evidence, never movement.
+        assert_eq!(proof(&full, "", DIFF_AT_HEAD, None), HeadProof::Unproven);
+        for base in ["", "abc1234"] {
+            assert_eq!(
+                proof(
+                    &refs(base, DIFF_AT_HEAD),
+                    "main",
+                    DIFF_AT_HEAD,
+                    Some(DIFF_AT_BASE)
+                ),
+                HeadProof::Unproven,
+                "{base}"
+            );
+        }
+        // A readable contradiction still wins over missing evidence elsewhere.
+        assert_eq!(proof(&full, "", DIFF_AT_OTHER, None), HeadProof::Moved);
+        for absent in ["".to_string(), r#","diff_refs":null"#.to_string()] {
+            assert_eq!(
+                proof(&absent, "develop", DIFF_AT_HEAD, None),
+                HeadProof::Moved,
+                "{absent}"
+            );
+        }
+        // Each sha parses on its own: a null unused start_sha keeps a readable head.
+        let null_start = format!(
+            r#","diff_refs":{{"base_sha":"{DIFF_AT_BASE}","start_sha":null,"head_sha":"{DIFF_AT_HEAD}"}}"#
+        );
+        assert_eq!(
+            proof(&null_start, "main", DIFF_AT_HEAD, Some(DIFF_AT_BASE)),
+            HeadProof::Proven
+        );
+        assert_eq!(
+            proof(&null_start, "main", DIFF_AT_OTHER, None),
+            HeadProof::Moved
+        );
+    }
+
+    /// The top-level `sha` is the head the view publishes: a readable one naming another
+    /// head is movement whatever the refs say, while one that agrees proves nothing alone.
+    #[test]
+    fn the_top_level_sha_contradicts_but_never_proves_alone() {
+        let proof = |top: &str, refs: &str, head: &str| {
+            let sha = if top.is_empty() {
+                String::new()
+            } else {
+                format!(r#","sha":"{top}""#)
+            };
+            let body = changes_body(&format!("{sha}{refs}"), "main");
+            let mr: GlabMrChanges = serde_json::from_str(&body).unwrap();
+            assert_eq!(mr.sha, top);
+            changes_payload_at(&body, head, "main", None).unwrap().1
+        };
+        let null_refs = r#","diff_refs":null"#;
+        assert_eq!(
+            proof(DIFF_AT_OTHER, null_refs, DIFF_AT_HEAD),
+            HeadProof::Moved
+        );
+        assert_eq!(
+            proof(DIFF_AT_HEAD, null_refs, DIFF_AT_HEAD),
+            HeadProof::Unproven
+        );
+        let full = refs(DIFF_AT_BASE, DIFF_AT_HEAD);
+        assert_eq!(proof(DIFF_AT_OTHER, &full, DIFF_AT_HEAD), HeadProof::Moved);
+        assert_eq!(proof(DIFF_AT_HEAD, &full, DIFF_AT_HEAD), HeadProof::Proven);
+        // A top-level sha differing only in letter case is the same head.
+        let mixed = DIFF_AT_MIXED_CASE_HEAD;
+        assert_ne!(mixed, DIFF_AT_HEAD);
+        assert_eq!(proof(mixed, &full, DIFF_AT_HEAD), HeadProof::Proven);
+        assert_eq!(proof(mixed, null_refs, DIFF_AT_HEAD), HeadProof::Unproven);
+        // An empty or abbreviated top-level sha is no evidence either way.
+        for top in ["", "abc1234"] {
+            assert_eq!(proof(top, &full, DIFF_AT_HEAD), HeadProof::Proven, "{top}");
+            assert_eq!(
+                proof(top, null_refs, DIFF_AT_HEAD),
+                HeadProof::Unproven,
+                "{top}"
+            );
+        }
+    }
+
+    const DIFF_AT_MIXED_CASE_HEAD: &str =
+        "0123456789ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef";
+
+    /// The proof reads the raw payload before the typed decode: a field the decode
+    /// refuses never hides a readable contradiction, and a matching payload with the same
+    /// field malformed still fails the decode rather than proving a text it can't build.
+    #[test]
+    fn a_malformed_changes_field_never_hides_a_readable_contradiction() {
+        let moved_refs = refs(DIFF_AT_BASE, DIFF_AT_OTHER);
+        let own_refs = refs(DIFF_AT_BASE, DIFF_AT_HEAD);
+        let core = |refs: &str, broken: (&str, &str)| {
+            let mut fields = vec![
+                ("iid", "6".to_string()),
+                ("web_url", r#""u""#.to_string()),
+                ("title", r#""t""#.to_string()),
+                ("target_branch", r#""main""#.to_string()),
+                ("source_branch", r#""feat""#.to_string()),
+                ("state", r#""opened""#.to_string()),
+                ("draft", "false".to_string()),
+                ("sha", format!(r#""{DIFF_AT_HEAD}""#)),
+                (
+                    "changes",
+                    r#"[{"old_path":"a","new_path":"a","diff":"@@ -1 +1 @@\n-x\n+y\n"}]"#
+                        .to_string(),
+                ),
+            ];
+            for field in &mut fields {
+                if field.0 == broken.0 {
+                    field.1 = broken.1.to_string();
+                }
+            }
+            let body: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!(r#""{k}":{v}"#))
+                .collect();
+            format!("{{{}{refs}}}", body.join(","))
+        };
+        let broken_change = r#"[{"old_path":"a","new_path":"a","diff":null}]"#;
+        for broken in [
+            ("sha", "7"),
+            ("iid", "null"),
+            ("web_url", "null"),
+            ("title", "null"),
+            ("source_branch", "null"),
+            ("state", "null"),
+            ("draft", "null"),
+            ("changes", broken_change),
+        ] {
+            let proof = changes_payload_at(&core(&moved_refs, broken), DIFF_AT_HEAD, "main", None);
+            assert_eq!(
+                proof.unwrap(),
+                (String::new(), HeadProof::Moved),
+                "{broken:?}"
+            );
+            assert!(
+                changes_payload_at(&core(&own_refs, broken), DIFF_AT_HEAD, "main", None).is_err(),
+                "{broken:?}"
+            );
+        }
+        let (text, proof) =
+            changes_payload_at(&core(&own_refs, ("", "")), DIFF_AT_HEAD, "main", None).unwrap();
+        assert_eq!(proof, HeadProof::Proven);
+        assert!(text.contains("+y\n"), "{text}");
+        assert!(changes_payload_at("not json", DIFF_AT_HEAD, "main", None).is_err());
+    }
+
+    /// A separate merge request read only contradicts: a matching payload, even one
+    /// whose refs and top-level sha both name the head, never proves a text it didn't carry.
+    #[test]
+    fn the_separate_merge_request_read_is_contradiction_only() {
+        let mr = |sha: &str, refs: &str, target: &str| -> AppResult<serde_json::Value> {
+            Ok(serde_json::from_str(&format!(
+                r#"{{"iid":6,"sha":{sha},"target_branch":{target}{refs}}}"#
+            ))
+            .unwrap())
+        };
+        let head = format!(r#""{DIFF_AT_HEAD}""#);
+        let other = format!(r#""{DIFF_AT_OTHER}""#);
+        let full = refs(DIFF_AT_BASE, DIFF_AT_HEAD);
+        let read = |mr: &AppResult<serde_json::Value>, base: Option<&str>| {
+            gl_head_read_proof(mr, DIFF_AT_HEAD, "main", base)
+        };
+        let base = Some(DIFF_AT_BASE);
+        let main = r#""main""#;
+        let mixed = format!(r#""{DIFF_AT_MIXED_CASE_HEAD}""#);
+        for (sha, base) in [(&head, base), (&head, None), (&mixed, base)] {
+            assert_eq!(read(&mr(sha, &full, main), base), HeadProof::Unproven);
+        }
+        // Every readable axis contradicts on its own, beside unreadable ones.
+        let no_refs = r#","diff_refs":null"#.to_string();
+        let moved_base = refs(DIFF_AT_OTHER, DIFF_AT_HEAD);
+        for (sha, refs, target, base) in [
+            (other.as_str(), full.clone(), main, base),
+            ("null", refs(DIFF_AT_BASE, DIFF_AT_OTHER), main, base),
+            ("null", no_refs, r#""develop""#, None),
+            (head.as_str(), moved_base, "null", base),
+            ("7", refs(DIFF_AT_BASE, DIFF_AT_OTHER), "7", None),
+        ] {
+            assert_eq!(
+                read(&mr(sha, &refs, target), base),
+                HeadProof::Moved,
+                "{sha} {refs} {target}"
+            );
+        }
+        // The refs head contradicts even when the top-level sha agrees.
+        let refs_moved = refs(DIFF_AT_BASE, DIFF_AT_OTHER);
+        assert_eq!(read(&mr(&head, &refs_moved, main), base), HeadProof::Moved);
+        let failed = Err(AppError::Glab("down".into()));
+        assert_eq!(read(&failed, base), HeadProof::Unproven);
+        assert_eq!(read(&mr("null", "", "null"), base), HeadProof::Unproven);
     }
 
     // The three shape tests below assert header/rename/`+++` lines that match
@@ -16529,9 +22632,34 @@ mod tests {
     }
 
     #[test]
+    fn mr_changes_delete_source_branch_reads_only_booleans() {
+        // A non-boolean flag reads as unknown and never fails the detail parse.
+        let base = r#""iid": 1, "web_url": "u", "title": "t", "target_branch": "main",
+            "source_branch": "f", "state": "opened""#;
+        let read = |field: &str| {
+            let mr: GlabMrChanges = serde_json::from_str(&format!("{{ {base}{field} }}"))
+                .unwrap_or_else(|e| panic!("{field}: {e}"));
+            delete_flag(mr.force_remove_source_branch.as_ref())
+        };
+        assert_eq!(read(r#", "force_remove_source_branch": true"#), Some(true));
+        assert_eq!(
+            read(r#", "force_remove_source_branch": false"#),
+            Some(false)
+        );
+        assert_eq!(read(r#", "force_remove_source_branch": null"#), None);
+        assert_eq!(read(""), None);
+        for odd in [r#""yes""#, "1", "{}"] {
+            assert_eq!(
+                read(&format!(r#", "force_remove_source_branch": {odd}"#)),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn mr_poll_state_maps_locked_to_open() {
         // `locked` is a transient mid-merge state — the poll must treat it as OPEN,
-        // NOT closed (map_mr_state maps it to CLOSED for the list panel, but firing a
+        // NOT closed (map_mr_state maps it to MERGING for the detail view, but firing a
         // spurious "closed" notification while GitLab locks the MR to merge is wrong).
         assert_eq!(map_mr_poll_state("opened"), "OPEN");
         assert_eq!(map_mr_poll_state("locked"), "OPEN");
@@ -17067,7 +23195,10 @@ mod tests {
     #[test]
     fn write_access_from_level_maps_push_triage_and_role() {
         let role = |level| write_access_from_level(level).2;
-        assert_eq!(write_access_from_level(50), (true, true, Some("owner".into())));
+        assert_eq!(
+            write_access_from_level(50),
+            (true, true, Some("owner".into()))
+        );
         assert_eq!(
             write_access_from_level(40),
             (true, true, Some("maintainer".into()))
@@ -17107,13 +23238,7 @@ mod tests {
         // label, which the floor can understate — goes unknown, with the reason.
         assert_eq!(
             fields(20, Some("502 Bad Gateway")),
-            (
-                None,
-                Some(true),
-                None,
-                None,
-                Some("502 Bad Gateway".into())
-            )
+            (None, Some(true), None, None, Some("502 Bad Gateway".into()))
         );
         // Nothing resolved and no answer from the fallback: both axes unknown.
         assert_eq!(
@@ -17121,7 +23246,10 @@ mod tests {
             (None, None, None, None, Some("502 Bad Gateway".into()))
         );
         // An answered fallback (404 = not a member) is an affirmative "no".
-        assert_eq!(fields(0, None), (Some(false), Some(false), None, None, None));
+        assert_eq!(
+            fields(0, None),
+            (Some(false), Some(false), None, None, None)
+        );
     }
 
     #[test]
@@ -17163,5 +23291,105 @@ mod tests {
         assert!(
             fork_entry_from_project(&serde_json::json!({ "path_with_namespace": "" })).is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod checkout_source_tests {
+    use super::*;
+    use crate::git::pr_checkout::{FetchFrom, SourceRef};
+
+    /// The source fetches the MR's own head ref from origin, whatever the fork-ness.
+    #[test]
+    fn mr_checkout_source_fetches_the_merge_request_head() {
+        let mr_head = |r: &SourceRef| matches!(r, SourceRef::MergeRequestHead(7));
+        for (fork, owner) in [(false, None), (true, Some("grp/sub/proj".to_string()))] {
+            let src = mr_checkout_source_from("feat".into(), fork, owner.clone(), 7);
+            assert!(mr_head(&src.source_ref), "fork {fork}");
+            assert!(matches!(src.from, FetchFrom::Remote("origin")));
+            assert_eq!((src.fork, src.same_repo, src.owner), (fork, !fork, owner));
+        }
+        // The pin rejects the other namespaces.
+        assert!(!mr_head(&SourceRef::PullHead(7)));
+        assert!(!mr_head(&SourceRef::Branch("feat".into())));
+    }
+
+    /// Equal ids are same-project; a fork looks its owner up; a nulled source id is an
+    /// ownerless fork that still fetches the MR head and lands on the bare name.
+    #[test]
+    fn mr_fork_routing_reads_a_null_source_as_an_ownerless_fork() {
+        assert_eq!(mr_fork_routing(Some(9), 9), (false, None));
+        assert_eq!(mr_fork_routing(Some(3), 9), (true, Some(3)));
+        assert_eq!(mr_fork_routing(None, 9), (true, None));
+        let body = r#"{"source_branch":"feat","source_project_id":null,"target_project_id":9}"#;
+        let (head, source, target) = mr_checkout_fields(body).unwrap();
+        let (fork, lookup) = mr_fork_routing(source, target);
+        assert_eq!(lookup, None);
+        let src = mr_checkout_source_from(head, fork, None, 7);
+        assert!(matches!(src.source_ref, SourceRef::MergeRequestHead(7)));
+        assert!(matches!(src.from, FetchFrom::Remote("origin")));
+        assert_eq!((src.fork, src.same_repo, src.owner), (true, false, None));
+        assert_eq!(
+            crate::git::pr_checkout::pr_local_branch_name(&src.head, src.fork, None),
+            "feat"
+        );
+    }
+
+    #[test]
+    fn mr_checkout_fields_need_branch_and_both_project_ids() {
+        let ok = r#"{"source_branch":" feat ","source_project_id":3,"target_project_id":9}"#;
+        assert_eq!(
+            mr_checkout_fields(ok).unwrap(),
+            ("feat".to_string(), Some(3), 9)
+        );
+        // A deleted fork's nulled source id reads as unknown; the key itself must exist.
+        let gone = r#"{"source_branch":"feat","source_project_id":null,"target_project_id":9}"#;
+        assert_eq!(
+            mr_checkout_fields(gone).unwrap(),
+            ("feat".to_string(), None, 9)
+        );
+        for body in [
+            r#"{"source_branch":"","source_project_id":1,"target_project_id":1}"#,
+            r#"{"source_branch":"   ","source_project_id":1,"target_project_id":1}"#,
+            r#"{"source_project_id":1,"target_project_id":1}"#,
+            r#"{"source_branch":"feat","target_project_id":1}"#,
+            r#"{"source_branch":"feat","source_project_id":1}"#,
+            r#"{"source_branch":"feat","source_project_id":1,"target_project_id":null}"#,
+            r#"{"source_branch":"feat","source_project_id":"1","target_project_id":1}"#,
+            r#"{"source_branch":"feat","source_project_id":1,"target_project_id":"1"}"#,
+            r#"{"source_branch":"feat","source_project_id":-1,"target_project_id":1}"#,
+            "not json",
+        ] {
+            let err = mr_checkout_fields(body).expect_err(body);
+            assert!(
+                err.to_string()
+                    .starts_with("Couldn't read the merge request's branch from GitLab."),
+                "{body}: {err}"
+            );
+            assert!(matches!(err, AppError::Glab(_)), "{body}");
+        }
+    }
+
+    #[test]
+    fn source_project_owner_reads_only_404_as_ownerless() {
+        assert_eq!(
+            source_project_owner(0, r#"{"path_with_namespace":"grp/sub/p"}"#, "").unwrap(),
+            Some("grp/sub/p".to_string())
+        );
+        for stdout in [
+            r#"{"path_with_namespace":"  "}"#,
+            r#"{"path_with_namespace":null}"#,
+            "{}",
+            "garbage",
+        ] {
+            let err = source_project_owner(0, stdout, "").expect_err(stdout);
+            assert!(matches!(err, AppError::Glab(_)), "{stdout}");
+        }
+        assert_eq!(source_project_owner(1, "", "404 Not Found").unwrap(), None);
+        for stderr in ["429 Too Many Requests", "could not resolve host"] {
+            let err = source_project_owner(1, "", stderr).expect_err(stderr);
+            assert!(matches!(err, AppError::Glab(_)), "{stderr}");
+            assert!(err.to_string().contains(stderr), "{err}");
+        }
     }
 }

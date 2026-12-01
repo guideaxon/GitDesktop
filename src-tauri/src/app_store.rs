@@ -48,8 +48,8 @@ pub(crate) struct AiGenSettings {
 ///    `BaseDirectory::AppData` resolution (see [`crate::local_prs::store_path`]).
 ///
 /// Arm 3 mirrors [`crate::oplog::resolve_store_base`]; the test arm deliberately
-/// diverges twice — it yields no store where the oplog needs a writable temp one
-/// (this module only READS), and it outranks the env var where the oplog's does not.
+/// diverges once: it yields no store where the oplog needs a writable temp one
+/// (this module only READS).
 fn resolve_store_dir(gd_settings_dir: Option<&str>, is_test: bool) -> Option<PathBuf> {
     match gd_settings_dir {
         _ if is_test => None,
@@ -205,7 +205,11 @@ mod tests {
             Some(dirs::data_dir().unwrap().join(APP_IDENTIFIER)),
             "an EMPTY override is no override"
         );
-        assert_eq!(resolve_store_dir(None, true), None, "no store under cfg(test)");
+        assert_eq!(
+            resolve_store_dir(None, true),
+            None,
+            "no store under cfg(test)"
+        );
         assert_eq!(
             resolve_store_dir(None, false),
             Some(dirs::data_dir().unwrap().join(APP_IDENTIFIER)),
@@ -261,10 +265,7 @@ mod tests {
         // Trimmed; blanks and `#` comments dropped; the rest kept in order. The
         // last line pins the mirror of `fsops::trim_ignore_pattern`: a plain trim
         // would eat the escape and stop the pattern matching anything at all.
-        assert_eq!(
-            got.ai_ignore_patterns,
-            vec!["*.lock", "dist/", "/notes\\ "]
-        );
+        assert_eq!(got.ai_ignore_patterns, vec!["*.lock", "dist/", "/notes\\ "]);
     }
 
     #[test]

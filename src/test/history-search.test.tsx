@@ -78,6 +78,7 @@ const summary = (h: string, subject = `Commit ${h.slice(0, 7)}`) =>
     author: "Ada",
     authorEmail: "",
     date: "2026-11-01T10:00:00Z",
+    committerDate: "2026-11-01T10:00:00Z",
     tags: [],
     isMerge: false,
   }) satisfies CommitSummary;
@@ -678,7 +679,7 @@ describe("debounce and the search-all button", () => {
 
     for (const q of ["62016g63", "abc", "a".repeat(65)]) {
       await user.clear(filterInput());
-      await user.type(filterInput(), q);
+      await user.paste(q);
       await user.click(cta());
       await waitFor(() => expect(grepCalls()).toContain(q));
     }

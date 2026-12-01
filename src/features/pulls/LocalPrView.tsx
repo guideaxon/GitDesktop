@@ -1,22 +1,27 @@
 import { Popover } from "@base-ui/react/popover";
 import {
-  ArrowClockwiseIcon,
   ArrowCounterClockwiseIcon,
   CaretDownIcon,
   CheckCircleIcon,
-  CheckIcon,
   DotsThreeIcon,
   GitMergeIcon,
   InfoIcon,
   PencilSimpleIcon,
   SparkleIcon,
   TagIcon,
-  WarningIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import type { ReactNode } from "react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
+import { DetailTitleRow } from "@/components/detail-title-row";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
 import { usePanelPortalContainer } from "@/components/panel-portal";
@@ -46,6 +51,7 @@ import { useLocalConversation } from "@/features/conversations/useLocalConversat
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
+import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
 import { CommitDetailView } from "@/features/history/CommitDetailView";
 import { JiraRefRow } from "@/features/issues/JiraRefRow";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
@@ -59,39 +65,80 @@ import {
   useEffectiveBranchRulesSettling,
 } from "@/lib/branch-rules/queries";
 import { copyText } from "@/lib/clipboard";
+import { presentError } from "@/lib/error-summary";
 import { gitBranchDiff, type MergeStrategy } from "@/lib/git/api";
 import {
+  AUTOSTASH_WRITES_FAMILY,
+  alreadyMergedUnrecordedNote,
+  conflictPreviewQueryKey,
   forgeFeatureReady,
+  LOCAL_PR_WRITES_KEY,
+  type LocalPrUpdateDiscardVars,
+  type LocalPrUpdateFinishVars,
+  type LocalPrUpdateStartVars,
+  MERGE_LANDED_UNRECORDED_NOTE,
+  MERGE_UPDATE_ABORT_FAILED_NOTE,
+  MERGE_UPDATE_UNFINISHED_MESSAGE,
+  type MergeRefusal,
   pendingWriteMatching,
   pendingWriteOfKind,
+  refuseWhileBranchPushes,
+  refuseWhilePushRuns,
+  repoKeys,
   useBranchDiffFiles,
   useCompareBranches,
   useConflictPreview,
   useDefaultBranch,
+  useDiscardLocalPrUpdate,
   useForgeStatus,
   useMergeLocalPr,
   usePendingLocalPrWrites,
   usePendingRepoWrites,
   useRepoStatus,
+  useStartLocalPrUpdate,
   useUpdateBranchFrom,
 } from "@/lib/git/queries";
 import { providerLabel } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useGenerateChordHint } from "@/lib/hotkeys/useGenerateChord";
+import { type LocalPr, openPendingUpdate } from "@/lib/pulls/local";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import {
   LOCAL_PR_RECORD_WRITES_FAMILY,
+  localPrKey,
   useLocalPrs,
   useUpdateLocalPr,
 } from "@/lib/pulls/queries";
 import { useAiEnabled } from "@/lib/settings/queries";
+import { useConfirm } from "@/lib/stores/confirm";
+import { useConflictResolve } from "@/lib/stores/conflict-resolve";
+import { landedIn } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
-import { toastError } from "@/lib/toast";
+import { toastError, toastErrorWithNote } from "@/lib/toast";
+import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { LinkedIssuesField } from "./LinkedIssuesField";
 import { LocalPrLifecycleRow } from "./LocalPrTimeline";
-import { PROMOTION_REASON, type PromotionKind } from "./PrMergeabilityBanner";
+import { MergePrDialog } from "./MergePrDialog";
+import {
+  MERGE_LABEL,
+  MERGE_METHOD_RULE_REASON,
+  type MergeMessagePlan,
+  mergeMessageHold,
+  mergeMessagesToSend,
+  mergeMessageText,
+  useMergeMessageDraft,
+} from "./merge-message";
+import { localMergeStripArm } from "./merge-strip-arm";
+import {
+  AWAITING_DEFAULT_BRANCH_REASON,
+  AWAITING_PROMOTION_RULES_REASON,
+  LocalPrMergeStrip,
+  type LocalStripResolve,
+  type PromotionKind,
+  updateOperation,
+} from "./PrMergeabilityBanner";
 import { PromoteLocalPrDialog } from "./PromoteLocalPrDialog";
 import { PrReviewPanel } from "./PrReviewPanel";
 import {
@@ -100,7 +147,15 @@ import {
   sortTimeline,
   type TimelineEntry,
 } from "./PrTimeline";
-import { ResolveConflictsView } from "./ResolveConflictsView";
+// The copy below is read only inside handlers, never at render (a test that stubs
+// this module supplies the component alone).
+import {
+  DISCARD_UPDATE_CONFIRM,
+  discardSettledToast,
+  ResolveConflictsView,
+  updateConflictsToast,
+  updatedToast,
+} from "./ResolveConflictsView";
 import { useGeneratePrDescription } from "./useGeneratePrDescription";
 import {
   composeBodyWithRefs,
@@ -115,6 +170,64 @@ const MERGED_VERB: Record<MergeStrategy, string> = {
   rebase: "Rebased and merged",
   fast_forward: "Merged",
 };
+
+/** A landed start's toast and its failed-record note, per status: a head already
+ *  in its base wrote no commit, so neither may claim one landed. */
+const LANDED_COPY: Record<
+  "merged" | "already-merged",
+  {
+    toast: (strategy: MergeStrategy, head: string, base: string) => string;
+    unrecorded: (head: string, base: string) => string;
+  }
+> = {
+  merged: {
+    toast: (strategy, head, base) =>
+      `${MERGED_VERB[strategy]} ${head} into ${base}`,
+    unrecorded: () => MERGE_LANDED_UNRECORDED_NOTE,
+  },
+  "already-merged": {
+    toast: (_strategy, head, base) =>
+      `${head} is already part of ${base}, so no commit was written. This pull request is marked merged.`,
+    unrecorded: alreadyMergedUnrecordedNote,
+  },
+};
+
+/** How a local merge attempt ended. `merged-unrecorded` left nothing to merge (a merge
+ *  landed, or its base held the head) but failed to record; `refused` tried nothing. */
+type LocalMergeResult =
+  | { outcome: "merged" | "merged-unrecorded" | "paused" | "refused" }
+  | { outcome: "failed"; text: string };
+
+/** The local merge dialog's plan, built from the record and the view's comparison:
+ *  a head already in its base writes nothing whatever the strategy, rebase writes
+ *  no commit of its own, the other strategies one commit worded by the PR. */
+function localMergePlanFor(
+  pr: LocalPr | undefined,
+  strategy: MergeStrategy,
+  headInBase: boolean,
+): MergeMessagePlan {
+  if (pr === undefined) return { state: "loading" };
+  if (headInBase)
+    return {
+      state: "ready",
+      defaults: { commits: [], reason: "alreadyMerged" },
+    };
+  if (strategy !== "merge" && strategy !== "squash")
+    return { state: "ready", defaults: { commits: [], reason: "rebase" } };
+  return {
+    state: "ready",
+    defaults: {
+      commits: [
+        {
+          kind: strategy,
+          message: { title: pr.title, body: pr.body },
+          exact: true,
+        },
+      ],
+      reason: null,
+    },
+  };
+}
 
 /** Tab labels for this view's sections. `files` is undefined until the branch-diff
  *  read lands, and the tab then shows no count rather than a wrong one. */
@@ -132,6 +245,79 @@ const SECTION_LABEL: Record<
   review: () => "Review",
 };
 
+/** Merge's reasons, spelled once. Both are the button's tooltip reason; only
+ *  MERGE_DIRTY_TREE also renders as the footer's visible line, so the two read the
+ *  same string. */
+const MERGE_NEEDS_APPROVAL = "Approve the PR before merging";
+const MERGE_DIRTY_TREE =
+  "Commit or stash your changes before merging into the current branch";
+/** A resolve's reasons. The dirty-head sentence is the Rust start's refusal
+ *  (DIRTY_HEAD_UPDATE) spelled for the strip and Finish; the preparing one names the
+ *  action because it shows on controls that are not that action. */
+const RESOLVE_DIRTY_HEAD =
+  "Commit or stash your changes to update the current branch";
+const UPDATE_PREPARING_REASON = "Preparing to resolve conflicts…";
+const UPDATE_UNFINISHED_REASON =
+  "Finish or discard the unfinished conflict resolution first";
+
+/** Each refusal's toast once the newcomer's worktree is discarded, and its note when
+ *  that discard fails or leaves the worktree. */
+const MERGE_REFUSED: Record<
+  MergeRefusal,
+  { message: string; abortFailed: string }
+> = {
+  "not-open": {
+    message:
+      "This pull request is no longer open, so the paused merge was discarded.",
+    abortFailed:
+      "This pull request is no longer open, and the paused merge couldn't be discarded, so it is still there.",
+  },
+  merging: {
+    message:
+      "This pull request already has a paused merge, so the new one was discarded.",
+    abortFailed:
+      "This pull request already has a paused merge, and the new one couldn't be discarded, so it is still there.",
+  },
+  updating: {
+    message: MERGE_UPDATE_UNFINISHED_MESSAGE,
+    abortFailed: MERGE_UPDATE_ABORT_FAILED_NOTE,
+  },
+};
+
+/** A record write that changes the approval: `approved` (the value it sets) is what
+ *  the Merge and Approve hold reads back from the mutation cache. */
+type ApprovalWriteVars = {
+  id: string;
+  mutate: (pr: LocalPr) => LocalPr;
+  approved: boolean;
+};
+
+/** The one approval toggle, rendered in the composer and the footer so the two
+ *  mounts cannot drift. */
+function ApproveToggle({
+  approved,
+  held,
+  onToggle,
+}: {
+  approved: boolean;
+  held: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <DisabledReasonButton
+      variant={approved ? "secondary" : "outline"}
+      size="sm"
+      aria-pressed={approved}
+      disabled={held}
+      reason="Saving…"
+      onClick={onToggle}
+    >
+      <CheckCircleIcon data-icon="inline-start" />
+      {approved ? "Approved" : "Approve"}
+    </DisabledReasonButton>
+  );
+}
+
 export function LocalPrView({
   repoPath,
   id,
@@ -142,7 +328,9 @@ export function LocalPrView({
   const prs = useLocalPrs(repoPath);
   const pr = prs.data?.find((p) => p.id === id);
   const update = useUpdateLocalPr(repoPath);
-  const merge = useMergeLocalPr(repoPath);
+  // The list key the merge and the update writes re-read before they settle.
+  const recordKey = localPrKey(repoPath);
+  const merge = useMergeLocalPr(repoPath, recordKey);
   const updateBranchFrom = useUpdateBranchFrom(repoPath);
   // Read from the mutation cache, not the hooks' observers: this view unmounts on a
   // local -> remote -> local hop, and a remount's fresh observers never saw the write.
@@ -156,6 +344,11 @@ export function LocalPrView({
     repoPath,
   );
   const recovery = useStashReapplyRecovery(repoPath);
+  // The recovery's compound, read from the cache for the same remount reason.
+  const autostashWrites = usePendingRepoWrites(
+    AUTOSTASH_WRITES_FAMILY,
+    repoPath,
+  );
   const status = useRepoStatus(repoPath);
   const selectedPr = useUiStore((s) => s.selectedPr);
   const pendingPrSection = useUiStore((s) => s.pendingPrSection);
@@ -246,6 +439,45 @@ export function LocalPrView({
     repo: string;
     id: string;
   } | null>(null);
+  // Approve's click slot, the same shape: `updateHold` matches every record
+  // write of this PR, so a posted comment would flash Approve held.
+  const [approveSavingFor, setApproveSavingFor] = useState<{
+    repo: string;
+    id: string;
+  } | null>(null);
+  // Update branch's click slot, held until the strip's reads answer for the moved
+  // head: the write settles before its invalidation's refetch lands, so the
+  // retained "behind" answer would offer Update branch again in between.
+  const [updateSettlingFor, setUpdateSettlingFor] = useState<{
+    repo: string;
+    id: string;
+  } | null>(null);
+  // The same hold when Update branch's dirty-tree refusal went to the stash-and-reapply
+  // recovery: from the moment its compound runs (`ran`, seen through `recovery.pending`,
+  // since the recovery runs it unawaited) until the strip's reads answer after it. A
+  // prompt dismissed without running leaves it inert.
+  const [recoveringFor, setRecoveringFor] = useState<{
+    repo: string;
+    id: string;
+    base: string;
+    head: string;
+    ran: boolean;
+  } | null>(null);
+  // The same hold after a conflict resolution moved the head (a clean start, a
+  // finish, a discard that had landed): set as the write answers, cleared once the
+  // strip's reads answer for the new tip.
+  const [resolveSettlingFor, setResolveSettlingFor] = useState<{
+    repo: string;
+    id: string;
+  } | null>(null);
+  // Resolve conflicts' click slot: the start holds from the press, before the
+  // batched cache notification that feeds `preparing` lands, so a second press in
+  // that window starts nothing.
+  const [startingFor, setStartingFor] = useState<{
+    repo: string;
+    id: string;
+  } | null>(null);
+  const queryClient = useQueryClient();
   const ghStatus = useForgeStatus(repoPath);
   const provider = ghStatus.data?.provider;
   // A local PR's body and comments autolink the forge's references like any other
@@ -255,28 +487,55 @@ export function LocalPrView({
   // the noun stays two-way because only GitLab calls it a merge request.
   const promoteLabel = providerLabel(provider);
   const promoteNoun = provider === "gitlab" ? "merge request" : "pull request";
-  // Linked-issue chips on the local-PR edit path: the chips OWN the trailing ref
-  // block (peeled at open, re-composed on save). A local PR's `Closes #N` lines
-  // survive promotion verbatim into the real forge PR, so these become real
-  // closing refs later — that's intended.
+  // The chips own the trailing ref block from open to Save, so Save composes them
+  // whether or not the field is still shown: a tracker that goes away mid-edit
+  // drops no line. `Closes #N` lines survive promotion into the forge PR verbatim.
   const canLinkIssues =
     !!ghStatus.data && forgeFeatureReady(ghStatus.data, "issues");
   const edit = useEditTitleBody({
     onSave: async ({ title, body }) => {
       if (!pr) return;
-      const finalBody = canLinkIssues
-        ? composeBodyWithRefs(body, linkedIssues)
-        : body;
+      const finalBody = composeBodyWithRefs(body, linkedIssues);
       await update.mutateAsync({
         id: pr.id,
         mutate: (cur) => ({ ...cur, title, body: finalBody }),
       });
     },
   });
+  // The merge dialog. The strategy outlives the close so its label holds through the
+  // close animation. A session is one open request: a failure is kept only for the
+  // session it belongs to, so a later settle never writes onto a newer one.
+  const [mergeOpen, setMergeOpen] = useState(false);
+  const [mergeStrategy, setMergeStrategy] = useState<MergeStrategy>("merge");
+  const [mergeSession, setMergeSession] = useState<object | null>(null);
+  const mergeSessionRef = useLatestRef(mergeSession);
+  const [mergeFailure, setMergeFailure] = useState<{
+    session: object;
+    text: string;
+  } | null>(null);
+  // The confirm's press-to-settle slot: the merge has no duplicate guard, and the
+  // mutation-cache read that holds Merge lands a render after the press.
+  const [mergeRunFor, setMergeRunFor] = useState<{
+    repo: string;
+    id: string;
+  } | null>(null);
+  const comparison = useCompareBranches(
+    repoPath,
+    pr?.base ?? null,
+    pr?.head ?? null,
+  );
+  // Only a comparison whose last read answered says the head is in the base: a
+  // pending or failed read keeps the strategy's own row, even over an older answer.
+  const headInBase =
+    comparison.status === "success" && comparison.data.ahead.length === 0;
+  const localMergePlan = localMergePlanFor(pr, mergeStrategy, headInBase);
+  const mergeDraft = useMergeMessageDraft(localMergePlan);
   // A different PR must never inherit this one's drill-in, half-typed label, or
-  // open delete/promote/edit dialogs — a render-time state adjustment, not an
-  // effect.
+  // open delete/promote/edit/merge dialogs — a render-time state adjustment, not
+  // an effect. The merge session also belongs to its checkout: a sibling
+  // worktree shows the same record id.
   const [lastId, setLastId] = useState(id);
+  const [lastRepo, setLastRepo] = useState(repoPath);
   if (id !== lastId) {
     setLastId(id);
     setSelectedCommitHash(null);
@@ -284,6 +543,13 @@ export function LocalPrView({
     setDeletingCommentId(null);
     setPromoteOpen(false);
     edit.setOpen(false);
+  }
+  if (id !== lastId || repoPath !== lastRepo) {
+    setLastRepo(repoPath);
+    setMergeOpen(false);
+    setMergeSession(null);
+    setMergeFailure(null);
+    mergeDraft.reset();
   }
   const prGen = useGeneratePrDescription(repoPath);
   // The edit dialog's in-flight generation belongs to the PR it was started on; the
@@ -293,11 +559,6 @@ export function LocalPrView({
   // EditTitleBodyDialog; this is only the label, so a rebinding drives both.
   const generateHint = useGenerateChordHint();
 
-  const comparison = useCompareBranches(
-    repoPath,
-    pr?.base ?? null,
-    pr?.head ?? null,
-  );
   // Shared chip state machine — enabled only while the edit dialog is open (and
   // the tracker is usable). Local PRs have no lens concept, so read the forge's
   // own issues ("origin"). Body refs are peeled into chips at open (`resetWith`
@@ -325,19 +586,86 @@ export function LocalPrView({
   // The merge runs in an isolated worktree, so a dirty working tree only blocks
   // it when `base` IS the branch you're currently on (git won't check that ref
   // out into a second worktree while it has uncommitted tracked changes). When
-  // base is some other branch, the merge never touches your tree.
+  // base is some other branch, the merge never touches your tree. A head already in
+  // its base is exempt: that start writes nothing, and the backend answers it before
+  // its clean-tree gate.
   const baseIsCurrent =
     pr !== undefined && status.data?.branch?.name === pr.base;
   const hasTrackedChanges = (status.data?.entries ?? []).some(
     (e) =>
       e.staged !== null || (e.unstaged !== null && e.unstaged !== "untracked"),
   );
-  const dirtyBlocks = baseIsCurrent && hasTrackedChanges;
+  const dirtyBlocks = baseIsCurrent && hasTrackedChanges && !headInBase;
   const canMerge = pr?.status === "open" && pr.approved;
-  // Predict whether the merge will conflict, shown as a calm line by the Merge
-  // button. `git_conflict_preview` is a read-only merge-tree prediction, so run
-  // it whenever the PR is open — even when merging is currently blocked (not
-  // approved / dirty tree), the user still wants to see the prediction.
+
+  // A conflict-resolving update (base merged INTO head). Its writes are read from the
+  // cache by PR id: this view outlives a PR switch.
+  const startUpdate = useStartLocalPrUpdate(repoPath, recordKey);
+  const discardUpdate = useDiscardLocalPrUpdate(repoPath, recordKey);
+  const gitWrites = usePendingRepoWrites(LOCAL_PR_WRITES_KEY[0], repoPath);
+  const activeUpdate = openPendingUpdate(pr);
+  const preparing =
+    (startingFor?.repo === repoPath && startingFor.id === id) ||
+    pendingWriteMatching(
+      gitWrites,
+      "update-resolve",
+      (v: LocalPrUpdateStartVars) => v.id === id,
+    ) !== undefined;
+  const finishingUpdate =
+    pendingWriteMatching(
+      gitWrites,
+      "finish-update",
+      (v: LocalPrUpdateFinishVars) => v.id === id,
+    ) !== undefined;
+  const discardingUpdate =
+    pendingWriteMatching(
+      gitWrites,
+      "discard-update",
+      (v: LocalPrUpdateDiscardVars) => v.id === id,
+    ) !== undefined;
+  const otherStart =
+    pendingWriteOfKind(localWrites, "update-resolve") !== undefined &&
+    !preparing;
+  // Whether the editor shows, per repo and PR. Decided on the first render that has
+  // the record of a PR this view just came to, so an update that already exists
+  // opens (restart included) and one that arrives later leaves the strip's resume arm.
+  const [updateEditor, setUpdateEditor] = useState<{
+    repo: string;
+    id: string;
+    open: string | null;
+  } | null>(null);
+  if (
+    pr !== undefined &&
+    !(updateEditor?.repo === repoPath && updateEditor.id === pr.id)
+  ) {
+    setUpdateEditor({
+      repo: repoPath,
+      id: pr.id,
+      open: activeUpdate?.worktreeId ?? null,
+    });
+  }
+  const updateTakeover =
+    activeUpdate !== undefined &&
+    updateEditor?.repo === repoPath &&
+    updateEditor.id === pr?.id &&
+    updateEditor.open === activeUpdate.worktreeId;
+  const mergeTakeover = !!pr?.pendingMerge?.worktreePath;
+  // Either paused merge takes the whole view over, footer and strip included.
+  const takeover = mergeTakeover || updateTakeover;
+  // The takeover and missing-record returns below unmount the merge dialog, so it
+  // closes here, above both: otherwise it would come back by itself when the
+  // takeover ends or the record returns. A record no longer open closes it too.
+  if (mergeOpen && (takeover || pr?.status !== "open")) {
+    setMergeOpen(false);
+    setMergeSession(null);
+    setMergeFailure(null);
+    mergeDraft.reset();
+  }
+  const headIsCurrent =
+    pr !== undefined && status.data?.branch?.name === pr.head;
+  const headDirty = headIsCurrent && hasTrackedChanges;
+  // The merge strip's conflict prediction. A read-only merge-tree run, so it runs
+  // for every open PR, approved or not, and whatever blocks Merge.
   const conflictPreview = useConflictPreview(
     repoPath,
     pr?.base ?? "",
@@ -346,12 +674,183 @@ export function LocalPrView({
   );
   const defaultBranch = useDefaultBranch(repoPath);
 
+  // Everything from here to the early return feeds a hook argument, so it is
+  // declared above that return (a const below it would be in its dead zone).
+  const isSelectedPr = selectedPr?.kind === "local" && selectedPr.id === id;
+  // A promotion pull request (main → staging) stays permanently behind its base,
+  // and "Update branch" would merge the base back INTO the head, inverting the
+  // flow. The head IS the default branch (a name comparison: a topology probe
+  // false-positives on stacked PRs), or the repo's rules name it a promotion
+  // branch. The kind decides the strip's promotion line and withholds the update.
+  const promotionKind: PromotionKind = (() => {
+    switch (true) {
+      case pr !== undefined &&
+        !!defaultBranch.data &&
+        pr.head === defaultBranch.data:
+        return "default";
+      case pr !== undefined && isPromotionBranch(rulesConfig, pr.head):
+        return "configured";
+      default:
+        return null;
+    }
+  })();
+  const behindBy = comparison.data?.behind.length;
+  // From the pending writes, not `runningUpdate`: that is only the FIRST pending
+  // update-from, and the branch switcher runs the same write.
+  const thisUpdateSettling =
+    updateSettlingFor?.repo === repoPath && updateSettlingFor.id === pr?.id;
+  if (recoveringFor !== null && !recoveringFor.ran && recovery.pending)
+    setRecoveringFor({ ...recoveringFor, ran: true });
+  const recoverySettling =
+    recoveringFor?.repo === repoPath &&
+    recoveringFor.id === pr?.id &&
+    (recoveringFor.ran || recovery.pending);
+  // A remounted view's slot and observer start empty, so the compound itself is
+  // also matched in the cache: it merges this base into the checked-out head.
+  const recoveryCompoundRunning =
+    pr !== undefined &&
+    headIsCurrent &&
+    pendingWriteMatching(
+      autostashWrites,
+      "merge",
+      (ref: unknown) => ref === pr.base,
+    ) !== undefined;
+  const recoveryRead =
+    recoveringFor?.ran && !recovery.pending ? recoveringFor : null;
+  const settleRecovery = useEffectEvent(
+    (target: NonNullable<typeof recoveringFor>) => {
+      void refetchStripReads(target).finally(() =>
+        setRecoveringFor((cur) => (cur === target ? null : cur)),
+      );
+    },
+  );
+  useEffect(() => {
+    if (recoveryRead) settleRecovery(recoveryRead);
+  }, [recoveryRead]);
+  // A finish moves this head too, and its reads settle after the record clears.
+  const resolveSettling =
+    resolveSettlingFor?.repo === repoPath && resolveSettlingFor.id === pr?.id;
+  const thisUpdateRunning =
+    pr !== undefined &&
+    (thisUpdateSettling ||
+      recoverySettling ||
+      recoveryCompoundRunning ||
+      resolveSettling ||
+      finishingUpdate ||
+      localWrites.some(
+        (w) =>
+          w.kind === "update-from" && w.head === pr.head && w.base === pr.base,
+      ));
+  // One reason holds Resolve, Continue and Discard together; while an update is
+  // unfinished it carries only holds that block all three, so Discard stays
+  // reachable on a dirty tree.
+  const resolveHeldReason = (() => {
+    switch (true) {
+      // While its start runs the start button says "Preparing…" itself, never a
+      // later reason; a record that lands meanwhile holds Discard and Continue.
+      case preparing:
+        return activeUpdate !== undefined ? UPDATE_PREPARING_REASON : undefined;
+      case discardingUpdate:
+        return "Discarding this update…";
+      case finishingUpdate:
+        return "Finishing this update…";
+      case activeUpdate !== undefined:
+        return undefined;
+      case runningMerge?.head != null && runningMerge.base != null:
+        return `Merging ${runningMerge.head} into ${runningMerge.base}…`;
+      case runningMerge !== undefined:
+        return "Merging…";
+      case thisUpdateRunning:
+        return "Updating this branch…";
+      case runningUpdate?.head != null && runningUpdate.base != null:
+        return `Updating ${runningUpdate.head} from ${runningUpdate.base}…`;
+      case runningUpdate !== undefined:
+        return "Updating a branch…";
+      case otherStart:
+        return "Another conflict resolution is being prepared…";
+      case recovery.pending:
+        return "Another git operation is running.";
+      case headDirty:
+        return RESOLVE_DIRTY_HEAD;
+      default:
+        return undefined;
+    }
+  })();
+  const resolveNote = pr?.approved
+    ? `${updateOperation(pr.base, pr.head)}. Finishing clears the approval.`
+    : undefined;
+  const resolveSlot: LocalStripResolve | null =
+    pr === undefined
+      ? null
+      : {
+          unfinished: activeUpdate !== undefined,
+          preparing,
+          heldReason: resolveHeldReason,
+          note: resolveNote,
+          onResolve: () =>
+            activeUpdate ? openUpdateEditor() : void doStartResolve(),
+          onDiscard: () => void doDiscardUpdate(),
+        };
+  const strip = localMergeStripArm({
+    isOpen: pr?.status === "open",
+    preview: {
+      enabled: pr !== undefined && pr.base !== "" && pr.head !== "",
+      isPending: conflictPreview.isPending,
+      isError: conflictPreview.isError,
+      data: conflictPreview.data,
+    },
+    comparison: {
+      enabled: pr !== undefined && pr.base !== pr.head,
+      isPending: comparison.isPending,
+      behindBy,
+    },
+    promotionKind,
+    promotionSettling: defaultBranch.isPending || rulesSettling,
+    updating: thisUpdateRunning,
+    resolve: resolveSlot,
+  });
+  // PENDING only (neither read is ever disabled): a FAILED read falls open to an
+  // ordinary PR instead of holding forever behind a stale "checking…".
+  const promotionSettlingReason = (() => {
+    switch (true) {
+      case !strip.awaitingPromotion:
+        return undefined;
+      case defaultBranch.isPending:
+        return AWAITING_DEFAULT_BRANCH_REASON;
+      default:
+        return AWAITING_PROMOTION_RULES_REASON;
+    }
+  })();
+  const canStartResolve =
+    strip.offerResolve &&
+    !preparing &&
+    resolveHeldReason === undefined &&
+    promotionSettlingReason === undefined &&
+    !pr?.pendingMerge?.worktreePath;
+  const updateHeldReason = (() => {
+    switch (true) {
+      case thisUpdateRunning:
+        return "Updating this branch…";
+      case preparing:
+        return UPDATE_PREPARING_REASON;
+      case discardingUpdate:
+        return "Discarding this update…";
+      case activeUpdate !== undefined:
+        return UPDATE_UNFINISHED_REASON;
+      case runningUpdate?.head != null && runningUpdate.base != null:
+        return `Updating ${runningUpdate.head} from ${runningUpdate.base}…`;
+      case runningUpdate !== undefined:
+        return "Updating a branch…";
+      case recovery.pending:
+        return "Another git operation is running.";
+      default:
+        return promotionSettlingReason;
+    }
+  })();
+  const canUpdateBranch = strip.offerUpdate && updateHeldReason === undefined;
+
   const threadActive =
-    selectedPr?.kind === "local" &&
-    selectedPr.id === id &&
-    section === "conversation" &&
-    !!pr &&
-    !pr.pendingMerge?.worktreePath;
+    isSelectedPr && section === "conversation" && !!pr && !takeover;
   const jumpRef = useThreadJumpHotkeys(threadActive);
   // The palette's route to the comment box. Every term the composer itself is
   // gated on rides here too: a paused merge takes the whole view over, and the
@@ -361,11 +860,39 @@ export function LocalPrView({
     () => composerRef.current?.focus(),
     threadActive,
   );
+  // The strip's Update branch, from the palette: the same refusal as the button.
+  useHotkeyAction(
+    "pr-update-branch",
+    () => void doUpdateBranch(),
+    isSelectedPr && pr !== undefined && !takeover && canUpdateBranch,
+  );
+  // The strip's Resolve conflicts / Continue resolving, from the palette: the same
+  // refusals as the buttons.
+  useHotkeyAction(
+    "pr-resolve-conflicts",
+    () => resolveSlot?.onResolve(),
+    isSelectedPr &&
+      pr !== undefined &&
+      !takeover &&
+      (canStartResolve ||
+        (strip.arm === "resume" && resolveHeldReason === undefined)),
+  );
+  // Where focus lands when an update's takeover swaps in or out under it: the
+  // control that held it unmounts with the view it sat in.
+  const viewSinkRef = useRef<HTMLSpanElement>(null);
+  useFocusOnControlsSwap(updateTakeover, viewSinkRef);
 
-  // Off while an early return paints instead: no PR, or a paused merge's
-  // takeover, which renders its own view in place of this bar.
+  // Off while an early return paints instead: no PR, or a takeover, which renders
+  // its own view in place of this bar.
   const actionBarRef = useRef<HTMLDivElement>(null);
-  useToastClearance(actionBarRef, !!pr && !pr.pendingMerge?.worktreePath);
+  useToastClearance(actionBarRef, !!pr && !takeover);
+  // The committed render's availability, for a generation's chunks that outlive
+  // their render: chips nobody can see would be written on Save. Written in an
+  // effect so a discarded render never lands.
+  const liveCanLinkIssuesRef = useRef(canLinkIssues);
+  useLayoutEffect(() => {
+    liveCanLinkIssuesRef.current = canLinkIssues;
+  }, [canLinkIssues]);
 
   if (!pr) {
     return (
@@ -380,31 +907,28 @@ export function LocalPrView({
   );
   const ownsSlot = (slot: { repo: string; id: string } | null) =>
     slot?.repo === repoPath && slot.id === pr.id;
-  const statusHeld = updateHold !== undefined || ownsSlot(statusSavingFor);
-  const reviewPosting = updateHold !== undefined || ownsSlot(postingReviewFor);
+  // This PR's local merge holds them too: it writes the merged record before it
+  // settles, and a status or review write queued behind it would land after.
+  const mergingThis =
+    runningMerge?.head === pr.head && runningMerge.base === pr.base;
+  const statusHeld =
+    updateHold !== undefined || mergingThis || ownsSlot(statusSavingFor);
+  const reviewPosting =
+    updateHold !== undefined || mergingThis || ownsSlot(postingReviewFor);
+  // The click slot covers the instant before the cache notice; the cache read keeps the
+  // hold across a remount (this view unmounts on a local -> remote -> local hop).
+  // This PR's own merge holds it like the status and review writes.
+  const approveHeld =
+    mergingThis ||
+    ownsSlot(approveSavingFor) ||
+    pendingWriteMatching(
+      storeWrites,
+      "update",
+      (v: ApprovalWriteVars) =>
+        v.id === pr.id && typeof v.approved === "boolean",
+    ) !== undefined;
 
   const ahead = comparison.data?.ahead ?? [];
-  // Commits on `base` that `head` lacks — i.e. how far the PR's head branch has
-  // fallen behind base. Non-empty ⇒ offer GitHub's "Update branch".
-  const behind = comparison.data?.behind ?? [];
-  // A promotion pull request (main → staging): the head carries work onward, so it
-  // stays permanently behind its base and "Update branch" would merge the base back
-  // INTO it, inverting the flow. Either the head IS this repository's default branch
-  // — a topology probe would false-positive on stacked pull requests, so that name
-  // comparison is the whole test — or the repo's rules name it a promotion branch,
-  // which is what covers staging → production. Which kind it is decides only the
-  // words the note uses; a configured head is no claim about the default branch.
-  const promotionKind: PromotionKind = (() => {
-    switch (true) {
-      case !!defaultBranch.data && pr.head === defaultBranch.data:
-        return "default";
-      case isPromotionBranch(rulesConfig, pr.head):
-        return "configured";
-      default:
-        return null;
-    }
-  })();
-  const promotionLike = promotionKind !== null;
 
   // AI title+description generation — shared by the Edit dialog's Generate button
   // and its mod+g chord. Verbatim the button's prior onClick body. `pr` is aliased
@@ -423,8 +947,10 @@ export function LocalPrView({
         edit.form.setFieldValue("title", d.title);
         edit.form.setFieldValue("body", d.body);
         // Union the model's proposed issue links into the chip cluster (same
-        // rules as create — relate-default, dismissed-set, AI sparkle).
-        upsertAiIssues({ closes: d.closes, relates: d.relates });
+        // rules as create — relate-default, dismissed-set, AI sparkle), only
+        // while the field is on screen; read live, since it can go mid-stream.
+        if (liveCanLinkIssuesRef.current)
+          upsertAiIssues({ closes: d.closes, relates: d.relates });
       },
       undefined,
       [],
@@ -442,18 +968,26 @@ export function LocalPrView({
     { label: "branch name", text: pr.head },
   ];
 
-  function toggleApprove() {
-    if (!pr) return;
-    // An absolute value read at click, not a flip of whatever is stored: two
-    // clicks before the record refreshes both write what the button offered
-    // instead of cancelling out.
+  async function toggleApprove() {
+    if (!pr || approveHeld) return;
+    // An absolute value read at click, not a flip of whatever is stored, and not
+    // optimistic: Merge's gate must rest on the stored record.
     const next = !pr.approved;
-    void update
-      .mutateAsync({
-        id: pr.id,
-        mutate: (cur) => ({ ...cur, approved: next }),
-      })
-      .catch(toastError);
+    const mine = { repo: repoPath, id: pr.id };
+    setApproveSavingFor(mine);
+    // `approved` names the write as an approval change for the hold's cache read.
+    const vars: ApprovalWriteVars = {
+      id: pr.id,
+      mutate: (cur) => ({ ...cur, approved: next }),
+      approved: next,
+    };
+    try {
+      await update.mutateAsync(vars);
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setApproveSavingFor((cur) => (cur === mine ? null : cur));
+    }
   }
 
   // A typed note rides Close/Reopen rather than being discarded by them.
@@ -466,7 +1000,8 @@ export function LocalPrView({
     // Appending the note makes this non-idempotent, and the mutate callback
     // re-reads the record from disk — so a second click lands after the first
     // note is already stored and would post it twice.
-    if (!pr || statusHeld) return;
+    if (!pr || statusHeld || (next === "closed" && (preparing || activeUpdate)))
+      return;
     const note = comment.trim();
     const mine = { repo: repoPath, id: pr.id };
     setStatusSavingFor(mine);
@@ -501,100 +1036,147 @@ export function LocalPrView({
 
   function openEdit() {
     if (!pr) return;
-    // The chips OWN the trailing ref block: peel any exact `Closes #N` /
-    // `Relates to #N` lines off the end of the body into chips (keyword
-    // preserved) and open the editor with the STRIPPED text. On save the block is
-    // re-appended from chips. With the tracker unavailable there are no chips.
+    // Every open reseeds the form and the chips together (no `attach`, so no
+    // draft resumes; a resume would have to skip this reset): with the tracker
+    // available the trailing block moves into chips, otherwise the text keeps it
+    // and no earlier open's chips remain to be composed on Save.
     if (canLinkIssues) {
       const { text, refs } = splitBodyRefBlock(pr.body, "native");
       edit.openEdit({ title: pr.title, body: text });
       resetLinkedIssues(refs);
     } else {
       edit.openEdit({ title: pr.title, body: pr.body });
+      resetLinkedIssues([]);
     }
+  }
+
+  /** A Merge menu item: opens the dialog. Reopening the same strategy after a
+   *  failed edited merge keeps its rows and failure; any other open starts over. */
+  function openMergeDialog(strategy: MergeStrategy) {
+    if (!pr || runningMerge || preparing || activeUpdate) return;
+    const kept =
+      mergeFailure !== null &&
+      mergeFailure.session === mergeSession &&
+      mergeStrategy === strategy;
+    if (!kept) {
+      mergeDraft.reset();
+      setMergeFailure(null);
+      setMergeSession({});
+      setMergeStrategy(strategy);
+    }
+    setMergeOpen(true);
   }
 
   // Awaited, not per-call callbacks: this view's effects tear down when the
   // selection or the repo tab changes, and react-query drops per-call callbacks
-  // once the observer has no listeners. Here that would lose the record write —
-  // a landed merge still reading open, or a paused one with no `pendingMerge`
-  // to reach its resolver by.
-  async function doMerge(strategy: MergeStrategy) {
+  // once the observer has no listeners, which would lose the outcome's toast.
+  // Never throws: every exit reports its outcome, and every toast fires here.
+  async function doMerge(
+    strategy: MergeStrategy,
+    message: string,
+  ): Promise<LocalMergeResult> {
     // Any local merge in flight refuses another: they share the refs it advances.
-    if (!pr || runningMerge) return;
+    if (!pr || runningMerge || preparing || activeUpdate)
+      return { outcome: "refused" };
     if (promotionBlocksCheckout(repoPath)) {
       toast.info(PROMOTION_BLOCKS_CHECKOUT);
-      return;
+      return { outcome: "refused" };
     }
-    const message = pr.body.trim() ? `${pr.title}\n\n${pr.body}` : pr.title;
+    // The merge advances base without the network lock, so only a push of
+    // base itself holds it.
+    const current = status.data?.branch?.name ?? null;
+    if (refuseWhileBranchPushes(queryClient, repoPath, pr.base, current))
+      return { outcome: "refused" };
     try {
+      // The mutation writes the record, and aborts a refused merge's worktree,
+      // in the repository the merge ran in: the view can be showing another one
+      // by the time git answers.
       const outcome = await merge.mutateAsync({
+        id: pr.id,
         base: pr.base,
         head: pr.head,
         message,
         strategy,
       });
-      if (outcome.status === "merged") {
-        // The record write is awaited ahead of its toast: a store write can
-        // reject (a concurrent MCP writer, a locked store), and a merge
-        // reported as landed while the record still reads open is the exact
-        // desync this view has no second chance to repair.
-        await update.mutateAsync({
-          id: pr.id,
-          mutate: (cur) => ({
-            ...cur,
-            status: "merged",
-            mergedAt: new Date().toISOString(),
-          }),
-        });
-        toast.success(`${MERGED_VERB[strategy]} ${pr.head} into ${pr.base}`);
-        return;
+      if (
+        (outcome.status === "merged" || outcome.status === "already-merged") &&
+        outcome.refused === null
+      ) {
+        const landed = LANDED_COPY[outcome.status];
+        // Nothing is left to merge either way, so a failed record write is never
+        // reported as a failed merge, nor as a success.
+        if (outcome.recordFailure !== null) {
+          toastErrorWithNote(
+            outcome.recordFailure.error,
+            landed.unrecorded(pr.head, pr.base),
+          );
+          return { outcome: "merged-unrecorded" };
+        }
+        toast.success(landed.toast(strategy, pr.head, pr.base));
+        return { outcome: "merged" };
       }
       // Conflicts: the merge is paused in an isolated worktree (the user's
-      // branch and working tree are untouched). Record it on the PR so this
-      // view swaps to the in-place ResolveConflictsView, where the conflict
-      // editor is pointed at that worktree — awaited because a lost write
-      // strands that worktree with nothing left pointing at it.
-      if (!outcome.worktreePath || !outcome.worktreeId) {
-        toastError(
-          new Error("Merge paused on conflicts but returned no worktree"),
-        );
-        return;
+      // branch and working tree are untouched), and the mutation recorded it on
+      // the PR, so this view swaps to the in-place ResolveConflictsView. A record
+      // that closed, gained another window's paused merge, or gained an update
+      // meanwhile was kept as it is, and only this merge's worktree is discarded:
+      // the resolutions exclude each other.
+      if (outcome.refused !== null) {
+        const copy = MERGE_REFUSED[outcome.refused];
+        const { discard } = outcome;
+        if ("error" in discard) {
+          toastErrorWithNote(discard.error, copy.abortFailed);
+          return { outcome: "failed", text: copy.abortFailed };
+        }
+        // The just-minted worktree is registered, so a removal always closes its
+        // entry: only whether the worktree went decides the words.
+        const text = discard.aborted.removed ? copy.message : copy.abortFailed;
+        toastError(new Error(text));
+        return { outcome: "failed", text };
       }
-      await update.mutateAsync({
-        id: pr.id,
-        mutate: (cur) => ({
-          ...cur,
-          pendingMerge: {
-            base: pr.base,
-            head: pr.head,
-            strategy: strategy as "merge" | "squash" | "rebase",
-            message,
-            worktreePath: outcome.worktreePath as string,
-            worktreeId: outcome.worktreeId as string,
-            opId: outcome.opId,
-            startedAt: new Date().toISOString(),
-          },
-        }),
-      });
       toast.warning("Merge has conflicts — resolve them to finish");
+      return { outcome: "paused" };
     } catch (e) {
       toastError(e);
+      return { outcome: "failed", text: presentError(e).summary };
     }
   }
 
-  /** The "Update branch" button's action. Awaited because the dirty-tree refusal
-   *  reaches the stash-and-reapply prompt only through this rejection; dropping
-   *  it on teardown would withdraw the offer entirely. */
+  /** The strip's "Update branch" action, also the palette's. Awaited because the
+   *  dirty-tree refusal reaches the stash-and-reapply prompt only through this
+   *  rejection; dropping it on teardown would withdraw the offer entirely. */
   async function doUpdateBranch() {
-    if (!pr || runningUpdate) return;
+    if (!pr || !canUpdateBranch) return;
     if (promotionBlocksCheckout(repoPath)) {
       toast.info(PROMOTION_BLOCKS_CHECKOUT);
       return;
     }
+    // An in-place update (head is the current branch) also queues on the
+    // network lock behind any push of this checkout, as BranchSwitcher's does.
+    // An unread status may be on the head, so it holds too; a detached HEAD
+    // updates off that lock.
+    const current = status.data?.branch?.name ?? null;
+    const mayBeInPlace = status.data === undefined || pr.head === current;
+    if (
+      refuseWhileBranchPushes(queryClient, repoPath, pr.head, current) ||
+      (mayBeInPlace && refuseWhilePushRuns(queryClient, repoPath))
+    ) {
+      return;
+    }
+    const mine = { repo: repoPath, id: pr.id };
+    const moved = { repo: repoPath, base: pr.base, head: pr.head };
+    setUpdateSettlingFor(mine);
     try {
-      await updateBranchFrom.mutateAsync({ branch: pr.head, base: pr.base });
-      toast.success(`Updated ${pr.head} from ${pr.base}`);
+      const outcome = await updateBranchFrom.mutateAsync({
+        branch: pr.head,
+        base: pr.base,
+      });
+      toast.success(
+        outcome.outcome === "up-to-date"
+          ? `${pr.head} is already up to date with ${pr.base}`
+          : `Updated ${pr.head} from ${pr.base}`,
+      );
+      await refetchStripReads(moved);
     } catch (e) {
       // Only an in-place update (head IS the current branch) can be refused
       // over uncommitted changes — the throwaway worktree path is always
@@ -609,115 +1191,198 @@ export function LocalPrView({
           run: { op: "merge", ref: pr.base },
         })
       ) {
+        setRecoveringFor({ ...moved, id: mine.id, ran: false });
         return;
       }
+      toastError(e);
+    } finally {
+      setUpdateSettlingFor((cur) => (cur === mine ? null : cur));
+    }
+  }
+
+  /** Re-reads the strip's prediction and comparison for the PR a write moved, by
+   *  that PR's keys: the view's observers follow a PR or repo switch, and an
+   *  inactive query is only marked stale by the write's invalidation. Joins a
+   *  refetch already running rather than cancelling it; a failed read resolves too
+   *  and shows as failed. */
+  function refetchStripReads(moved: {
+    repo: string;
+    base: string;
+    head: string;
+  }) {
+    return Promise.all([
+      queryClient.refetchQueries(
+        {
+          queryKey: conflictPreviewQueryKey(moved.repo, moved.base, moved.head),
+          exact: true,
+          type: "all",
+        },
+        { cancelRefetch: false },
+      ),
+      queryClient.refetchQueries(
+        {
+          queryKey: repoKeys.compare(moved.repo, moved.base, moved.head),
+          exact: true,
+          type: "all",
+        },
+        { cancelRefetch: false },
+      ),
+    ]);
+  }
+
+  /** Holds the strip as `updating` from the moment a resolve moved this head until
+   *  its reads answer for the new tip. */
+  function settleMovedHead(target: {
+    repo: string;
+    id: string;
+    base: string;
+    head: string;
+  }) {
+    const mine = { repo: target.repo, id: target.id };
+    setResolveSettlingFor(mine);
+    void refetchStripReads(target).finally(() =>
+      setResolveSettlingFor((cur) => (cur === mine ? null : cur)),
+    );
+  }
+
+  /** Resolve conflicts, from the strip or the palette. The record write and the
+   *  list re-read run inside the mutation; the editor opens only for the PR and repo
+   *  it started on, and only when the user did nothing else meanwhile. */
+  async function doStartResolve() {
+    if (!pr || !canStartResolve) return;
+    if (promotionBlocksCheckout(repoPath)) {
+      toast.info(PROMOTION_BLOCKS_CHECKOUT);
+      return;
+    }
+    useUiStore.getState().noteUserInteraction();
+    const started = { repo: repoPath, id: pr.id, base: pr.base, head: pr.head };
+    const epoch = useUiStore.getState().interactionEpoch;
+    const slot = { repo: started.repo, id: started.id };
+    setStartingFor(slot);
+    try {
+      const result = await startUpdate.mutateAsync({
+        id: started.id,
+        base: started.base,
+        head: started.head,
+      });
+      const away = landedIn(started.repo).away;
+      if (result.status === "updated") {
+        settleMovedHead(started);
+        toast.success(
+          updatedToast(
+            started.head,
+            started.base,
+            result.approvalCleared,
+            away,
+          ),
+        );
+        if (result.recordError)
+          toastError(
+            new Error(
+              `Updated ${started.head} from ${started.base}, but couldn't update the pull request record: ${result.recordError}`,
+            ),
+          );
+        return;
+      }
+      toast.warning(updateConflictsToast(started.head, started.base, away));
+      if (useUiStore.getState().interactionEpoch === epoch)
+        setUpdateEditor((cur) =>
+          cur?.repo === started.repo && cur.id === started.id
+            ? { ...cur, open: result.worktreeId }
+            : cur,
+        );
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setStartingFor((cur) => (cur === slot ? null : cur));
+    }
+  }
+
+  /** Continue resolving: reopens the editor over the unfinished update. */
+  function openUpdateEditor() {
+    if (!pr || !activeUpdate) return;
+    useUiStore.getState().noteUserInteraction();
+    setUpdateEditor({
+      repo: repoPath,
+      id: pr.id,
+      open: activeUpdate.worktreeId,
+    });
+  }
+
+  /** Back to PR: leaves the editor; the update and its worktree stay. */
+  function closeUpdateEditor() {
+    useUiStore.getState().noteUserInteraction();
+    setUpdateEditor((cur) => (cur ? { ...cur, open: null } : cur));
+  }
+
+  /** The strip's Discard, confirmed. The confirm is repo-scoped: a repository
+   *  switch while it is open answers no. */
+  async function doDiscardUpdate() {
+    if (!pr || !activeUpdate) return;
+    const target = {
+      ...activeUpdate,
+      repo: repoPath,
+      id: pr.id,
+      head: pr.head,
+    };
+    const moved = { repo: repoPath, id: pr.id, base: pr.base, head: pr.head };
+    if (!(await useConfirm.getState().ask(DISCARD_UPDATE_CONFIRM))) return;
+    useConflictResolve.getState().retire(target.worktreePath);
+    try {
+      const result = await discardUpdate.mutateAsync({
+        id: target.id,
+        head: target.head,
+        worktreePath: target.worktreePath,
+        worktreeId: target.worktreeId,
+        opId: target.opId,
+        journalRepo: target.journalRepo,
+      });
+      if (result.status === "updated") settleMovedHead(moved);
+      toast.success(
+        discardSettledToast(
+          result,
+          target.head,
+          target.base,
+          landedIn(target.repo).away,
+        ),
+      );
+    } catch (e) {
       toastError(e);
     }
   }
 
-  // A calm status block above the Merge button: up to three INDEPENDENT lines —
-  // the in-memory conflict prediction, the promotion note that stands in for the
-  // Update branch button this shape hides, and (when merging is currently
-  // blocked) the visible reason it's disabled. The reason is shown here because a
-  // disabled <Button>'s `title` never surfaces a tooltip (the repo's
-  // explain-disabled-actions gotcha).
-  function renderMergeStatus() {
-    if (!pr) return null;
-    const p = conflictPreview.data;
-    const blocked = !canMerge || dirtyBlocks;
-
-    // Prediction line — nothing for up-to-date / fast-forward / unknown.
-    let prediction: ReactNode = null;
-    if (p?.status === "conflict") {
-      const files = p.conflicts;
-      const shown = files.slice(0, 3);
-      const list =
-        files.length <= 3
-          ? shown.join(", ")
-          : `${shown.join(", ")} and ${files.length - 3} more`;
-      prediction = (
-        <>
-          <div className="flex items-start gap-1.5 text-warning">
-            <WarningIcon className="mt-px size-3.5 shrink-0" />
-            <span className="min-w-0">
-              This merge will conflict in{" "}
-              <span className="font-mono">{list}</span>
-            </span>
-          </div>
-          <div className="pl-5 text-muted-foreground">
-            You'll resolve the conflicts in an editor — your working tree stays
-            untouched.
-          </div>
-        </>
-      );
-    } else if (p?.status === "clean") {
-      prediction = (
-        <div className="flex items-center gap-1.5 text-muted-foreground">
-          <CheckIcon className="size-3.5 shrink-0" />
-          Merges cleanly
-        </div>
-      );
-    }
-
-    // Blocked-reason line — independent of the prediction.
-    const reason = blocked ? (
-      <div className="flex items-center gap-1.5 text-muted-foreground">
-        <InfoIcon className="size-3.5 shrink-0" />
-        {!canMerge
-          ? "Approve this PR to merge"
-          : "Commit or stash your changes to merge into the current branch"}
-      </div>
-    ) : null;
-
-    // Names the direction the work travels, in place of the Update branch button
-    // this arm hides. The count is true and stays visible; only the implied
-    // catch-up goes away. The gap does NOT close on merge — merging the head into
-    // the base ADDS a commit the head lacks — so the copy says it needs no closing.
-    const promotion =
-      promotionKind !== null && behind.length > 0 ? (
-        <div className="flex items-start gap-1.5 text-muted-foreground">
-          <InfoIcon className="mt-px size-3.5 shrink-0" />
-          <span className="min-w-0">
-            <span className="font-mono">{pr.base}</span> has {behind.length}{" "}
-            commit{behind.length === 1 ? "" : "s"}{" "}
-            <span className="font-mono">{pr.head}</span> doesn't.{" "}
-            <span className="font-mono">{pr.head}</span>
-            {PROMOTION_REASON[promotionKind]}, so this gap is expected and
-            doesn't need closing. Updating the branch would merge{" "}
-            <span className="font-mono">{pr.base}</span> back into{" "}
-            <span className="font-mono">{pr.head}</span>.
-          </span>
-        </div>
-      ) : null;
-
-    if (!prediction && !reason && !promotion) return null;
-    return (
-      <div className="space-y-1 border-t px-3 py-1.5 text-xs">
-        {prediction}
-        {promotion}
-        {reason}
-      </div>
-    );
+  /** The strip's Retry: the comparison too when its read failed, so the behind
+   *  clause can return without waiting for an invalidation. */
+  function onRetry() {
+    void conflictPreview.refetch();
+    if (comparison.isError) void comparison.refetch();
   }
 
-  // A merge paused on conflicts takes over the whole PR view: the merge lives in
-  // an isolated worktree, and ResolveConflictsView drives its file list + editor +
-  // Finish/Abort in place of the PR's normal sections and footer actions.
-  if (pr.pendingMerge?.worktreePath) {
+  // Focus's landing on either side of an update takeover, named for where it is.
+  const viewSink = (
+    <span
+      ref={viewSinkRef}
+      tabIndex={-1}
+      role="group"
+      aria-label={updateTakeover ? "Conflict editor" : "Pull request"}
+      className="sr-only"
+    />
+  );
+
+  // A paused merge (into the base) or a paused update (base into head) takes over
+  // the whole PR view: the work lives in an isolated worktree, and
+  // ResolveConflictsView drives its file list, editor and Finish in place of the
+  // PR's sections, strip and footer actions. One header serves both.
+  if (takeover) {
     return (
       <div className="flex h-full flex-col">
+        {viewSink}
         <header className="space-y-2 border-b px-4 py-3">
-          {/* `flex-auto`, not `flex-1`: a basis-0 title never triggers the wrap,
-              so the badge would stay put and the title collapse instead. Growing
-              also replaces the spacer that used to right-align it. */}
-          <div className="flex flex-wrap items-start gap-2">
-            <h2 className="min-w-0 flex-auto text-sm font-medium break-words">
-              {pr.title}
-            </h2>
+          <DetailTitleRow heading={pr.title}>
             <Badge variant="secondary" className="capitalize">
               {pr.status}
             </Badge>
-          </div>
+          </DetailTitleRow>
           <JiraRefRow repoPath={repoPath} sources={jiraRefSources} />
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span className="font-mono">{pr.head}</span>
@@ -729,7 +1394,16 @@ export function LocalPrView({
             </span>
           </div>
         </header>
-        <ResolveConflictsView repoPath={repoPath} pr={pr} />
+        <ResolveConflictsView
+          repoPath={repoPath}
+          pr={pr}
+          mode={mergeTakeover ? "merge" : "update"}
+          finishHeldReason={
+            !mergeTakeover && headDirty ? RESOLVE_DIRTY_HEAD : undefined
+          }
+          onBack={mergeTakeover ? undefined : closeUpdateEditor}
+          onHeadMoved={settleMovedHead}
+        />
       </div>
     );
   }
@@ -740,38 +1414,114 @@ export function LocalPrView({
   // A local merge advances refs every local PR shares (and touches the working tree
   // when its base is the current branch), so any running local merge holds this
   // PR's Merge too — only the wording is scoped, naming that merge.
-  const mergeBlocked = !canMerge || runningMerge !== undefined || dirtyBlocks;
+  // `canMerge` reads the stored record, so an approval change still saving holds
+  // Merge too: a withdrawal in flight must not leave the PR mergeable.
+  const mergeBlocked =
+    !canMerge ||
+    runningMerge !== undefined ||
+    dirtyBlocks ||
+    approveHeld ||
+    preparing ||
+    activeUpdate !== undefined;
+  // The menu items gate the method only at the pick; a rule that lands or changes
+  // while the dialog is open must still hold its confirm. The local menu never
+  // offers "fast_forward", which no branch rule names.
+  const methodBlocked =
+    mergeStrategy !== "fast_forward" &&
+    !isMergeMethodAllowed(rulesConfig, pr.base, mergeStrategy);
   // This same string doubles as the hover title while nothing blocks. The
   // active merge outranks `dirtyBlocks`: a merge already in flight can't be
   // unblocked by committing or stashing, so a dirty tree that shows up mid-merge
   // must not override "Merging…" with a remedy that doesn't apply.
+  // A resolve preparing or unfinished outranks approval: approving wouldn't unblock it.
+  // A merge in flight outranks approval too, which can't stop it. An approval change
+  // still saving outranks the stored record's verdict on it.
   const mergeReason = (() => {
     switch (true) {
-      case !canMerge:
-        return "Approve the PR before merging";
+      case preparing:
+        return UPDATE_PREPARING_REASON;
+      case activeUpdate !== undefined:
+        return UPDATE_UNFINISHED_REASON;
       case runningMerge?.head === pr.head && runningMerge.base === pr.base:
         return "Merging…";
       case runningMerge?.head != null && runningMerge.base != null:
         return `Merging ${runningMerge.head} into ${runningMerge.base}…`;
       case runningMerge !== undefined:
         return "Merging…";
+      case approveHeld:
+        return "Saving…";
+      case !canMerge:
+        return MERGE_NEEDS_APPROVAL;
       case dirtyBlocks:
-        return "Commit or stash your changes before merging into the current branch";
+        return MERGE_DIRTY_TREE;
       default:
         return `Merge ${pr.head} into ${pr.base}`;
     }
   })();
 
+  /** The merge dialog's confirm. Every hold the dialog shows is re-checked here, at
+   *  the press, and a failure is kept only for the session that started it. */
+  async function confirmLocalMerge() {
+    if (!pr || !mergeOpen) return;
+    if (ownsSlot(mergeRunFor)) return;
+    if (mergeBlocked) return;
+    if (methodBlocked) return;
+    if (mergeMessageHold(mergeDraft.rows, mergeDraft.plan) !== null) return;
+    const { squashMessage, mergeMessage } = mergeMessagesToSend(
+      mergeDraft.rows,
+      mergeDraft.plan,
+    );
+    const custom = squashMessage ?? mergeMessage;
+    const edited = custom !== undefined;
+    const session = mergeSession;
+    setMergeFailure(null);
+    // An untouched message is the one local merges have always written.
+    let text = pr.body.trim() ? `${pr.title}\n\n${pr.body}` : pr.title;
+    if (custom !== undefined) text = mergeMessageText(custom);
+    const mine = { repo: repoPath, id: pr.id };
+    setMergeRunFor(mine);
+    let result: LocalMergeResult;
+    try {
+      result = await doMerge(mergeStrategy, text);
+    } finally {
+      setMergeRunFor((cur) => (cur === mine ? null : cur));
+    }
+    const live = session !== null && session === mergeSessionRef.current;
+    switch (result.outcome) {
+      case "refused":
+        // Nothing was attempted: the user retries from where they are.
+        return;
+      case "failed":
+        if (edited) {
+          if (live) setMergeFailure({ session, text: result.text });
+          return;
+        }
+        if (live) setMergeOpen(false);
+        return;
+      default:
+        if (live) setMergeOpen(false);
+    }
+  }
+
+  // Close and Publish both end the open PR, so an update preparing or unfinished
+  // holds them; its Discard sits in the strip above.
+  const resolveBlocksClose = preparing || activeUpdate !== undefined;
+  const closeReason = (() => {
+    switch (true) {
+      case statusHeld:
+        return "Saving…";
+      case preparing:
+        return UPDATE_PREPARING_REASON;
+      default:
+        return UPDATE_UNFINISHED_REASON;
+    }
+  })();
+
   return (
     <div className="flex h-full flex-col">
+      {viewSink}
       <header className="space-y-2 border-b px-4 py-3">
-        {/* `flex-auto`, not `flex-1`: a basis-0 title never triggers the wrap, so
-            the actions would stay put and the title collapse instead. Growing also
-            replaces the spacer that used to right-align them. */}
-        <div className="flex flex-wrap items-start gap-2">
-          <h2 className="min-w-0 flex-auto text-sm font-medium break-words">
-            {pr.title}
-          </h2>
+        <DetailTitleRow heading={pr.title}>
           {pr.status === "open" && (
             <Button
               variant="outline"
@@ -793,7 +1543,7 @@ export function LocalPrView({
             <Badge variant="secondary">approved</Badge>
           )}
           {pr.archived && <Badge variant="secondary">archived</Badge>}
-        </div>
+        </DetailTitleRow>
         <JiraRefRow repoPath={repoPath} sources={jiraRefSources} />
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <span className="font-mono">{pr.head}</span>
@@ -893,6 +1643,28 @@ export function LocalPrView({
           ))}
         </div>
       </header>
+
+      <LocalPrMergeStrip
+        arm={strip.arm}
+        base={pr.base}
+        head={pr.head}
+        promotionKind={promotionKind}
+        behindBy={behindBy ?? 0}
+        conflictFiles={
+          conflictPreview.data?.status === "conflict"
+            ? conflictPreview.data.conflicts
+            : []
+        }
+        approved={pr.approved}
+        offerUpdate={strip.offerUpdate}
+        offerResolve={strip.offerResolve}
+        updateHeldReason={updateHeldReason}
+        promotionSettlingReason={promotionSettlingReason}
+        onUpdateBranch={() => void doUpdateBranch()}
+        onRetry={onRetry}
+        retryBusy={conflictPreview.isFetching}
+        resolve={resolveSlot}
+      />
 
       {aiEnabled && section === "review" && (
         <PrReviewPanel
@@ -1018,16 +1790,19 @@ export function LocalPrView({
 
                 // Commits from `ahead` — carried as bare markers; adjacent runs
                 // coalesce into a single "pushed N commits" row after sorting.
-                for (const c of ahead) {
+                // Ordered and shown by committer date (a rewrite restamps it), and
+                // pushed oldest-first from a copy: commits replayed in one rewrite
+                // share a committer second, and the stable sort keeps their order.
+                for (const c of [...ahead].reverse()) {
                   entries.push({
-                    date: c.date,
+                    date: c.committerDate,
                     sortKey: 1,
                     commit: {
                       id: c.hash,
                       subject: c.subject,
                       shortSha: c.hash.slice(0, 7),
                       author: c.author,
-                      date: c.date,
+                      date: c.committerDate,
                     },
                   });
                 }
@@ -1115,15 +1890,11 @@ export function LocalPrView({
             mentions={mentions}
             actions={
               pr.status === "open" && (
-                <Button
-                  variant={pr.approved ? "secondary" : "outline"}
-                  size="sm"
-                  aria-pressed={pr.approved}
-                  onClick={toggleApprove}
-                >
-                  <CheckCircleIcon data-icon="inline-start" />
-                  {pr.approved ? "Approved" : "Approve"}
-                </Button>
+                <ApproveToggle
+                  approved={pr.approved}
+                  held={approveHeld}
+                  onToggle={() => void toggleApprove()}
+                />
               )
             }
           />
@@ -1147,7 +1918,11 @@ export function LocalPrView({
             {/* Local commits exist in the repo, so the full commit detail (with
                 its actions menu — checkout/revert/cherry-pick/amend) applies. */}
             <div className="min-h-0 flex-1">
-              <CommitDetailView repoPath={repoPath} hash={selectedCommitHash} />
+              <CommitDetailView
+                repoPath={repoPath}
+                hash={selectedCommitHash}
+                filterSurface="local-pr-commits"
+              />
             </div>
           </div>
         ) : (
@@ -1171,11 +1946,10 @@ export function LocalPrView({
             repoPath={repoPath}
             base={pr.base}
             compare={pr.head}
+            filterSurface="local-pr-files"
           />
         </div>
       )}
-
-      {pr.status === "open" && renderMergeStatus()}
 
       <div
         ref={actionBarRef}
@@ -1183,10 +1957,23 @@ export function LocalPrView({
       >
         {pr.status === "open" && (
           <>
+            {/* Its own full-width line above the buttons: the reason is too long
+                for the button row at narrow widths, and the docked footer grows
+                upward, so Approve and Merge stay under the pointer. */}
+            {mergeReason === MERGE_DIRTY_TREE && (
+              <p className="flex basis-full items-start justify-end gap-1.5 text-xs text-muted-foreground">
+                <InfoIcon aria-hidden className="mt-px size-3.5 shrink-0" />
+                <span className="min-w-0">{MERGE_DIRTY_TREE}</span>
+              </p>
+            )}
             {forgeFeatureReady(ghStatus.data, "mrCreate") && (
-              <Button
+              <DisabledReasonButton
                 variant="outline"
                 size="sm"
+                disabled={resolveBlocksClose}
+                reason={
+                  preparing ? UPDATE_PREPARING_REASON : UPDATE_UNFINISHED_REASON
+                }
                 onClick={() => setPromoteOpen(true)}
                 title={`Push the branch and open this ${promoteNoun} on ${promoteLabel}`}
               >
@@ -1197,15 +1984,15 @@ export function LocalPrView({
                   <ProviderIcon provider={provider ?? "github"} />
                 </span>
                 Publish to {promoteLabel}
-              </Button>
+              </DisabledReasonButton>
             )}
             {/* The label swaps while a note rides along: the action changed
                 meaning, and only the label reaches a viewer before the click. */}
             <DisabledReasonButton
               variant="outline"
               size="sm"
-              disabled={statusHeld}
-              reason="Saving…"
+              disabled={statusHeld || resolveBlocksClose}
+              reason={closeReason}
               onClick={() => void setStatus("closed")}
               title={
                 draftRidesStateChange
@@ -1215,97 +2002,57 @@ export function LocalPrView({
             >
               {draftRidesStateChange ? "Close with comment" : "Close"}
             </DisabledReasonButton>
-            <span className="flex-1" />
-            {/* GitHub-style "Update branch": only when head has fallen behind
-                base. Merges base into head (in a throwaway worktree, so it
-                doesn't touch your working tree unless head IS your current
-                branch) so the branch catches up; the repo-scoped invalidation
-                then refreshes the comparison (behind → 0, this button hides)
-                and the conflict preview. */}
-            {behind.length > 0 && !promotionLike && (
-              <DisabledReasonButton
-                variant="outline"
-                size="sm"
-                // `promotionLike` reads false until BOTH its inputs land — the
-                // default branch and the repo's promotion-branch rules — so the
-                // button holds rather than deciding early. PENDING only (neither
-                // query is ever disabled): a FAILED read falls open to the ordinary
-                // button instead of disabling forever behind a stale "checking…".
-                disabled={
-                  runningUpdate !== undefined ||
-                  recovery.pending ||
-                  defaultBranch.isPending ||
-                  rulesSettling
-                }
-                reason={(() => {
-                  switch (true) {
-                    case runningUpdate?.head === pr.head &&
-                      runningUpdate.base === pr.base:
-                      return "Updating this branch…";
-                    case runningUpdate?.head != null &&
-                      runningUpdate.base != null:
-                      return `Updating ${runningUpdate.head} from ${runningUpdate.base}…`;
-                    case runningUpdate !== undefined:
-                      return "Updating a branch…";
-                    case recovery.pending:
-                      return "Another git operation is running.";
-                    case defaultBranch.isPending:
-                      return "Checking which branch is the default…";
-                    case rulesSettling:
-                      return "Checking this repository's promotion branches…";
-                    default:
-                      return undefined;
+            {/* One right-aligned group, so at a narrow pane Approve and Merge wrap
+                together and stay under the reason line. */}
+            <div className="ml-auto flex shrink-0 items-center gap-2">
+              <ApproveToggle
+                approved={pr.approved}
+                held={approveHeld}
+                onToggle={() => void toggleApprove()}
+              />
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <DisabledReasonButton
+                      size="sm"
+                      disabled={mergeBlocked}
+                      reason={mergeReason}
+                      title={mergeReason}
+                    />
                   }
-                })()}
-                title={`Merge ${pr.base} into ${pr.head} to catch it up`}
-                onClick={() => void doUpdateBranch()}
-              >
-                <ArrowClockwiseIcon data-icon="inline-start" />
-                Update branch
-              </DisabledReasonButton>
-            )}
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <DisabledReasonButton
-                    size="sm"
-                    disabled={mergeBlocked}
-                    reason={mergeReason}
-                    title={mergeReason}
-                  />
-                }
-              >
-                <GitMergeIcon data-icon="inline-start" />
-                Merge
-                <CaretDownIcon data-icon="inline-end" />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-56">
-                <DropdownMenuItem
-                  disabled={
-                    !isMergeMethodAllowed(rulesConfig, pr.base, "merge")
-                  }
-                  onClick={() => void doMerge("merge")}
                 >
-                  Create a merge commit
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  disabled={
-                    !isMergeMethodAllowed(rulesConfig, pr.base, "squash")
-                  }
-                  onClick={() => void doMerge("squash")}
-                >
-                  Squash and merge
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  disabled={
-                    !isMergeMethodAllowed(rulesConfig, pr.base, "rebase")
-                  }
-                  onClick={() => void doMerge("rebase")}
-                >
-                  Rebase and merge
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+                  <GitMergeIcon data-icon="inline-start" />
+                  Merge
+                  <CaretDownIcon data-icon="inline-end" />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-56">
+                  <DropdownMenuItem
+                    disabled={
+                      !isMergeMethodAllowed(rulesConfig, pr.base, "merge")
+                    }
+                    onClick={() => openMergeDialog("merge")}
+                  >
+                    {MERGE_LABEL.merge}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={
+                      !isMergeMethodAllowed(rulesConfig, pr.base, "squash")
+                    }
+                    onClick={() => openMergeDialog("squash")}
+                  >
+                    {MERGE_LABEL.squash}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={
+                      !isMergeMethodAllowed(rulesConfig, pr.base, "rebase")
+                    }
+                    onClick={() => openMergeDialog("rebase")}
+                  >
+                    {MERGE_LABEL.rebase}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
           </>
         )}
         {pr.status === "closed" && (
@@ -1337,6 +2084,37 @@ export function LocalPrView({
         onOpenChange={setPromoteOpen}
       />
 
+      {/* `pending` is this dialog's own run; another PR's local merge is a hold,
+          named by `mergeReason`. */}
+      <MergePrDialog
+        open={mergeOpen}
+        onClose={() => setMergeOpen(false)}
+        target={{ kind: "local" }}
+        headRefName={pr.head}
+        baseRefName={pr.base}
+        strategyLabel={MERGE_LABEL[mergeStrategy]}
+        pending={ownsSlot(mergeRunFor)}
+        heldReason={(() => {
+          switch (true) {
+            case ownsSlot(mergeRunFor):
+              return undefined;
+            case mergeBlocked:
+              return mergeReason;
+            case methodBlocked:
+              return MERGE_METHOD_RULE_REASON;
+            default:
+              return undefined;
+          }
+        })()}
+        onConfirm={() => void confirmLocalMerge()}
+        draft={mergeDraft}
+        failure={
+          mergeFailure !== null && mergeFailure.session === mergeSession
+            ? mergeFailure.text
+            : undefined
+        }
+      />
+
       <EditTitleBodyDialog
         form={edit.form}
         open={edit.open}
@@ -1363,6 +2141,7 @@ export function LocalPrView({
               onRemove={removeIssue}
               onPick={pickIssue}
               disabled={prGen.generating}
+              appliedOn="save"
             />
           ) : undefined
         }

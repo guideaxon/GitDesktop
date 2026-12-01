@@ -21,7 +21,8 @@ export interface BranchHead {
   /** A bare `git push` would be refused because the branch upstream has a
    *  different name (push.default unset/simple, pushed to the upstream's own
    *  remote, no push refspec). When true, `upstreamRemote` and `upstreamBranch`
-   *  are both set. */
+   *  are both set. False on a mirror push remote, where Rust refuses every push
+   *  (`pushRemoteIsMirror`) before git runs. */
   pushNameMismatch: boolean;
   /** Whether `upstreamBranch` is its remote's default branch; probed only while
    *  `pushNameMismatch`, null = unknown. */
@@ -29,8 +30,8 @@ export interface BranchHead {
   /** The remote a BARE push lands on: `%(push…)` read with the push config
    *  where that changes the answer (matching, triangular `simple`), so a git
    *  without the atoms may still carry a config-derived destination. null when
-   *  unresolvable (a push remote with its own push refspecs or
-   *  `remote.<r>.mirror` set among them: git's bare push runs as configured) or
+   *  unresolvable (a push remote with its own push refspecs, where git's bare
+   *  push runs as configured, or a mirror, where every app push is refused) or
    *  there is no upstream. A destination that is the branch's own same-named
    *  live upstream reads no config, so it stays set even on a mirror remote.
    *  Set together with `pushBranch`. */
@@ -59,13 +60,34 @@ export interface Branch {
    *  pushed-ness decisions. */
   upstreamGone: boolean;
   /** The remote of the branch's upstream (git's `%(upstream:remotename)`), e.g.
-   *  `origin` — null when untracked. Authoritative source for which remote a push
-   *  targets; the UI must never re-derive it from the upstream string. */
+   *  `origin` — null when untracked. A named push goes to it only when no push
+   *  remote is configured (the rule: explicit remote, else `pushRemote`, else
+   *  `pushDefault`, else this while the upstream is live, else origin), so the
+   *  destination comes from {@link Branch.namedPushRemote}; never re-derive it
+   *  from the upstream string. */
   upstreamRemote: string | null;
   /** The upstream's ref on its remote (`%(upstream:remoteref)`, e.g.
    *  `refs/heads/main`); null when untracked. Cross-name decisions read this,
    *  never the short `upstream` string (remote names may contain `/`). */
   upstreamRemoteRef: string | null;
+  /** Marked Keep local (`branch.<name>.gitdesktopLocalOnly`, as the Rust push
+   *  guard reads it): GitDesktop and its MCP server refuse to push or publish it. */
+  keepLocal: boolean;
+  /** The live upstream is its remote's default branch; false for no, unknown,
+   *  gone, a local `.` upstream, or none. */
+  upstreamIsRemoteDefault: boolean;
+  /** Where a push of this branch naming no remote lands, as the backend's own
+   *  push routing resolves it: both names set together, or both null/absent
+   *  (unknown: an older backend or a failed routing read). */
+  namedPushRemote?: string | null;
+  namedPushBranch?: string | null;
+  /** The backend would refuse that push for a routing reason (an unusable push
+   *  remote, a mirror, a session destination). Absent = unknown. */
+  namedPushRefused?: boolean;
+  /** The branch was renamed from the differently named branch it still tracks
+   *  on its upstream remote (read from its reflog). Absent reads false. Its one
+   *  reader is the switcher's PR chip; Create PR takes the backend's refusal. */
+  renamedFromUpstream?: boolean;
 }
 
 /** A branch that exists on a remote but not locally — offered in the switcher so
@@ -77,6 +99,10 @@ export interface RemoteBranch {
   remote: string;
   /** ISO-8601 committer date of the branch tip (for recency sorting). */
   lastCommitDate: string;
+  /** The tracking ref's commit id as this list read it; a Delete leases on it.
+   *  The backend refuses a Delete whose tip is absent or empty: nothing is
+   *  deleted without a tip to lease on. */
+  tip?: string;
 }
 
 /**

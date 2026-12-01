@@ -13,6 +13,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -20,6 +21,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { DetailTitleRow } from "@/components/detail-title-row";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
 import { Markdown } from "@/components/markdown/markdown";
@@ -60,10 +62,12 @@ import {
   refreshFailed,
   resolveDetailPane,
 } from "@/features/conversations/remote-section-state";
+import { useEditorCloseLanding } from "@/features/conversations/Thread";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import { JiraIssueSidebar } from "@/features/issues/JiraIssueSidebar";
 import { ISSUE_SWITCH_LOADING_REASON } from "@/features/issues/RemoteIssueViewParts";
+import { clipTitleFromText } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
 import { type PendingRepoWrite, pendingWriteMatching } from "@/lib/git/queries";
 import type { ForgeUserRef } from "@/lib/git/types";
@@ -420,7 +424,9 @@ export function JiraAssigneePicker({
             ) : (
               <ComboboxItem key={item.id} value={item}>
                 <ForgeUserAvatar user={item} ghHost={null} />
-                <span className="truncate">{item.label}</span>
+                <span className="truncate" onMouseEnter={clipTitleFromText}>
+                  {item.label}
+                </span>
               </ComboboxItem>
             )
           }
@@ -738,7 +744,7 @@ export function JiraLabelsPopover({
                     Add “{trimmed}”
                   </button>
                 )}
-                <div className="mt-1 max-h-56 overflow-y-auto">
+                <div className="mt-1 max-h-56 overflow-y-auto pb-2">
                   {/* A failure's retry row sits under the options instead. */}
                   {options.length === 0 && !canCreate && !labelsFailed && (
                     <p className="px-1 py-1 text-xs text-muted-foreground">
@@ -831,7 +837,7 @@ export function JiraLabelsPopover({
  * permission is granted. Editing state is LOCAL, so a background refetch never
  * wipes an open draft.
  */
-function JiraCommentItem({
+export function JiraCommentItem({
   repoPath,
   link,
   issueKey,
@@ -886,6 +892,11 @@ function JiraCommentItem({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const landing = useEditorCloseLanding(editing);
+  function closeEditor() {
+    landing.arm();
+    setEditing(false);
+  }
 
   // Own-scoped perms apply to the viewer's own comment; ALL-scoped perms (project
   // admins) apply to anyone's — so the affordance shows for others' comments too.
@@ -895,6 +906,7 @@ function JiraCommentItem({
   // link-pending window — and while the caller's issue is stale — the menu is
   // simply absent; the comment still renders.
   const showMenu = link !== null && !stale && (canEdit || canDelete);
+  const authorId = useId();
   const edited =
     comment.updatedAt != null && comment.updatedAt !== comment.createdAt;
 
@@ -903,18 +915,19 @@ function JiraCommentItem({
     setEditing(true);
   }
 
-  async function saveEdit() {
+  async function saveEdit(): Promise<boolean> {
     const body = draft.trim();
     // An editor opened before the switch would pair this comment's id with the
     // newly selected `issueKey`, which Jira routes as a 404.
-    if (stale || editHold) return;
+    if (stale || editHold) return false;
     try {
       await edit.mutateAsync({ issueKey, commentId: comment.id, bodyMd: body });
     } catch (e) {
       toastError(e);
-      return;
+      return false;
     }
-    setEditing(false);
+    closeEditor();
+    return true;
   }
 
   async function doDelete() {
@@ -933,12 +946,24 @@ function JiraCommentItem({
   }
 
   return (
-    <div className="space-y-1">
+    // While no menu shows (stale, link pending, permissions withdrawn) an
+    // editor closing has nothing to return to and lands here: out of the Tab
+    // order (a pointer press can still focus it, so only then), named by its
+    // author and ringed when focus-visible.
+    <div
+      ref={landing.rootRef}
+      {...(!showMenu && {
+        tabIndex: -1,
+        role: "group",
+        "aria-labelledby": authorId,
+      })}
+      className="space-y-1 rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    >
       <p className="flex items-center gap-2 text-xs">
         {comment.author && (
           <ForgeUserAvatar user={comment.author} ghHost={null} />
         )}
-        <span className="font-medium">
+        <span id={authorId} className="font-medium">
           {comment.author?.label ?? "unknown"}
         </span>
         <span className="text-muted-foreground">
@@ -952,6 +977,7 @@ function JiraCommentItem({
             <span className="flex-1" />
             <DropdownMenu>
               <DropdownMenuTrigger
+                ref={landing.triggerRef}
                 render={
                   <Button
                     variant="ghost"
@@ -985,8 +1011,8 @@ function JiraCommentItem({
           ariaLabel="Edit comment"
           value={draft}
           onChange={setDraft}
-          onSubmit={() => void saveEdit()}
-          onCancel={() => setEditing(false)}
+          onSubmit={saveEdit}
+          onCancel={closeEditor}
           canSubmit={
             draft.trim().length > 0 &&
             draft.trim() !== comment.bodyMd.trim() &&
@@ -1927,25 +1953,20 @@ export function JiraIssueView({
         className="shrink-0 border-b px-4 py-1.5"
       />
       <header className="space-y-2 border-b px-4 py-3">
-        {/* `flex-auto`, not `flex-1`: a basis-0 title never triggers the wrap, so
-            the actions would stay put and the title collapse instead. Growing also
-            replaces the spacer that used to right-align them. */}
-        <div className="flex flex-wrap items-start gap-2">
-          {/* The key is the PROP (always the issue you selected); the summary is
-              fetched, so it fades rather than disappearing — hiding it would
-              collapse the header's height mid-transition. */}
-          <h2
-            className={cn(
-              "min-w-0 flex-auto text-sm font-medium break-words",
-              PLACEHOLDER_FADE,
-              staleDim,
-            )}
-          >
-            <span className="font-mono font-normal text-muted-foreground">
-              {issueKey}
-            </span>{" "}
-            {issue.summary}
-          </h2>
+        <DetailTitleRow
+          // The key is the PROP (always the issue you selected); the summary
+          // is fetched, so it fades rather than disappearing — hiding it
+          // would collapse the header's height mid-transition.
+          headingClassName={cn(PLACEHOLDER_FADE, staleDim)}
+          heading={
+            <>
+              <span className="font-mono font-normal text-muted-foreground">
+                {issueKey}
+              </span>{" "}
+              {issue.summary}
+            </>
+          }
+        >
           {/* Absent while a placeholder is served: the verb comes from the
               LOADED issue's status, so a click during that window would fire the
               wrong transition against the issue you actually selected. */}
@@ -1986,7 +2007,7 @@ export function JiraIssueView({
             <ArrowSquareOutIcon data-icon="inline-start" />
             Jira
           </Button>
-        </div>
+        </DetailTitleRow>
         {/* Status stays in the header as a chip/dropdown next to the title
             (like the PR view's state pill); the rest of the metadata lives in
             the right-hand rail below. */}

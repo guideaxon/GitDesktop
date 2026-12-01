@@ -83,6 +83,9 @@ const IDENTITY_STORES: IdentityStore[] = [
   // The reserved "global-markers" key is not a repo key, and the walk below only
   // touches keys matching the old checkout path — so it is naturally untouched.
   { file: "automation-history.json", merge: "id-merge" },
+  // Its reader sorts and caps, so a merge that leaves the array unsorted or
+  // over the cap needs nothing here.
+  { file: "deleted-branches.json", merge: "id-merge" },
   { file: "pr-review-drafts.json", merge: "inner-key" },
   { file: "review-notes.json", merge: "inner-key" },
   { file: "automation-dismissals.json", merge: "inner-key" },
@@ -90,6 +93,7 @@ const IDENTITY_STORES: IdentityStore[] = [
   { file: "jira-links.json", merge: "keep-new" },
   { file: "repo-lens.json", merge: "keep-new" },
   { file: "conversation-filters.json", merge: "keep-new" },
+  { file: "last-checkout.json", merge: "keep-new" },
   { file: "branch-rules.json", merge: "keep-new" },
   {
     // The whole repo map lives under one store key, so the nested walk addresses
@@ -297,8 +301,10 @@ export async function migrateRepoData(
   newPath: string,
 ): Promise<void> {
   try {
-    // Even a fallback (raw-path) new key is fine to proceed with — the stores' own
-    // legacy folding will re-home it onto the true identity later.
+    // A fallback (raw-path) new key still proceeds. Stores that fold legacy keys
+    // re-home it onto the true identity later; deleted-branches reads a raw key
+    // beside its identity key and folds it on its next write. last-checkout does
+    // not fold: its record names the old folder, which no reader matches anyway.
     const newKey = await repoIdentity(newPath);
     for (const desc of IDENTITY_STORES) {
       try {

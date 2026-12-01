@@ -15,12 +15,13 @@
 //! per-repo lock (`run_git_mutating`) so concurrent MCP calls don't fight over
 //! `.git/index.lock`. User-supplied branch/rev/path strings go through
 //! [`ensure_not_flag`] before reaching git argv, and the branch-TARGETING tools —
-//! create_branch (name), checkout_branch, rename_branch (from AND to), push (branch),
+//! create_branch (name), checkout_branch, rename_branch (from AND to),
+//! push (with or without `branch`), force_push,
 //! delete_branch, delete_remote_branch — refuse `gd/session/*` in any letter case
-//! to protect Resume. Lowercase `gd/session/` names are hidden from every branch
-//! list; other casing shares real session branches' loose-ref folder on
-//! case-insensitive filesystems. merge_branch / rebase_branch only READ branch
-//! names, so they carry no such guard.
+//! to protect Resume (other casing shares real session branches' loose-ref folder on
+//! case-insensitive filesystems), and session names in any letter case are hidden
+//! from every branch list. merge_branch / rebase_branch only READ branch names, so
+//! they carry no such guard.
 //!
 //! The tools that move HEAD, a branch, or the stash list also take the promote gate
 //! (`git::promote_marker`), mirroring the set the GUI's `promotionBlocksCheckout`
@@ -45,6 +46,43 @@ use crate::git::remote::PushGuard;
 fn ensure_not_session_branch(name: &str) -> Result<(), McpError> {
     crate::git::branches::refuse_session_branch_name(name)
         .map_err(|e| McpError::invalid_params(e.to_string(), None))
+}
+
+/// Runs the shared publishing refusal on a caller-named branch before the core. A name
+/// failing `validate_ref_name` skips it: the core's own validation refuses that name.
+pub(super) async fn ensure_not_publishing_branch(repo: &str, name: &str) -> Result<(), McpError> {
+    if crate::git::branches::validate_ref_name(name).is_err() {
+        return Ok(());
+    }
+    crate::git::remote::refuse_publishing_branch(repo, name)
+        .await
+        .map_err(push_refusal_err)
+}
+
+/// [`ensure_not_publishing_branch`] on HEAD's branch; an unreadable HEAD refuses.
+async fn ensure_head_not_publishing_branch(repo: &str) -> Result<(), McpError> {
+    match crate::git::branches::current_branch_name(repo).await {
+        Ok(Some(b)) => crate::git::remote::refuse_publishing_branch(repo, &b)
+            .await
+            .map_err(push_refusal_err),
+        Ok(None) => Ok(()),
+        Err(e) => Err(app_err(e)),
+    }
+}
+
+/// One refusal, one error code: the typed push refusals read INVALID_PARAMS whether a
+/// pre-check or the core (its spawn-time recheck included) raised them.
+pub(super) fn push_refusal_err(e: AppError) -> McpError {
+    match e {
+        AppError::BranchKeptLocal { .. }
+        | AppError::PushRemoteIsMirror { .. }
+        | AppError::PushUpstreamIsLocal { .. }
+        | AppError::BranchIsAgentSession { .. }
+        | AppError::PushDestinationIsAgentSession { .. } => {
+            McpError::invalid_params(e.to_string(), None)
+        }
+        other => app_err(other),
+    }
 }
 
 /// Rewords a push refused for an upstream name mismatch with this tool's own remedy in
@@ -189,7 +227,9 @@ impl GitDesktopMcp {
 
 /// Emits a plain-text success result for the (many) core commands that return `()`.
 fn ok_text(msg: impl Into<String>) -> Result<CallToolResult, McpError> {
-    Ok(CallToolResult::success(vec![ContentBlock::text(msg.into())]))
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        msg.into(),
+    )]))
 }
 
 // ---- Parameter structs ----------------------------------------------------
@@ -272,22 +312,26 @@ struct UndoLastCommitArgs {
     expected_head: Option<String>,
 }
 
-/// An `expectedHead` in the form the core compares: a full commit id, lowercased. An
-/// abbreviated or malformed pin could only ever miss that compare, and the miss would
-/// report a moved HEAD that never moved. The length check doesn't know the repo's
-/// object format: an id of the other format's length still passes and reads as moved.
-fn full_commit_id(expected_head: Option<String>) -> Result<Option<String>, McpError> {
-    let Some(id) = expected_head else {
+/// A pin (`param` names it in the refusal) in the form the core compares: a full commit
+/// id, lowercased. An abbreviated or malformed pin could only ever miss that compare,
+/// and the miss would report a move that never happened. The length check doesn't know
+/// the repo's object format: an id of the other format's length still passes and reads
+/// as moved.
+fn full_commit_id(param: &str, pin: Option<String>) -> Result<Option<String>, McpError> {
+    let Some(id) = pin else {
         return Ok(None);
     };
-    if !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(McpError::invalid_params(
-            "expectedHead must be a full commit id (40 or 64 hex characters), as log and \
-             repo_status report it",
-            None,
-        ));
-    }
-    Ok(Some(id.to_ascii_lowercase()))
+    crate::git::branches::full_object_id(&id)
+        .map(Some)
+        .map_err(|_| {
+            McpError::invalid_params(
+                format!(
+                    "{param} must be a full commit id (40 or 64 hex characters), as log and \
+                     repo_status report it"
+                ),
+                None,
+            )
+        })
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -317,6 +361,16 @@ struct CreateBranchArgs {
 struct BranchNameArgs {
     /// The branch name.
     name: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct DeleteBranchArgs {
+    /// The branch name.
+    name: String,
+    /// Optional: delete only while the branch still points at this full commit id;
+    /// otherwise nothing is deleted. Omit to delete wherever the branch points.
+    #[serde(default, rename = "expectedTip", alias = "expected_tip")]
+    expected_tip: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -377,7 +431,9 @@ struct PullArgs {
 fn ensure_pull_decision(decision: &str) -> Result<(), McpError> {
     if decision != "keep" && decision != "drop" {
         return Err(McpError::invalid_params(
-            format!("unknown pull decision {decision:?}; the rebase guard takes \"keep\" or \"drop\""),
+            format!(
+                "unknown pull decision {decision:?}; the rebase guard takes \"keep\" or \"drop\""
+            ),
             None,
         ));
     }
@@ -733,7 +789,7 @@ impl GitDesktopMcp {
         self.ensure_git_write()?;
         // The core consults the pin only for an amend, so only an amend validates it.
         let expected_head = if args.amend {
-            full_commit_id(args.expected_head)?
+            full_commit_id("expectedHead", args.expected_head)?
         } else {
             None
         };
@@ -774,7 +830,8 @@ impl GitDesktopMcp {
                        so its branch ref is removed instead; with HEAD detached there, or at a \
                        shallow clone's boundary commit, it refuses: there is nothing to undo \
                        onto. It also refuses while a merge, cherry-pick or revert is in \
-                       progress or conflicts are unresolved. An optional `expectedHead` (a full \
+                       progress or conflicts are unresolved. Also refuses, undoing nothing, \
+                       when the repository's state can't be read. An optional `expectedHead` (a full \
                        commit id) makes the undo run only while the latest commit is still that \
                        id; it pins the commit id only, not which branch HEAD is on. Requires \
                        --allow-git-write.",
@@ -785,7 +842,7 @@ impl GitDesktopMcp {
         Parameters(args): Parameters<UndoLastCommitArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_git_write()?;
-        let expected_head = full_commit_id(args.expected_head)?;
+        let expected_head = full_commit_id("expectedHead", args.expected_head)?;
         let _promote = self.promote_gate().await?;
         crate::git::commit::git_undo_commit_core(
             &self.state,
@@ -899,9 +956,13 @@ impl GitDesktopMcp {
                        on that remote has a different name is refused; \
                        set_upstream: true publishes it under its own \
                        name instead. Uses git's native credential flow. Never force-pushes — use \
-                       force_push (destructive) for that. When `branch` is given, refuses a \
-                       GitDesktop agent-session branch (gd/session/*, in any letter case). \
-                       Requires --allow-git-write.",
+                       force_push (destructive) for that. Refuses a GitDesktop agent-session branch \
+                       (gd/session/*, in any letter case) or a branch marked Keep local in \
+                       GitDesktop, whether named in `branch` or checked out when `branch` is \
+                       omitted, and refuses when the checked-out branch can't be read. Refuses to \
+                       push a branch into the local branch it tracks (upstream remote `.`), and \
+                       refuses a push that resolves to a gd/session/* branch on the remote or \
+                       goes to a remote configured as a mirror. Requires --allow-git-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn push(
@@ -911,11 +972,13 @@ impl GitDesktopMcp {
         self.ensure_git_write()?;
         if let Some(b) = &args.branch {
             ensure_not_flag(b, "branch name")?;
-            // Pushing a gd/session/* branch would publish a branch every UI surface hides.
-            ensure_not_session_branch(b)?;
         }
         if let Some(r) = &args.remote {
             ensure_not_flag(r, "remote")?;
+        }
+        match &args.branch {
+            Some(b) => ensure_not_publishing_branch(&self.repo, b).await?,
+            None => ensure_head_not_publishing_branch(&self.repo).await?,
         }
         if let Err(e) = crate::git::remote::git_push_same_name_core(
             &self.state,
@@ -926,7 +989,7 @@ impl GitDesktopMcp {
         )
         .await
         {
-            return Err(app_err(
+            return Err(push_refusal_err(
                 with_mcp_remedy(&self.repo, e, args.remote.as_deref(), push_remedy).await,
             ));
         }
@@ -964,7 +1027,10 @@ impl GitDesktopMcp {
                 if decision == "drop" {
                     self.ensure_destructive()?;
                 }
-                Some((decision, ensure_expected_drop_shas(args.expected_drop_shas)?))
+                Some((
+                    decision,
+                    ensure_expected_drop_shas(args.expected_drop_shas)?,
+                ))
             }
             None => None,
         };
@@ -973,11 +1039,9 @@ impl GitDesktopMcp {
         // Only a rebase-mode pull runs the guard at all, so only it can report that
         // the guard found nothing — the other modes never asked.
         let rebasing = mode == "rebase";
-        let drop = match crate::git::remote::git_pull_core(&self.state, self.repo.clone(), mode)
-            .await
-        {
-            Ok(()) => {
-                return ok_text(match (&answer, rebasing) {
+        let drop =
+            match crate::git::remote::git_pull_core(&self.state, self.repo.clone(), mode).await {
+                Ok(()) => return ok_text(match (&answer, rebasing) {
                     (None, _) => "pulled",
                     (Some(_), true) => {
                         "pulled — no decision was needed (the rebase guard found nothing at risk)"
@@ -986,11 +1050,10 @@ impl GitDesktopMcp {
                         "pulled — this wasn't a rebase-mode pull, so the guard never ran and your \
                          answer was not used."
                     }
-                })
-            }
-            Err(AppError::PullRebaseWouldDrop(drop)) => drop,
-            Err(other) => return Err(app_err(other)),
-        };
+                }),
+                Err(AppError::PullRebaseWouldDrop(drop)) => drop,
+                Err(other) => return Err(app_err(other)),
+            };
         let Some((decision, echoed)) = answer else {
             return ok_text(would_drop_report(&drop));
         };
@@ -1224,7 +1287,8 @@ impl GitDesktopMcp {
     }
 
     #[tool(
-        description = "Push a tag to origin in the bound repository. Requires --allow-git-write.",
+        description = "Push a tag to origin in the bound repository. Refuses when origin is \
+                       configured as a mirror. Requires --allow-git-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn push_tag(
@@ -1235,7 +1299,7 @@ impl GitDesktopMcp {
         ensure_not_flag(&args.name, "tag name")?;
         crate::git::ops::git_push_tag_core(&self.state, self.repo.clone(), args.name.clone())
             .await
-            .map_err(app_err)?;
+            .map_err(push_refusal_err)?;
         ok_text(format!("tag pushed: {}", args.name))
     }
 
@@ -1281,28 +1345,50 @@ impl GitDesktopMcp {
     // ---- DESTRUCTIVE (ensure_destructive) --------------------------------
 
     #[tool(
-        description = "Force-delete a local branch (git branch -D) in the bound repository — \
-                       UNMERGED commits on it are irrecoverably lost. Refuses to delete a \
-                       GitDesktop agent-session branch (gd/session/*, in any letter case). \
-                       Requires --allow-git-write AND --allow-destructive.",
+        description = "Force-delete a local branch in the bound repository. The result names \
+                       the full commit id the branch pointed at, and create_branch with `from` \
+                       set to that id restores the branch (its upstream and settings are not \
+                       restored); commits only that branch held stay until git prunes them. \
+                       Optional expectedTip: delete only while the branch still points at that \
+                       full commit id, otherwise nothing is deleted and the error names where \
+                       the branch is now. Refuses to delete a GitDesktop agent-session branch \
+                       (gd/session/*, in any letter case). Requires --allow-git-write AND \
+                       --allow-destructive.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn delete_branch(
         &self,
-        Parameters(args): Parameters<BranchNameArgs>,
+        Parameters(args): Parameters<DeleteBranchArgs>,
     ) -> Result<CallToolResult, McpError> {
+        use crate::git::branches::DeleteBranchOutcome;
         self.ensure_destructive()?;
         ensure_not_flag(&args.name, "branch name")?;
         ensure_not_session_branch(&args.name)?;
+        let expected_tip = full_commit_id("expectedTip", args.expected_tip)?;
         let _promote = self.promote_gate().await?;
-        crate::git::branches::git_delete_branch_core(
+        let name = args.name;
+        let outcome = crate::git::branches::git_delete_branch_core(
             &self.state,
             self.repo.clone(),
-            args.name.clone(),
+            name.clone(),
+            expected_tip,
         )
         .await
         .map_err(app_err)?;
-        ok_text(format!("branch deleted: {}", args.name))
+        match outcome {
+            DeleteBranchOutcome::Deleted { tip, .. } => ok_text(format!(
+                "branch deleted: {name} (was {tip}) — create_branch with `from` set to that id \
+                 restores it"
+            )),
+            // A caller-supplied precondition failed, the class the session-branch refusal uses.
+            DeleteBranchOutcome::TipMoved { expected, actual } => Err(McpError::invalid_params(
+                format!(
+                    "branch not deleted: {name} is at {actual}, not the expected \
+                     {expected} — nothing was deleted"
+                ),
+                None,
+            )),
+        }
     }
 
     #[tool(
@@ -1373,12 +1459,17 @@ impl GitDesktopMcp {
                        that isn't already incorporated into your local branch, even when a \
                        background fetch has updated the remote-tracking ref; on a Git older than \
                        2.30, or a branch with no reflog for the check to read, the push falls back \
-                       to the lease alone). Rewrites the remote branch. Requires --allow-git-write \
-                       AND --allow-destructive.",
+                       to the lease alone). Rewrites the remote branch. Refuses when the checked-out \
+                       branch is a GitDesktop agent-session branch (gd/session/*, in any letter case) \
+                       or a branch marked Keep local in GitDesktop, or can't be read. Refuses to \
+                       push the checked-out branch into the local branch it tracks, and refuses \
+                       when its push resolves to a gd/session/* branch or would go to a remote \
+                       configured as a mirror. Requires --allow-git-write AND --allow-destructive.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn force_push(&self) -> Result<CallToolResult, McpError> {
         self.ensure_destructive()?;
+        ensure_head_not_publishing_branch(&self.repo).await?;
         let guard = match crate::git::remote::git_force_push_head_core(
             &self.state,
             self.repo.clone(),
@@ -1387,7 +1478,7 @@ impl GitDesktopMcp {
         {
             Ok(guard) => guard,
             Err(e) => {
-                return Err(app_err(
+                return Err(push_refusal_err(
                     with_mcp_remedy(&self.repo, e, None, force_push_remedy).await,
                 ));
             }
@@ -1409,7 +1500,8 @@ impl GitDesktopMcp {
     #[tool(
         description = "Delete a branch on a remote (git push <remote> --delete) in the bound \
                        repository. The remote branch is removed. Refuses a GitDesktop \
-                       agent-session branch (gd/session/*, in any letter case). \
+                       agent-session branch (gd/session/*, in any letter case), and refuses \
+                       when the remote is configured as a mirror. \
                        Requires --allow-git-write AND --allow-destructive.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
@@ -1428,7 +1520,7 @@ impl GitDesktopMcp {
             args.name.clone(),
         )
         .await
-        .map_err(app_err)?;
+        .map_err(push_refusal_err)?;
         ok_text(format!(
             "remote branch deleted: {}/{}",
             args.remote, args.name
@@ -1489,7 +1581,8 @@ impl GitDesktopMcp {
 
     #[tool(
         description = "Delete a tag in the bound repository (local, and with `remote` also on \
-                       origin). The tag is removed. Requires --allow-git-write AND \
+                       origin). The tag is removed. With `remote`, refuses when origin is \
+                       configured as a mirror. Requires --allow-git-write AND \
                        --allow-destructive.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
@@ -1506,7 +1599,7 @@ impl GitDesktopMcp {
             args.remote,
         )
         .await
-        .map_err(app_err)?;
+        .map_err(push_refusal_err)?;
         ok_text(format!("tag deleted: {}", args.name))
     }
 }
@@ -1515,6 +1608,13 @@ impl GitDesktopMcp {
 mod tests {
     use super::*;
     use rmcp::handler::server::wrapper::Parameters;
+
+    fn delete_args(name: &str) -> DeleteBranchArgs {
+        DeleteBranchArgs {
+            name: name.into(),
+            expected_tip: None,
+        }
+    }
 
     fn args_stage() -> StagePathsArgs {
         StagePathsArgs {
@@ -1742,7 +1842,10 @@ mod tests {
         );
         assert_gated!(h.fetch(), "--allow-git-write");
         assert_gated!(
-            h.stash_push(Parameters(StashPushArgs { paths: vec![], literal: true })),
+            h.stash_push(Parameters(StashPushArgs {
+                paths: vec![],
+                literal: true
+            })),
             "--allow-git-write"
         );
         assert_gated!(h.stash_pop(), "--allow-git-write");
@@ -1791,7 +1894,7 @@ mod tests {
 
         // Destructive tools: with BOTH flags missing, --allow-git-write is the one named.
         assert_gated!(
-            h.delete_branch(Parameters(BranchNameArgs { name: "b".into() })),
+            h.delete_branch(Parameters(delete_args("b"))),
             "--allow-git-write"
         );
         assert_gated!(
@@ -1845,7 +1948,7 @@ mod tests {
             }};
         }
 
-        assert_destructive_gated!(h.delete_branch(Parameters(BranchNameArgs { name: "b".into() })));
+        assert_destructive_gated!(h.delete_branch(Parameters(delete_args("b"))));
         assert_destructive_gated!(
             h.discard_changes(Parameters(DiscardChangesArgs { paths: vec![] }))
         );
@@ -1889,7 +1992,7 @@ mod tests {
         );
 
         let err = h
-            .delete_branch(Parameters(BranchNameArgs { name: "b".into() }))
+            .delete_branch(Parameters(delete_args("b")))
             .await
             .expect_err("expected the gate to fire");
         assert!(err.to_string().contains("--allow-git-write"));
@@ -1969,9 +2072,10 @@ mod tests {
         let absent: PushArgs = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(absent.remote, None);
 
-        let explicit: PushArgs =
-            serde_json::from_value(serde_json::json!({ "branch": "feature", "remote": "upstream" }))
-                .unwrap();
+        let explicit: PushArgs = serde_json::from_value(
+            serde_json::json!({ "branch": "feature", "remote": "upstream" }),
+        )
+        .unwrap();
         assert_eq!(explicit.remote.as_deref(), Some("upstream"));
     }
 
@@ -2017,8 +2121,9 @@ mod tests {
         use crate::git::pull_guard::{DroppedCommit, WouldDrop};
 
         let report = would_drop_report(&WouldDrop {
-            message: "Pulling with rebase would drop 2 commits that origin/main no longer contains."
-                .into(),
+            message:
+                "Pulling with rebase would drop 2 commits that origin/main no longer contains."
+                    .into(),
             branch: "main".into(),
             upstream: "origin/main".into(),
             branch_tip: "1111111111111111111111111111111111111111".into(),
@@ -2175,7 +2280,7 @@ mod tests {
     // --- The rebase guard, end to end through the tool (temp repos, git on PATH). ---
 
     async fn git(repo: &str, args: &[&str]) -> String {
-        crate::git::runner::run_git(Some(repo), args, crate::git::runner::DEFAULT_TIMEOUT)
+        crate::git::runner::run_git(Some(repo), args, crate::git::runner::TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy()
@@ -2503,12 +2608,121 @@ mod tests {
         assert_eq!(git(&repo, &["rev-parse", "HEAD"]).await.trim(), a);
     }
 
+    fn delete_wire(wire: serde_json::Value) -> DeleteBranchArgs {
+        serde_json::from_value(wire).unwrap()
+    }
+
+    async fn branch_tip(repo: &str, name: &str) -> Option<String> {
+        crate::git::branches::branch_tip_sha(repo, name)
+            .await
+            .unwrap()
+    }
+
+    fn result_text(result: &CallToolResult) -> String {
+        serde_json::to_string(&result.content).unwrap()
+    }
+
+    /// The result names the full deleted tip, the restore route, and the branch.
+    #[tokio::test]
+    async fn delete_branch_tool_names_the_deleted_tip() {
+        let (_dir, repo, a, _b) = two_commit_repo("gd-mcp-delete-tip-").await;
+        git(&repo, &["branch", "feat", &a]).await;
+        let h = GitDesktopMcp::with_options(repo.clone(), false, false, true, true);
+
+        let result = h
+            .delete_branch(Parameters(delete_args("feat")))
+            .await
+            .expect("the delete runs");
+        let text = result_text(&result);
+        assert!(text.contains("branch deleted: feat"), "{text}");
+        assert!(text.contains(&format!("(was {a})")), "{text}");
+        assert_eq!(branch_tip(&repo, "feat").await, None);
+    }
+
+    /// Both spellings of the pin reach the core: a stale one refuses as invalid params
+    /// naming both ids with the branch kept, and the current one deletes.
+    #[tokio::test]
+    async fn delete_branch_tool_honours_expected_tip_under_either_spelling() {
+        let (_dir, repo, a, b) = two_commit_repo("gd-mcp-delete-pin-").await;
+        let h = GitDesktopMcp::with_options(repo.clone(), false, false, true, true);
+        assert!(delete_wire(serde_json::json!({ "name": "x" }))
+            .expected_tip
+            .is_none());
+
+        for key in ["expectedTip", "expected_tip"] {
+            let name = format!("feat-{key}");
+            git(&repo, &["branch", &name, &b]).await;
+            let mut wire = serde_json::json!({ "name": name });
+            wire[key] = serde_json::json!(a);
+            let err = h
+                .delete_branch(Parameters(delete_wire(wire)))
+                .await
+                .expect_err("a stale pin refuses");
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{key}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("branch not deleted: {name} is at {b}"))
+                    && msg.contains(&format!("not the expected {a}"))
+                    && msg.contains("nothing was deleted"),
+                "{key}: {msg}"
+            );
+            assert_eq!(branch_tip(&repo, &name).await, Some(b.clone()), "{key}");
+
+            let mut wire = serde_json::json!({ "name": name });
+            wire[key] = serde_json::json!(b);
+            h.delete_branch(Parameters(delete_wire(wire)))
+                .await
+                .expect("the current tip deletes");
+            assert_eq!(branch_tip(&repo, &name).await, None, "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_branch_tool_refuses_an_abbreviated_pin() {
+        let (_dir, repo, a, _b) = two_commit_repo("gd-mcp-delete-short-").await;
+        git(&repo, &["branch", "feat", &a]).await;
+        let h = GitDesktopMcp::with_options(repo.clone(), false, false, true, true);
+
+        let err = h
+            .delete_branch(Parameters(delete_wire(
+                serde_json::json!({ "name": "feat", "expectedTip": &a[..12] }),
+            )))
+            .await
+            .expect_err("an abbreviated pin is refused");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("expectedTip must be a full commit id"),
+            "{msg}"
+        );
+        assert_eq!(branch_tip(&repo, "feat").await, Some(a));
+    }
+
+    #[tokio::test]
+    async fn delete_branch_tool_still_refuses_a_session_branch() {
+        let (_dir, repo, a, _b) = two_commit_repo("gd-mcp-delete-session-").await;
+        git(&repo, &["branch", "gd/session/x", &a]).await;
+        let h = GitDesktopMcp::with_options(repo.clone(), false, false, true, true);
+
+        let err = h
+            .delete_branch(Parameters(delete_wire(
+                serde_json::json!({ "name": "gd/session/x", "expectedTip": a }),
+            )))
+            .await
+            .expect_err("a session branch is refused");
+        assert!(
+            err.to_string().contains("reserved for agent sessions"),
+            "{err}"
+        );
+        assert_eq!(branch_tip(&repo, "gd/session/x").await, Some(a));
+    }
+
     async fn all_push_keys_unset(repo: &str, what: &str, keys: &[&str]) -> bool {
         for key in keys {
             let out = crate::git::runner::run_git_raw(
                 Some(repo),
                 &["config", "--get", key],
-                crate::git::runner::DEFAULT_TIMEOUT,
+                crate::git::runner::TEST_GIT_HANG_GUARD,
             )
             .await;
             if !matches!(out, Ok(out) if out.code == 1) {
@@ -2768,6 +2982,7 @@ mod tests {
         configure(&work).await;
         git(&work, &["commit", "-qm", "seed", "--allow-empty"]).await;
         git(&work, &["remote", "add", "origin", &origin]).await;
+        git(&work, &["config", "remote.origin.mirror", "false"]).await;
         git(&work, &["push", "-q", "-u", "origin", "main"]).await;
         git(&work, &["checkout", "-q", "-b", "x", "origin/main"]).await;
         git(&work, &["commit", "-qm", "on x", "--allow-empty"]).await;
@@ -2794,10 +3009,16 @@ mod tests {
                 }))
                 .await;
             let main = git(&origin, &["rev-parse", "refs/heads/main"]).await;
-            assert!(result.is_err(), "MCP named push must refuse a cross-name upstream");
+            assert!(
+                result.is_err(),
+                "MCP named push must refuse a cross-name upstream"
+            );
             assert_eq!(main, old_main);
             let text = result.unwrap_err().to_string();
-            assert!(text.contains("Push blocked — x tracks origin/main"), "{text}");
+            assert!(
+                text.contains("Push blocked — x tracks origin/main"),
+                "{text}"
+            );
             assert!(text.contains("set_upstream: true"), "{text}");
         }
 
@@ -2811,13 +3032,330 @@ mod tests {
             .expect("the remedy publishes under the local name");
         assert_eq!(text_of(&result), "pushed");
         assert_eq!(git(&origin, &["rev-parse", "refs/heads/x"]).await, tip);
-        assert_eq!(git(&origin, &["rev-parse", "refs/heads/main"]).await, old_main);
         assert_eq!(
-            git(&work, &["rev-parse", "--symbolic-full-name", "x@{upstream}"])
-                .await
-                .trim(),
+            git(&origin, &["rev-parse", "refs/heads/main"]).await,
+            old_main
+        );
+        assert_eq!(
+            git(
+                &work,
+                &["rev-parse", "--symbolic-full-name", "x@{upstream}"]
+            )
+            .await
+            .trim(),
             "refs/remotes/origin/x",
         );
+    }
+
+    #[tokio::test]
+    async fn head_push_and_force_push_refuse_session_publish() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-mcp-session-publish-")
+            .tempdir()
+            .expect("create temp dir");
+        let root = dir.path().to_string_lossy().into_owned();
+        git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]).await;
+        git(&root, &["init", "-q", "-b", "main", "work"]).await;
+        let origin = dir.path().join("origin.git").to_string_lossy().into_owned();
+        let work = dir.path().join("work").to_string_lossy().into_owned();
+        let sess = dir.path().join("sess").to_string_lossy().into_owned();
+        configure(&work).await;
+        git(&work, &["commit", "-qm", "seed", "--allow-empty"]).await;
+        git(&work, &["remote", "add", "origin", &origin]).await;
+        git(&work, &["config", "remote.origin.mirror", "false"]).await;
+        git(&work, &["push", "-q", "-u", "origin", "main"]).await;
+        git(
+            &work,
+            &["worktree", "add", "-q", "-b", "gd/session/abc", &sess],
+        )
+        .await;
+        git(&sess, &["config", "push.autoSetupRemote", "true"]).await;
+        let h = GitDesktopMcp::with_options(sess.clone(), false, false, true, true);
+        for (set_upstream, force) in [(true, false), (false, false), (false, true)] {
+            let result = if force {
+                h.force_push().await
+            } else {
+                h.push(Parameters(PushArgs {
+                    branch: None,
+                    remote: None,
+                    set_upstream,
+                }))
+                .await
+            };
+            let error = result.expect_err("session worktree must not publish");
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(
+                error.message,
+                "\"gd/session/abc\" is in gd/session/, which is reserved for agent sessions, so GitDesktop won't push or publish it."
+            );
+            assert!(!git(&sess, &["ls-remote", "origin"])
+                .await
+                .to_ascii_lowercase()
+                .contains("gd/session/"));
+        }
+    }
+
+    /// MCP push (named and HEAD) and force_push refuse a marked branch as INVALID_PARAMS
+    /// with the Keep local sentence, landing nothing; with the mark off the named push lands.
+    #[tokio::test]
+    async fn keep_local_refuses_mcp_push_and_force_push() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-mcp-keep-local-")
+            .tempdir()
+            .expect("create temp dir");
+        let root = dir.path().to_string_lossy().into_owned();
+        git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]).await;
+        git(&root, &["init", "-q", "-b", "main", "work"]).await;
+        let origin = dir.path().join("origin.git").to_string_lossy().into_owned();
+        let work = dir.path().join("work").to_string_lossy().into_owned();
+        configure(&work).await;
+        git(&work, &["config", "push.default", "simple"]).await;
+        git(&work, &["config", "branch.autoSetupMerge", "false"]).await;
+        git(&work, &["remote", "add", "origin", &origin]).await;
+        git(&work, &["config", "remote.origin.mirror", "false"]).await;
+        git(&work, &["config", "remote.pushDefault", "origin"]).await;
+        git(&work, &["commit", "-qm", "seed", "--allow-empty"]).await;
+        git(&work, &["push", "-q", "-u", "origin", "main"]).await;
+        git(&work, &["switch", "-q", "-c", "feat/x"]).await;
+        crate::git::branches::set_branch_keep_local_core(&work, "feat/x", true)
+            .await
+            .unwrap();
+        let h = GitDesktopMcp::with_options(work.clone(), false, false, true, true);
+        let push = |branch: Option<&str>| PushArgs {
+            branch: branch.map(Into::into),
+            remote: None,
+            set_upstream: true,
+        };
+        let refusals = [
+            ("named", h.push(Parameters(push(Some("feat/x")))).await),
+            ("HEAD", h.push(Parameters(push(None))).await),
+            ("force_push", h.force_push().await),
+        ];
+        for (row, result) in refusals {
+            let error = result.expect_err(row);
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{row}");
+            assert!(
+                error.message.contains("\"feat/x\" is marked Keep local"),
+                "{row}: {error:?}"
+            );
+        }
+        assert!(!git(&work, &["ls-remote", "origin"])
+            .await
+            .contains("feat/x"));
+
+        crate::git::branches::set_branch_keep_local_core(&work, "feat/x", false)
+            .await
+            .unwrap();
+        h.push(Parameters(push(Some("feat/x"))))
+            .await
+            .expect("the unmarked twin publishes");
+        assert!(git(&work, &["ls-remote", "origin"])
+            .await
+            .contains("refs/heads/feat/x"));
+    }
+
+    /// A typed refusal the core raises (its spawn-time recheck) reads INVALID_PARAMS too.
+    #[test]
+    fn keep_local_core_refusals_map_to_invalid_params() {
+        for e in [
+            AppError::BranchKeptLocal {
+                branch: "feat/x".into(),
+            },
+            AppError::PushRemoteIsMirror {
+                remote: "origin".into(),
+            },
+        ] {
+            let message = e.to_string();
+            let mapped = push_refusal_err(e);
+            assert_eq!(mapped.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(mapped.message, message);
+        }
+        let other = push_refusal_err(AppError::Command("boom".into()));
+        assert_ne!(other.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+
+    /// push_tag, delete_remote_branch and delete_tag (on the remote) read a mirror origin
+    /// as INVALID_PARAMS, like push, and leave the remote and the local tag untouched.
+    #[tokio::test]
+    async fn mirror_refusal_reads_invalid_params_from_the_tag_and_remote_delete_tools() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-mcp-mirror-")
+            .tempdir()
+            .expect("create temp dir");
+        let root = dir.path().to_string_lossy().into_owned();
+        git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]).await;
+        git(&root, &["init", "-q", "-b", "main", "work"]).await;
+        let origin = dir.path().join("origin.git").to_string_lossy().into_owned();
+        let work = dir.path().join("work").to_string_lossy().into_owned();
+        configure(&work).await;
+        git(&work, &["config", "commit.gpgsign", "false"]).await;
+        git(&work, &["config", "tag.gpgSign", "false"]).await;
+        git(&work, &["remote", "add", "origin", &origin]).await;
+        git(&work, &["config", "remote.origin.mirror", "false"]).await;
+        git(&work, &["commit", "-qm", "seed", "--allow-empty"]).await;
+        git(&work, &["tag", "v1"]).await;
+        git(
+            &work,
+            &["push", "-q", "origin", "refs/heads/main", "refs/tags/v1"],
+        )
+        .await;
+        git(&work, &["tag", "v2"]).await;
+        git(&work, &["config", "remote.origin.mirror", "true"]).await;
+        let remote_before = git(&work, &["ls-remote", "origin"]).await;
+        assert!(remote_before.contains("refs/tags/v1"), "{remote_before}");
+        let h = GitDesktopMcp::with_options(work.clone(), false, false, true, true);
+        let tag = |name: &str| TagNameArgs { name: name.into() };
+        let refusals = [
+            ("push_tag", h.push_tag(Parameters(tag("v2"))).await),
+            (
+                "delete_remote_branch",
+                h.delete_remote_branch(Parameters(DeleteRemoteBranchArgs {
+                    remote: "origin".into(),
+                    name: "main".into(),
+                }))
+                .await,
+            ),
+            (
+                "delete_tag",
+                h.delete_tag(Parameters(DeleteTagArgs {
+                    name: "v1".into(),
+                    remote: true,
+                }))
+                .await,
+            ),
+        ];
+        let message = AppError::PushRemoteIsMirror {
+            remote: "origin".into(),
+        }
+        .to_string();
+        for (row, result) in refusals {
+            let error = result.expect_err(row);
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{row}");
+            assert_eq!(error.message, message, "{row}");
+        }
+        assert_eq!(git(&work, &["ls-remote", "origin"]).await, remote_before);
+        assert_eq!(git(&work, &["tag", "--list", "v1"]).await.trim(), "v1");
+        // A local-only tag delete never reads the remote, so it still succeeds.
+        h.delete_tag(Parameters(DeleteTagArgs {
+            name: "v1".into(),
+            remote: false,
+        }))
+        .await
+        .expect("a local tag delete is not a push");
+        assert_eq!(git(&work, &["tag", "--list", "v1"]).await.trim(), "");
+    }
+
+    /// The core's local-upstream and both session refusals are the caller's input, while
+    /// an untyped `InvalidArgument` (the session-name refusal) keeps the code `app_err` gives it.
+    #[test]
+    fn mcp_maps_push_upstream_is_local_to_invalid_params() {
+        let mapped = push_refusal_err(AppError::PushUpstreamIsLocal {
+            branch: "feat".into(),
+            upstream: "main".into(),
+        });
+        assert_eq!(mapped.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(
+            mapped.message,
+            "Push blocked — feat tracks a local branch (main), not a remote."
+        );
+        for e in [
+            AppError::BranchIsAgentSession {
+                branch: "gd/session/x".into(),
+            },
+            AppError::PushDestinationIsAgentSession {
+                branch: "topic".into(),
+                remote: "origin".into(),
+                dest: "gd/session/x".into(),
+            },
+        ] {
+            let message = e.to_string();
+            let mapped = push_refusal_err(e);
+            assert_eq!(mapped.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(mapped.message, message);
+        }
+        let name = crate::git::branches::refuse_session_branch_name("gd/session/x").unwrap_err();
+        assert!(matches!(name, AppError::InvalidArgument(_)), "{name:?}");
+        let mapped = push_refusal_err(name);
+        assert_eq!(mapped.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    }
+
+    #[tokio::test]
+    async fn session_publish_guard_passes_feature_and_detached() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-mcp-session-publish-control-")
+            .tempdir()
+            .expect("create temp dir");
+        let root = dir.path().to_string_lossy().into_owned();
+        git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]).await;
+        git(&root, &["init", "-q", "-b", "main", "work"]).await;
+        let origin = dir.path().join("origin.git").to_string_lossy().into_owned();
+        let work = dir.path().join("work").to_string_lossy().into_owned();
+        let sess = dir.path().join("sess").to_string_lossy().into_owned();
+        configure(&work).await;
+        git(&work, &["commit", "-qm", "seed", "--allow-empty"]).await;
+        git(&work, &["remote", "add", "origin", &origin]).await;
+        git(&work, &["config", "remote.origin.mirror", "false"]).await;
+        git(&work, &["push", "-q", "-u", "origin", "main"]).await;
+        git(
+            &work,
+            &["worktree", "add", "-q", "-b", "gd/session/abc", &sess],
+        )
+        .await;
+        git(&work, &["config", "push.autoSetupRemote", "true"]).await;
+        git(&work, &["checkout", "-q", "-b", "feature/x"]).await;
+        let h = GitDesktopMcp::with_options(work.clone(), false, false, true, false);
+        let result = h
+            .push(Parameters(PushArgs {
+                branch: None,
+                remote: None,
+                set_upstream: true,
+            }))
+            .await
+            .expect("ordinary feature HEAD publishes");
+        assert_eq!(text_of(&result), "pushed");
+        let refs = git(&work, &["ls-remote", "origin"]).await;
+        assert!(refs.contains("refs/heads/feature/x"));
+        assert!(!refs.to_ascii_lowercase().contains("gd/session/"));
+
+        git(&work, &["checkout", "-q", "--detach"]).await;
+        // The push itself may fail for a non-guard reason (no branch to publish), so the
+        // guard's own verdict is asserted directly.
+        assert!(ensure_head_not_publishing_branch(&work).await.is_ok());
+        if let Err(error) = h
+            .push(Parameters(PushArgs {
+                branch: None,
+                remote: None,
+                set_upstream: true,
+            }))
+            .await
+        {
+            assert!(!error.message.contains("reserved for agent sessions"));
+        }
+        assert!(!git(&work, &["ls-remote", "origin"])
+            .await
+            .to_ascii_lowercase()
+            .contains("gd/session/"));
+    }
+
+    /// A HEAD git can't read refuses rather than pass as detached: `ref: refs/heads/`
+    /// with no name makes `symbolic-ref -q HEAD` exit 128 (measured, git 2.51.1).
+    #[tokio::test]
+    async fn session_publish_guard_refuses_an_unreadable_head() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-mcp-session-publish-head-")
+            .tempdir()
+            .expect("create temp dir");
+        let work = dir.path().to_string_lossy().into_owned();
+        git(&work, &["init", "-q", "-b", "main"]).await;
+        std::fs::write(dir.path().join(".git").join("HEAD"), "ref: refs/heads/\n").unwrap();
+        assert!(
+            crate::git::branches::current_branch_name(&work)
+                .await
+                .is_err(),
+            "fixture: HEAD is unreadable"
+        );
+
+        assert!(ensure_head_not_publishing_branch(&work).await.is_err());
     }
 
     /// A bare origin, a teammate's `work` clone, and the clone the handler binds to —
@@ -2847,6 +3385,8 @@ mod tests {
         git(&work, &["add", "-A"]).await;
         git(&work, &["commit", "-qm", "base"]).await;
         git(&work, &["remote", "add", "origin", &url]).await;
+        git(&work, &["config", "remote.origin.mirror", "false"]).await;
+        git(&work, &["config", "remote.pushDefault", "origin"]).await;
         git(&work, &["push", "-q", "-u", "origin", "main"]).await;
 
         git(
@@ -2857,6 +3397,8 @@ mod tests {
         let clone_dir = dir.path().join("clone");
         let clone = clone_dir.to_string_lossy().into_owned();
         configure(&clone).await;
+        git(&clone, &["config", "remote.origin.mirror", "false"]).await;
+        git(&clone, &["config", "remote.pushDefault", "origin"]).await;
 
         // The user commits and PUSHES V.
         std::fs::write(clone_dir.join("v.txt"), "v\n").unwrap();
@@ -2900,6 +3442,8 @@ mod tests {
         git(&work, &["add", "-A"]).await;
         git(&work, &["commit", "-qm", "base"]).await;
         git(&work, &["remote", "add", "origin", &url]).await;
+        git(&work, &["config", "remote.origin.mirror", "false"]).await;
+        git(&work, &["config", "remote.pushDefault", "origin"]).await;
         git(&work, &["push", "-q", "-u", "origin", "main"]).await;
 
         git(
@@ -2952,7 +3496,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("keep: the commits are replayed"), "{text}");
-        assert!(text.contains("drop: the commits leave the branch"), "{text}");
+        assert!(
+            text.contains("drop: the commits leave the branch"),
+            "{text}"
+        );
         assert!(
             text.contains(&format!(
                 r#"pull {{"mode": "rebase", "decision": "keep", "expectedDropShas": ["{victim}"]}}"#
@@ -2972,7 +3519,10 @@ mod tests {
             vec!["V the victim", "base"],
             "the refusal touched nothing"
         );
-        assert!(git(&clone, &["status", "--porcelain"]).await.trim().is_empty());
+        assert!(git(&clone, &["status", "--porcelain"])
+            .await
+            .trim()
+            .is_empty());
     }
 
     /// The at-risk commit as the guard's report would print it — what an answering
@@ -3240,7 +3790,10 @@ mod tests {
             }))
             .await
             .expect_err("only keep and drop decide anything");
-        assert!(err.to_string().contains("unknown pull decision"), "got: {err}");
+        assert!(
+            err.to_string().contains("unknown pull decision"),
+            "got: {err}"
+        );
     }
 
     /// With the gates OPEN, a gd/session/* target is still refused BEFORE any git runs —
@@ -3250,9 +3803,7 @@ mod tests {
         let h = GitDesktopMcp::with_options("/tmp/x".to_string(), false, false, true, true);
 
         let err = h
-            .delete_branch(Parameters(BranchNameArgs {
-                name: "gd/session/xyz".into(),
-            }))
+            .delete_branch(Parameters(delete_args("gd/session/xyz")))
             .await
             .expect_err("session branch delete should be refused");
         assert!(
@@ -3300,8 +3851,7 @@ mod tests {
         assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
         for name in ["GD/Session/xyz", "gd/session/xyz"] {
             let refusals = [
-                h.delete_branch(Parameters(BranchNameArgs { name: name.into() }))
-                    .await,
+                h.delete_branch(Parameters(delete_args(name))).await,
                 h.rename_branch(Parameters(RenameBranchArgs {
                     from: name.into(),
                     to: "renamed".into(),
@@ -3408,11 +3958,9 @@ mod tests {
             }))
             .await
             .expect_err("rename refuses mid-promote"),
-            h.delete_branch(Parameters(BranchNameArgs {
-                name: "feature".into(),
-            }))
-            .await
-            .expect_err("delete refuses mid-promote"),
+            h.delete_branch(Parameters(delete_args("feature")))
+                .await
+                .expect_err("delete refuses mid-promote"),
             h.stash_push(Parameters(StashPushArgs {
                 paths: Vec::new(),
                 literal: true,

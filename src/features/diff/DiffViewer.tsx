@@ -33,13 +33,27 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { isConflictedEntry } from "@/features/repository/bulk-row-targets";
+import {
+  isConflictedEntry,
+  rowEntry,
+} from "@/features/repository/bulk-row-targets";
 import { ConflictFileView } from "@/features/repository/ConflictFileView";
 import { ConflictResolveView } from "@/features/repository/ConflictResolveView";
+import {
+  openChangedFileAction,
+  runOpenChangedFile,
+} from "@/features/repository/open-changed-file";
 import { statusReadFailed } from "@/features/repository/StatusReadError";
+import { SubmoduleChangesPane } from "@/features/repository/SubmoduleChangesPane";
+import {
+  rememberSubmoduleVerdicts,
+  type SubmoduleVerdicts,
+  submoduleVerdict,
+} from "@/features/repository/submodule-row";
 import { useWalkSelfHeal } from "@/features/repository/use-walk-self-heal";
+import { useOpenSubmoduleAsRepo } from "@/features/repository/useOpenSubmoduleAsRepo";
 import { clipTitleFromText } from "@/lib/clip-title";
-import type { SelectedLine } from "@/lib/git/api";
+import type { DiscardLine, SelectedLine } from "@/lib/git/api";
 import {
   buildHunkPatch,
   type DiffHunk,
@@ -47,6 +61,7 @@ import {
   parseHunks,
 } from "@/lib/git/hunks";
 import {
+  fileDiffQueryOptions,
   repoKeys,
   useApplyPartial,
   useApplyPatch,
@@ -54,12 +69,18 @@ import {
   useFileDiff,
   useRepoStatus,
 } from "@/lib/git/queries";
+import type { FileEntry } from "@/lib/git/types";
 import {
   bindingToAriaKeyshortcuts,
   formatBinding,
   isMac,
+  isWindows,
 } from "@/lib/hotkeys/binding";
 import { useEffectiveBindings, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import {
+  useHideWhitespace,
+  useSetHideWhitespace,
+} from "@/lib/settings/hide-whitespace";
 import { useSaveSettings, useSettings } from "@/lib/settings/queries";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import type { SelectedFile } from "@/lib/stores/ui";
@@ -86,8 +107,9 @@ import {
   createDiffFile,
   DiffCapFooter,
   type DiffContentRevs,
-  DiffModeToggle,
+  DiffOptionsSheet,
   DiffSurface,
+  useDiffViewMode,
   useFileContent,
   useModeLineAnchor,
   useShikiRouting,
@@ -97,13 +119,18 @@ import { useDiffPaneHold, useReportPaneSettled } from "./diff-pane-hold";
 import {
   answeredSince,
   answerMark,
+  discardConfirmStale,
   filePaneView,
+  type HeldDiffCause,
   HOLD_BOUND_MS,
+  heldDiffCause,
   type PaneView,
   type StatusWait,
   stagingKeep,
   statusBehind,
   statusWaitFor,
+  type WhitespaceFlip,
+  whitespaceFlipHeld,
 } from "./diff-pane-slots";
 import { restingDiffMessage } from "./diff-resting-message";
 import {
@@ -140,6 +167,18 @@ import {
   useFocusOnControlsSwap,
   useHiddenTriggerFocus,
 } from "./use-hidden-trigger-focus";
+import {
+  LAYOUT_COMPOSER_HELD,
+  lineComposerOpen,
+  SHOW_WHITESPACE_LABEL,
+  WHITESPACE_ANNOUNCEMENT,
+  WHITESPACE_COMPOSER_HELD,
+  WHITESPACE_HUNK_REASON,
+  WHITESPACE_REFUSAL,
+  WHITESPACE_STRIP_COPY,
+  whitespaceComposerOpen,
+  whitespaceWritesOff,
+} from "./whitespace-mode";
 
 /** Working-tree diff for the file selected in the changes panel. */
 export function DiffViewer({ repoPath }: { repoPath: string }) {
@@ -177,16 +216,101 @@ export function DiffViewer({ repoPath }: { repoPath: string }) {
     : undefined;
   const isConflicted =
     liveEntry?.unstaged === "conflicted" || liveEntry?.staged === "conflicted";
-  const target = paneTarget(repoPath, file, isConflicted);
+  // Whether the row is a submodule, from its own record, else as last seen for
+  // that (repo, side, path): remembered for the LIVE selection too, so a row
+  // that leaves status before the deferred render never mounts a text diff.
+  const entries = status.data?.entries ?? [];
+  const keyOf = (repo: string, f: SelectedFile) =>
+    `${repo}:${f.staged}:${f.path}`;
+  const recordOf = (f: SelectedFile) => rowEntry(entries, f.path, f.staged);
+  const [verdicts, setVerdicts] = useState<SubmoduleVerdicts>(() => new Map());
+  const remembered = rememberSubmoduleVerdicts(verdicts, [
+    ...(selectedFile
+      ? [
+          {
+            key: keyOf(repoPath, selectedFile),
+            record: recordOf(selectedFile),
+            staged: selectedFile.staged,
+          },
+        ]
+      : []),
+    ...(file
+      ? [
+          {
+            key: keyOf(repoPath, file),
+            record: recordOf(file),
+            staged: file.staged,
+          },
+        ]
+      : []),
+  ]);
+  if (remembered !== verdicts) setVerdicts(remembered);
+  const submodule =
+    file !== null &&
+    submoduleVerdict(
+      remembered,
+      keyOf(repoPath, file),
+      recordOf(file),
+      file.staged,
+    );
+  const target = paneTarget(repoPath, file, isConflicted, submodule);
 
   // The last settled view stays painted while a newly selected file prepares
   // out of sight, clipped over it, so a click swaps the pane once.
   const slots = useFileSlots(target);
 
+  // The palette's open lives with the pane, not the list: the pane stays
+  // mounted while the sidebar is collapsed, the list's panel does not. It acts
+  // on the selected row (the user's intent, which the painted slot can lag
+  // during a hold), never the multi-selection, through the decision the row's
+  // double-click shares.
+  const settings = useSettings();
+  const editorPath = (settings.data?.externalEditor ?? "").trim();
+  const openSubmodule = useOpenSubmoduleAsRepo(repoPath);
+  function openRow(entry: FileEntry) {
+    void runOpenChangedFile(
+      openChangedFileAction({
+        entry,
+        repoPath,
+        editorPath,
+        windows: isWindows,
+      }),
+      repoPath,
+      openSubmodule,
+    );
+  }
+  const selectedEntry = selectedFile
+    ? (rowEntry(entries, selectedFile.path, selectedFile.staged) ?? null)
+    : null;
+  useHotkeyAction(
+    "open-changed-file",
+    () => {
+      if (selectedEntry) openRow(selectedEntry);
+    },
+    selectedEntry !== null,
+  );
+
   return (
     <FileSlots slots={slots} target={target} busy={slots.holding}>
       {(view) => {
         if (view.kind === "file") {
+          // A gitlink has no text diff: the pane lists commits and files.
+          // A staged rename's HEAD gitlink sits at its old path; a copy's source
+          // stays where it was, so a copy forwards no old path.
+          if (view.file.submodule) {
+            const row =
+              view.file.staged && view.repo === repoPath
+                ? rowEntry(entries, view.file.path, true)
+                : undefined;
+            return (
+              <SubmoduleChangesPane
+                repoPath={view.repo}
+                path={view.file.path}
+                staged={view.file.staged}
+                origPath={row?.staged === "renamed" ? row.origPath : undefined}
+              />
+            );
+          }
           return (
             <WorkingTreeDiff
               repoPath={view.repo}
@@ -228,10 +352,13 @@ function paneTarget(
   repoPath: string,
   file: SelectedFile | null,
   conflicted: boolean,
-): PaneView<SelectedFile> {
+  submodule: boolean,
+): PaneView<SelectedFile & { submodule: boolean }> {
   if (file === null) return { kind: "placeholder" };
   if (conflicted) return { kind: "conflict", key: file.path };
-  return filePaneView(repoPath, file);
+  // The verdict rides the slot's file, so a submodule row keeps the file slot
+  // and its two-slot hold.
+  return filePaneView(repoPath, { ...file, submodule });
 }
 
 type HunkActionKind = "stage" | "unstage" | "discard";
@@ -258,6 +385,14 @@ const STALE_HUNK_ACTION: Record<HunkActionKind, string> = {
  *  from this pane is in flight or its reads haven't answered yet, or the
  *  displayed diff still trails the text it was given. */
 const UPDATING_DIFF_REASON = "Updating the diff…";
+
+/** The held controls' reason per `heldDiffCause`. Reselecting the file or
+ *  refocusing the window re-reads an errored diff. */
+const HELD_DIFF_REASON: Record<HeldDiffCause, string> = {
+  updating: UPDATING_DIFF_REASON,
+  "refresh-failed":
+    "Couldn't refresh the diff. Reselect the file or refocus the window to retry.",
+};
 
 /** What an unstaged-side Discard puts back, read from live status when its
  *  confirm opens: the worktree reverts to the index copy, which is the staged
@@ -440,6 +575,18 @@ function WorkingTreeDiff({
   const discardUntracked = useDiscardUntrackedLines(repoPath);
   const settings = useSettings();
   const saveSettings = useSaveSettings();
+  const hideWhitespace = useHideWhitespace();
+  const setHideWhitespaceRaw = useSetHideWhitespace();
+  // Every whitespace flip this pane owns goes through here: an open line
+  // composer on a diff the flip re-reads, a hidden tab's included, would lose
+  // its text.
+  function flipWhitespace(next: boolean) {
+    if (whitespaceComposerOpen()) {
+      toast.info(WHITESPACE_COMPOSER_HELD);
+      return;
+    }
+    setHideWhitespaceRaw(next);
+  }
   const isDark = useIsDark();
   // Split needs a legible column count per side; under it this pane renders
   // unified without ever writing the preference back (`null` = not yet
@@ -593,6 +740,29 @@ function WorkingTreeDiff({
     );
   const refreshing =
     write !== null && (settled === null || diffBehind || statusWaiting);
+  // An effective whitespace flip can land the read on an answer cached before
+  // it, so writes hold until the diff has new data (`whitespaceFlipHeld`).
+  // Captured before paint, so the flip's first frame never shows them live.
+  const [wsFlip, setWsFlip] = useState<WhitespaceFlip | null>(null);
+  const flipSeenRef = useRef(hideWhitespace);
+  useLayoutEffect(() => {
+    if (flipSeenRef.current === hideWhitespace) return;
+    flipSeenRef.current = hideWhitespace;
+    const entries = queryClient.getQueryCache().findAll({
+      queryKey: repoKeys.diff(repoPath, file.path, file.staged),
+      exact: false,
+    });
+    setWsFlip({
+      stamps: new Set(entries.map((q) => q.state.dataUpdatedAt)),
+      marks: new Set(entries.map((q) => answerMark(q.state))),
+    });
+  }, [hideWhitespace, queryClient, repoPath, file.path, file.staged]);
+  const flipHeld = whitespaceFlipHeld(wsFlip, diff);
+  if (wsFlip !== null && !flipHeld) setWsFlip(null);
+  // Fetched once more below while nothing has answered since the flip; an
+  // error answer ends the retry but not the hold.
+  const flipUnanswered =
+    flipHeld && wsFlip !== null && !answeredSince(diff, wsFlip.marks);
   const onSide = file.staged
     ? liveEntry?.staged != null
     : liveEntry?.unstaged != null;
@@ -611,11 +781,13 @@ function WorkingTreeDiff({
   const refetchDiff = diff.refetch;
   const refetchStatus = status.refetch;
   useEffect(() => {
-    if (diffBehind && diffIdle) void refetchDiff({ cancelRefetch: false });
+    if ((diffBehind || flipUnanswered) && diffIdle)
+      void refetchDiff({ cancelRefetch: false });
     if (statusWaiting && statusIdle)
       void refetchStatus({ cancelRefetch: false });
   }, [
     diffBehind,
+    flipUnanswered,
     diffIdle,
     statusWaiting,
     statusIdle,
@@ -645,6 +817,10 @@ function WorkingTreeDiff({
   // The fire-time belt reads this, never a handler's own `diff.data`: every
   // handler below closes over a render where the flag may still have been false.
   const liveDiffRef = useLatestRef(diff.data);
+  // Hidden whitespace turns every write off: the setting for the read on its
+  // way, the data's own mark for the diff on screen. The belts read both refs.
+  const whitespaceOff = hideWhitespace || whitespaceWritesOff(diff.data);
+  const hideWhitespaceRef = useLatestRef(hideWhitespace);
 
   // A truncated parse could cut a hunk in half — never offer to apply one.
   // Untracked text files line-stage too: `git apply --cached` of a subset of a
@@ -707,12 +883,22 @@ function WorkingTreeDiff({
   }, [leftSide, emptied]);
   // `busy` is computed above the early return because the hotkey
   // registrations below run unconditionally and read it.
-  const busy =
+  const writeHeld =
     applyPatch.isPending ||
     applyPartial.isPending ||
     discardUntracked.isPending ||
     refreshing ||
     kept;
+  const busy = writeHeld || flipHeld;
+  const busyReason =
+    HELD_DIFF_REASON[
+      heldDiffCause({
+        flipHeld,
+        answeredSinceFlip: flipHeld && !flipUnanswered,
+        fetching: !diffIdle,
+        otherHold: writeHeld,
+      })
+    ];
   // A selection is valid only against the diff text it was dragged against —
   // stale by text means every consumer sees no selection at the same instant.
   const selection =
@@ -755,6 +941,10 @@ function WorkingTreeDiff({
     if (!hunkWritesAllowed(live)) {
       if (live?.undecodable === true)
         toast.info(UNDECODABLE_NOTE_COPY[stagingSide]);
+      return;
+    }
+    if (whitespaceWritesOff(liveDiffRef.current) || hideWhitespaceRef.current) {
+      toast.info(WHITESPACE_REFUSAL[kind]);
       return;
     }
     writingRef.current = true;
@@ -837,11 +1027,16 @@ function WorkingTreeDiff({
   // Discard lines from an untracked (new) file: remove just those new-side line
   // numbers from the file. A new file is all additions, so there's nothing to
   // reverse-apply (reverse-applying its patch would delete the whole file).
+  // Each line carries the text it showed, which the backend checks first.
   function discardLines(
-    lines: number[],
+    lines: DiscardLine[] | null,
     focus: HunkFocus | null,
     rescue: SelectionPress | null = null,
   ) {
+    if (lines === null) {
+      toast.info(STALE_HUNK_ACTION.discard);
+      return;
+    }
     if (lines.length === 0) return;
     const path = file.path;
     void runWrite(
@@ -898,6 +1093,11 @@ function WorkingTreeDiff({
       return;
     }
     if (writingRef.current) return;
+    // Ahead of the stale-text check, so a press after a flip names the reason.
+    if (whitespaceWritesOff(liveDiffRef.current) || hideWhitespaceRef.current) {
+      toast.info(WHITESPACE_REFUSAL[kind]);
+      return;
+    }
     // A hunk from a stale display would patch lines the user never saw.
     if (forText !== (diff.data?.text ?? "")) {
       toast.info(STALE_HUNK_ACTION[kind]);
@@ -918,7 +1118,7 @@ function WorkingTreeDiff({
         restores: discardRestores,
         forText,
         run: untracked
-          ? () => discardLines(hunkAddedNewLines(hunk), focus)
+          ? () => discardLines(hunkAddedLines(hunk), focus)
           : () => applyHunk(hunk, { cached: false, reverse: true }, focus),
       });
     } else {
@@ -939,6 +1139,9 @@ function WorkingTreeDiff({
   // that held focus: land on the sink. A cold load's first hunk view swaps in
   // from nothing too, so focus that was on <body> then lands there as well.
   useFocusOnControlsSwap(shownView !== null, focusSink);
+  // A flip that re-renders in place (the other mode's diff still cached) takes
+  // the strip or the selection bar out from under focus.
+  useFocusOnControlsSwap(whitespaceOff, focusSink);
   // A confirm pending when the slot is held is dropped, not just hidden: a
   // retarget back to this file must never reopen it.
   if (!interactive && discard !== null) setDiscard(null);
@@ -950,7 +1153,12 @@ function WorkingTreeDiff({
     "stage-selected-lines",
     () =>
       applySelection({ cached: true, reverse: file.staged }, hotkeyPress(true)),
-    interactive && hunkMode && selection !== null && !busy && discard === null,
+    interactive &&
+      hunkMode &&
+      selection !== null &&
+      !busy &&
+      discard === null &&
+      !whitespaceOff,
   );
   useHotkeyAction(
     "clear-line-selection",
@@ -960,7 +1168,12 @@ function WorkingTreeDiff({
         press === null ? null : { ...press, settled: true };
       clearSelection();
     },
-    interactive && hunkMode && selection !== null && !busy && discard === null,
+    interactive &&
+      hunkMode &&
+      selection !== null &&
+      !busy &&
+      discard === null &&
+      !whitespaceOff,
   );
   // Only this toolbar's own arm registers: while no hunk view is shown, the
   // fallback DiffSurface below renders the picker and registers for itself,
@@ -985,6 +1198,35 @@ function WorkingTreeDiff({
     () => setMdView((v) => (v === "raw" ? "preview" : "raw")),
     interactive && canPreview && selection === null && discard === null,
   );
+  // This toolbar's own registration, like the picker's: with no hunk view
+  // shown, the fallback DiffSurface answers for itself.
+  useHotkeyAction(
+    "toggle-hide-whitespace",
+    () => flipWhitespace(!hideWhitespace),
+    interactive && shownView !== null && discard === null,
+  );
+  // This toolbar's own registration too, offered only where its sheet's Diff
+  // display section takes a pick (never under the narrow pane's override).
+  // The layout is app-wide as well, so an open composer refuses it the same way.
+  const diffViewMode = useDiffViewMode(narrowPane);
+  useHotkeyAction(
+    "toggle-diff-view-mode",
+    () => {
+      if (lineComposerOpen()) {
+        toast.info(LAYOUT_COMPOSER_HELD);
+        return;
+      }
+      diffViewMode.write(
+        diffViewMode.effective === "unified" ? "split" : "unified",
+      );
+    },
+    interactive &&
+      shownView !== null &&
+      selection === null &&
+      discard === null &&
+      !previewOn &&
+      !narrowPane,
+  );
   // Any Discard confirm's `run` captured line numbers (or a hunk) at open
   // time — close it the moment the diff text moves on from the text it was
   // opened against (a refetch while the dialog is up), whichever arm opened it.
@@ -998,6 +1240,49 @@ function WorkingTreeDiff({
   // guards above never fire for it; leaving hunk mode clears both here.
   if (!hunkMode && selectionState !== null) setSelectionState(null);
   if (!hunkMode && discard !== null) setDiscard(null);
+  // A file with no whitespace changes keeps byte-identical text across a flip,
+  // so the text-keyed guards never drop a selection or confirm made before it.
+  if (whitespaceOff && selectionState !== null) setSelectionState(null);
+  if (whitespaceOff && discard !== null) setDiscard(null);
+  // A flip announces once, through the status span, after the staging arm is
+  // on screen: armed by a change of the LOADED setting (never its first load
+  // or a mount), worded from the live value, dropped when the answer lands on
+  // the fallback arm.
+  const loadedHide =
+    settings.data === undefined
+      ? undefined
+      : settings.data.diffHideWhitespace === true;
+  const [announcementArmed, setAnnouncementArmed] = useState(false);
+  const [modeAnnouncement, setModeAnnouncement] = useState("");
+  const prevLoadedHide = useRef(loadedHide);
+  useEffect(() => {
+    const prev = prevLoadedHide.current;
+    prevLoadedHide.current = loadedHide;
+    if (prev !== undefined && loadedHide !== undefined && prev !== loadedHide)
+      setAnnouncementArmed(true);
+  }, [loadedHide]);
+  const stagingShown = shownView !== null;
+  // The status span remounts with the arm after a reload, and a live region
+  // that appears already holding its text is often not spoken: the text lands
+  // two frames after the span, worded from the setting at that moment.
+  useEffect(() => {
+    if (!announcementArmed || !stagingShown) return;
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        setModeAnnouncement(
+          hideWhitespaceRef.current
+            ? WHITESPACE_ANNOUNCEMENT.hidden
+            : WHITESPACE_ANNOUNCEMENT.shown,
+        );
+        setAnnouncementArmed(false);
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [announcementArmed, stagingShown]);
+  if (announcementArmed && diff.data !== undefined && shownView === null)
+    setAnnouncementArmed(false);
+  if (shownView === null && modeAnnouncement !== "") setModeAnnouncement("");
+  if (selection !== null && modeAnnouncement !== "") setModeAnnouncement("");
   // The selection bar's rescue lands once its write settled (a Clear at its
   // press) and the bar is gone, on the pane's sink under the landing rule. A
   // mid-write liveText drift or hunk-mode exit leaves focus on <body> until the
@@ -1087,7 +1372,7 @@ function WorkingTreeDiff({
                   variant="secondary"
                   size="xs"
                   disabled={busy}
-                  reason={UPDATING_DIFF_REASON}
+                  reason={busyReason}
                   title={selectionTitle}
                   aria-keyshortcuts={selectionKeyshortcuts}
                   onClick={(e) =>
@@ -1105,7 +1390,7 @@ function WorkingTreeDiff({
                     variant="secondary"
                     size="xs"
                     disabled={busy}
-                    reason={UPDATING_DIFF_REASON}
+                    reason={busyReason}
                     title={selectionTitle}
                     aria-keyshortcuts={selectionKeyshortcuts}
                     onClick={(e) =>
@@ -1122,23 +1407,26 @@ function WorkingTreeDiff({
                     size="xs"
                     className="text-destructive"
                     disabled={busy}
-                    reason={UPDATING_DIFF_REASON}
+                    reason={busyReason}
                     onClick={(e) => {
                       // Armed only when the confirm runs, so Cancel arms none.
                       const press = selectionPress(e.currentTarget, true);
+                      // Texts from the parse the selection was made over, read
+                      // at the press like its numbers.
+                      const lines = untracked
+                        ? untrackedDiscardLines(
+                            parsed?.hunks ?? [],
+                            selection
+                              .filter((s) => s.side === "new")
+                              .map((s) => s.line),
+                          )
+                        : null;
                       setDiscard({
                         label: `${selection.length} selected ${selection.length === 1 ? "line" : "lines"}`,
                         restores: discardRestores,
                         forText: diff.data?.text ?? "",
                         run: untracked
-                          ? () =>
-                              discardLines(
-                                selection
-                                  .filter((s) => s.side === "new")
-                                  .map((s) => s.line),
-                                null,
-                                press,
-                              )
+                          ? () => discardLines(lines, null, press)
                           : () =>
                               applySelection(
                                 { cached: false, reverse: true },
@@ -1155,7 +1443,7 @@ function WorkingTreeDiff({
                 variant="ghost"
                 size="xs"
                 disabled={busy}
-                reason={UPDATING_DIFF_REASON}
+                reason={busyReason}
                 onClick={(e) => {
                   selectionFocusRef.current = {
                     ...selectionPress(e.currentTarget, false),
@@ -1172,9 +1460,9 @@ function WorkingTreeDiff({
               {canPreview && (
                 <MarkdownViewToggle view={mdView} onChange={setMdView} />
               )}
-              {/* The picker and Unified/Split configure the raw diff, so they
-                  leave the cluster while Preview is up — the same swap this
-                  row already does for the selection actions. */}
+              {/* The picker and the Diff options sheet configure the raw diff,
+                  so they leave the cluster while Preview is up — the same swap
+                  this row already does for the selection actions. */}
               {!previewOn && (
                 <>
                   {/* Same treatment as the read-only surface's toolbar: the
@@ -1198,7 +1486,25 @@ function WorkingTreeDiff({
                       }}
                     />
                   </span>
-                  <DiffModeToggle splitDisabled={narrowPane} />
+                  <DiffOptionsSheet
+                    splitDisabled={narrowPane}
+                    stagingSide={stagingSide}
+                    whitespace={{
+                      onToggle: flipWhitespace,
+                      // A flip whose other-mode answer is cold swaps this arm
+                      // for the fallback while it loads, closing the sheet;
+                      // warming it on open keeps the sheet up. prefetchQuery
+                      // never rejects, so a failed warm-up stays silent.
+                      onOpen: () =>
+                        void queryClient.prefetchQuery(
+                          fileDiffQueryOptions(
+                            repoPath,
+                            { ...file, untracked },
+                            !hideWhitespace,
+                          ),
+                        ),
+                    }}
+                  />
                 </>
               )}
             </>
@@ -1209,8 +1515,24 @@ function WorkingTreeDiff({
           visible count above is deliberately not the live region, which would
           announce the same text twice. */}
       <span role="status" aria-live="polite" className="sr-only">
-        {selectionCountText}
+        {selectionCountText || modeAnnouncement}
       </span>
+      {whitespaceOff && !previewOn && (
+        <InfoNote
+          className="shrink-0"
+          action={
+            <button
+              type="button"
+              onClick={() => flipWhitespace(false)}
+              className="shrink-0 font-medium whitespace-nowrap underline underline-offset-2 hover:no-underline"
+            >
+              {SHOW_WHITESPACE_LABEL}
+            </button>
+          }
+        >
+          {WHITESPACE_STRIP_COPY[stagingSide]}
+        </InfoNote>
+      )}
       <div
         ref={scrollPaneRef}
         className="ph-no-capture min-h-0 flex-1 overflow-auto"
@@ -1240,7 +1562,7 @@ function WorkingTreeDiff({
           <>
             {/* The drag-the-line-numbers hint is about the staging gutter, so
                 it stays out of Preview, which has no line numbers at all. */}
-            {(settings.data?.showLineStageHint ?? true) && (
+            {!whitespaceOff && (settings.data?.showLineStageHint ?? true) && (
               <InfoNote
                 action={
                   <button
@@ -1286,7 +1608,9 @@ function WorkingTreeDiff({
               hunks={shownView.hunks}
               staged={file.staged}
               busy={busy}
+              busyReason={busyReason}
               frozen={kept}
+              whitespaceOff={whitespaceOff}
               selection={selection}
               onSelect={(lines, forText) =>
                 setSelectionState(lines === null ? null : { lines, forText })
@@ -1336,11 +1660,18 @@ function WorkingTreeDiff({
             <DisabledReasonButton
               variant="destructive"
               disabled={busy}
-              reason={UPDATING_DIFF_REASON}
+              reason={busyReason}
               onKeyDown={swallowRepeatedActivation}
               onClick={() => {
                 setConfirmClosing(true);
-                discard?.run();
+                // The close effect drops the confirm only once the new text
+                // has committed; a press before then is refused here.
+                if (
+                  discard !== null &&
+                  discardConfirmStale(discard.forText, liveDiffRef.current)
+                )
+                  toast.info(STALE_HUNK_ACTION.discard);
+                else discard?.run();
                 setDiscard(null);
               }}
             >
@@ -1607,11 +1938,38 @@ function hunkChangedLines(hunk: DiffHunk): {
   return { added, deleted };
 }
 
-/** The new-side line numbers of a hunk's added (`+`) lines. Used to discard a
- *  new file's lines by number; for an all-additions (untracked) hunk this is
- *  every body line. */
-function hunkAddedNewLines(hunk: DiffHunk): number[] {
-  return hunkChangedLines(hunk).added;
+/** A hunk's added (`+`) lines, each with its new-side number and text. A new
+ *  file's line discard sends both, so the backend can refuse a file whose
+ *  lines moved since this diff was read; for an untracked hunk this is every
+ *  body line. */
+function hunkAddedLines(hunk: DiffHunk): DiscardLine[] {
+  let newNum = hunkStart(hunk, "new");
+  const added: DiscardLine[] = [];
+  for (const line of hunk.text.split("\n").slice(1)) {
+    if (line === "" || line.startsWith("\\")) continue; // split artifact / "\ No newline"
+    if (line.startsWith("+"))
+      added.push({ line: newNum++, text: line.slice(1) });
+    else if (!line.startsWith("-")) newNum++;
+  }
+  return added;
+}
+
+/** The given new-side line numbers with their texts from `hunks`, or null when
+ *  one isn't an added line there (its text is unknown, so it can't be checked). */
+function untrackedDiscardLines(
+  hunks: readonly DiffHunk[],
+  numbers: readonly number[],
+): DiscardLine[] | null {
+  const texts = new Map(
+    hunks.flatMap(hunkAddedLines).map((l) => [l.line, l.text] as const),
+  );
+  const lines: DiscardLine[] = [];
+  for (const line of numbers) {
+    const text = texts.get(line);
+    if (text === undefined) return null;
+    lines.push({ line, text });
+  }
+  return lines;
 }
 
 /** The selectable line numbers of a whole diff, by side — the `-` lines' old
@@ -1639,8 +1997,12 @@ interface HunkActionProps {
   staged: boolean;
   /** A press's own hold: a write from this pane in flight or refreshing. */
   busy: boolean;
+  /** Why `busy` holds (HELD_DIFF_REASON). */
+  busyReason: string;
   /** The displayed diff trails the text the pane was given. */
   trailing: boolean;
+  /** Whitespace is hidden: every write is off, with its own reason. */
+  whitespaceOff: boolean;
   onHunkAction: (
     hunk: DiffHunk,
     kind: HunkActionKind,
@@ -1658,17 +2020,23 @@ function HunkActionButtons({
   index,
   staged,
   busy,
+  busyReason,
   trailing,
+  whitespaceOff,
   onHunkAction,
 }: HunkActionProps) {
   const rangeId = useId();
-  const held = busy || trailing;
+  const held = busy || trailing || whitespaceOff;
+  const heldReason = busy ? busyReason : UPDATING_DIFF_REASON;
+  const reasonFor = (kind: HunkActionKind) =>
+    whitespaceOff ? WHITESPACE_HUNK_REASON[kind] : heldReason;
   // A refresh's trail delays the held look, so a fast one never blinks it; the
   // vendored Button transitions everything with no reduced-motion arm, hence
   // the explicit duration. Accepted: ARIA_DISABLED_CLASS drops pointer events
   // at once, so a click in that first 100 ms does nothing, and the stale text
   // would refuse it anyway.
-  const heldLook = trailing && !busy && "delay-100 motion-reduce:duration-0";
+  const heldLook =
+    trailing && !busy && !whitespaceOff && "delay-100 motion-reduce:duration-0";
   const fire = (kind: HunkActionKind) => (e: ReactMouseEvent<HTMLElement>) => {
     // The second click of a double-click is ignored: the hold releases within
     // a double-click's interval, by which time the NEXT hunk's button can sit
@@ -1695,7 +2063,7 @@ function HunkActionButtons({
         size="xs"
         className={heldLook || undefined}
         disabled={held}
-        reason={UPDATING_DIFF_REASON}
+        reason={reasonFor(staged ? "unstage" : "stage")}
         aria-describedby={rangeId}
         data-hunk-primary={index}
         onKeyDown={swallowRepeatedActivation}
@@ -1709,7 +2077,7 @@ function HunkActionButtons({
           size="xs"
           className={cn("text-destructive", heldLook)}
           disabled={held}
-          reason={UPDATING_DIFF_REASON}
+          reason={reasonFor("discard")}
           aria-describedby={rangeId}
           data-hunk-secondary={index}
           onKeyDown={swallowRepeatedActivation}
@@ -1777,7 +2145,9 @@ function StagingDiffView({
   hunks,
   staged,
   busy,
+  busyReason,
   frozen,
+  whitespaceOff,
   selection,
   onSelect,
   onHunkAction,
@@ -1799,8 +2169,12 @@ function StagingDiffView({
   hunks: DiffHunk[];
   staged: boolean;
   busy: boolean;
+  /** Why `busy` holds (HELD_DIFF_REASON). */
+  busyReason: string;
   /** The parent is keeping this view up past its data: never rebuild it. */
   frozen: boolean;
+  /** Whitespace is hidden: no hunk or line write and no line selection. */
+  whitespaceOff: boolean;
   selection: SelectedLine[] | null;
   onSelect: (lines: SelectedLine[] | null, forText: string) => void;
   onHunkAction: (
@@ -2067,6 +2441,7 @@ function StagingDiffView({
     syntaxMap,
     customLanguages,
   });
+  const themeRef = useLatestRef<"light" | "dark">(isDark ? "dark" : "light");
   // The diff as displayed, built from the DISPLAY text (the full text still
   // backs every stage/unstage/discard patch; see WorkingTreeDiff). Null while
   // the build is held, so arriving reads never restructure an intermediate
@@ -2082,6 +2457,7 @@ function StagingDiffView({
       displayText,
       { syntaxMap, customLanguages },
       content ?? undefined,
+      themeRef,
     );
     // Rows prebuilt for both layouts, as the library's own mount effect builds
     // them: its view remounts on every rebuild, and rows built only in that
@@ -2101,6 +2477,7 @@ function StagingDiffView({
     holdingBuild,
     holdForGrammar,
     grammarState,
+    themeRef,
   ]);
   const diffFile = useRetained(builtDiffFile, !holdingBuild);
   const shownHighlighter = useRetained(workerHighlighter, !holdingBuild);
@@ -2162,7 +2539,9 @@ function StagingDiffView({
               index={data.hunk}
               staged={staged}
               busy={busy}
+              busyReason={busyReason}
               trailing={trailing}
+              whitespaceOff={whitespaceOff}
               onHunkAction={onDisplayedHunkAction}
             />
           )}
@@ -2175,7 +2554,9 @@ function StagingDiffView({
       split,
       staged,
       busy,
+      busyReason,
       trailing,
+      whitespaceOff,
       onDisplayedHunkAction,
     ],
   );
@@ -2183,6 +2564,11 @@ function StagingDiffView({
   useEffect(() => {
     const container = containerRef.current;
     if (!container || !diffFile) return;
+    // No line selection while whitespace is hidden: nothing could apply it.
+    if (whitespaceOff) {
+      paintLines(container, [], split);
+      return;
+    }
     // The drag's two anchor rows. The library's range is pinned to the side the
     // drag started on and its end sticks at the last row bearing a number there,
     // so the end anchor is tracked below instead. Effect-scoped: the drag dies
@@ -2322,7 +2708,7 @@ function StagingDiffView({
       container.removeEventListener("mouseover", onMouseOver);
       manager.destroy();
     };
-  }, [diffFile, split, shownText, changed]);
+  }, [diffFile, split, shownText, changed, whitespaceOff]);
 
   // Paint the committed selection from state (incl. cleared → []).
   useEffect(() => {
@@ -2486,7 +2872,12 @@ function StagingDiffView({
     container.style.minHeight = hold ? `${heightRef.current}px` : "";
   }, [rowsPending, displayHunks]);
   // After the hold, so the restore measures the rows at their final height.
-  useModeLineAnchor(scrollPaneRef, viewMode, deferredPath, diffFile);
+  const { mark } = useModeLineAnchor(
+    scrollPaneRef,
+    viewMode,
+    deferredPath,
+    diffFile,
+  );
   // Once the hold releases and the refreshed hunks have hosts, focus moves to
   // the Stage/Unstage of the hunk now at the press's index (or the last hunk);
   // `landHunkFocus` decides whether it moves at all. Past a capped diff's
@@ -2719,13 +3110,20 @@ function StagingDiffView({
               index={0}
               staged={staged}
               busy={busy}
+              busyReason={busyReason}
               trailing={trailing}
+              whitespaceOff={whitespaceOff}
               onHunkAction={onDisplayedHunkAction}
             />
           )}
         </HunkHeaderBar>
       )}
+      {mark}
+      {/* Keyed per build: the library clears its on-screen clone during render
+          when the source changes, so a view React keeps across a discarded
+          render would repaint in the light theme. */}
       <DiffView<HunkHeaderData>
+        key={diffFile.getId()}
         diffFile={diffFile}
         // Worker ASTs land as a highlighter PROP, not a rebuild: the view's
         // effect applies them to its own clone, so expansion state survives.
@@ -2756,7 +3154,9 @@ function StagingDiffView({
               index={i}
               staged={staged}
               busy={busy}
+              busyReason={busyReason}
               trailing={trailing}
+              whitespaceOff={whitespaceOff}
               onHunkAction={onDisplayedHunkAction}
             />
           </div>
@@ -2772,7 +3172,7 @@ function StagingDiffView({
         onShowFull={onShowFullClick}
         onButtonKeyDown={swallowRepeatedActivation}
         held={held || contentPending}
-        heldReason={UPDATING_DIFF_REASON}
+        heldReason={busy ? busyReason : UPDATING_DIFF_REASON}
         buttonRef={showFullRef}
       />
     </div>

@@ -10,6 +10,7 @@ import {
   useRef,
 } from "react";
 import { ListRowSkeletons } from "@/components/list-row-skeleton";
+import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -20,6 +21,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { ForgeNotReady } from "@/features/repository/ForgeNotReady";
+import { focusIsLost } from "@/lib/focus-lost";
 import { cn } from "@/lib/utils";
 import { ListCapNote, LoadMoreRow } from "./LoadMoreRow";
 import {
@@ -452,6 +454,11 @@ export function ConversationListPanel<
   remoteCapped?: boolean;
   /** Create dialogs etc. rendered after the list. */
   children?: ReactNode;
+  /** The detail pane's item key: `detailKeyOf` of RepositoryView's deferred
+   *  selection (null = nothing shown). When it turns null with focus lost, the
+   *  list host takes focus; omitted, the list takes none when its detail closes
+   *  (a Retry's rescue still lands on the same host). */
+  detailKey?: string | null;
 }) {
   const {
     stateFilter,
@@ -519,6 +526,7 @@ export function ConversationListPanel<
     remoteCount,
     remoteCapped,
     children,
+    detailKey,
   } = props;
 
   const remoteRow = (item: R) => (
@@ -624,6 +632,27 @@ export function ConversationListPanel<
     !remoteCollapsed &&
       (remoteState === "not-ready" || remoteState === "error"),
   );
+  // Closing the detail unmounts whatever held focus there; the list is where
+  // the keyboard continues. Runs in the commit that unmounts it (the key is the
+  // deferred one the pane renders from), and takes only focus that was lost.
+  // A clear made while the tab is hidden is seen on its next show (layout
+  // effects replay then), so the list takes lost focus at that landing.
+  const listHost = useRef<HTMLDivElement | null>(null);
+  const { hostRef: rescueHostRef } = remoteRescue;
+  const setListHost = useCallback(
+    (node: HTMLDivElement | null) => {
+      listHost.current = node;
+      rescueHostRef(node);
+    },
+    [rescueHostRef],
+  );
+  const lastDetailKey = useRef(detailKey);
+  useLayoutEffect(() => {
+    const was = lastDetailKey.current;
+    lastDetailKey.current = detailKey;
+    if (was == null || detailKey !== null) return;
+    if (focusIsLost()) listHost.current?.focus({ preventScroll: true });
+  }, [detailKey]);
   const remoteContent = ((): ReactNode => {
     switch (remoteState) {
       case "offline":
@@ -810,13 +839,19 @@ export function ConversationListPanel<
                 )
               }
             />
-            <DropdownMenuContent align="end" className="min-w-56">
+            <DropdownMenuContent align="end" className="min-w-56 max-w-80">
+              {/* A disabled row's reason rides its label, and only there: a title
+                  repeating it would be announced twice. */}
               <DropdownMenuItem
                 disabled={newMenu.ghDisabled}
-                title={newMenu.ghReason}
+                title={newMenu.ghDisabled ? undefined : newMenu.ghReason}
+                className={MENU_HELD_ROW_CLASS}
                 onClick={newMenu.onGh}
               >
                 {newMenu.ghLabel}
+                {newMenu.ghDisabled &&
+                  newMenu.ghReason &&
+                  ` — ${newMenu.ghReason}`}
               </DropdownMenuItem>
               <DropdownMenuItem onClick={newMenu.onLocal}>
                 {newMenu.localLabel}
@@ -832,8 +867,13 @@ export function ConversationListPanel<
         </div>
         {/* Both scope controls render null on providers/repos that can't offer
             them, so this row must strip itself when empty — keep them BARE
-            children: a wrapper element would defeat `empty:hidden`. */}
-        <div className="mt-1 flex flex-wrap items-center gap-1 empty:hidden">
+            children: a wrapper element would defeat `empty:hidden`.
+            With the Fork/Upstream pair, the five segments need 309.2px at
+            px-1.5 (7.2px per glyph); below a 316px header (headroom for font
+            load and rounding) the switchers' compact arm drops them to px-1 and
+            shows Needs review as Review, 246px at the 271px floor. CSS-only,
+            keyed on `group/scope` here and the lens switch's data-slot. */}
+        <div className="group/scope mt-1 flex flex-wrap items-center gap-1 empty:hidden">
           {presetControl}
           {lensControl}
         </div>
@@ -860,7 +900,7 @@ export function ConversationListPanel<
         <div
           // The host every remote arm swaps inside, so a Retry's focus lands
           // here, where the arrow keys still reach the list's nav.
-          ref={remoteRescue.hostRef}
+          ref={setListHost}
           tabIndex={-1}
           className="outline-none"
           onKeyDown={onListKeyDown}

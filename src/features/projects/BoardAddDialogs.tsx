@@ -13,12 +13,14 @@ import {
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StateIcon } from "@/features/issues/IssueRelations";
+import { PINNED_DIALOG_CLASS } from "@/features/shortcuts/palette-dialog";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
 import { required, useAppForm } from "@/lib/form";
 import { useBoardCandidates } from "@/lib/git/queries";
 import type { BoardCandidate, RemoteLens } from "@/lib/git/types";
-import { SUBMIT_HINT } from "@/lib/hotkeys/binding";
+import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
+import { fromOtherModal } from "@/lib/hotkeys/open-modal";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { prPill } from "@/lib/pulls/pr-state";
 import { useDebouncedValue } from "@/lib/use-debounced-value";
@@ -368,7 +370,7 @@ export function AddExistingItemsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[85vh] flex-col sm:max-w-2xl">
+      <DialogContent className={cn(PINNED_DIALOG_CLASS, "sm:max-w-2xl")}>
         <DialogHeader>
           <DialogTitle>Add issue or pull request</DialogTitle>
           <DialogDescription>
@@ -393,7 +395,7 @@ export function AddExistingItemsDialog({
             stop and take focus as the selection moves. */}
         <div
           onKeyDown={onListKeyDown}
-          className="max-h-[55vh] min-h-40 overflow-y-auto px-1"
+          className="min-h-40 flex-1 overflow-y-auto px-1"
         >
           {body}
         </div>
@@ -482,7 +484,8 @@ export function NewDraftDialog({
         // global mod+enter action. ALWAYS swallow the chord here; submit only under
         // the gate the button takes.
         onKeyDown={(e) => {
-          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          if (fromOtherModal(e.target, e.currentTarget)) return;
+          if (eventToBinding(e) === "mod+enter") {
             e.preventDefault();
             if (!pending) form.handleSubmit();
           }

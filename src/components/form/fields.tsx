@@ -1,4 +1,5 @@
 import { type ComponentProps, type ReactNode, useEffect, useId } from "react";
+import type { MarkdownHostedImages } from "@/components/markdown/markdown";
 import { MarkdownEditor } from "@/components/markdown-editor";
 import { SelectClipText } from "@/components/select-clip-text";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -13,6 +14,7 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import type { MentionSource } from "@/features/conversations/useMentionCandidates";
+import type { DraftAttachmentsHandle } from "@/lib/attachments/use-draft-attachments";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { useFieldContext } from "@/lib/form-context";
 
@@ -125,6 +127,8 @@ export function MarkdownField({
   textareaClassName,
   actions,
   mentions,
+  attachments,
+  hostedImages,
 }: {
   label?: ReactNode;
   placeholder?: string;
@@ -135,6 +139,10 @@ export function MarkdownField({
   /** Opt in to `@`/`#`/`!` autocomplete — only forms whose forge autolinks the
    *  completed reference pass one. */
   mentions?: MentionSource;
+  /** Opt in to image attachments; see `MarkdownEditor`. */
+  attachments?: DraftAttachmentsHandle;
+  /** Preview's hosted-image source; see `MarkdownEditor`. */
+  hostedImages?: MarkdownHostedImages;
 }) {
   const field = useFieldContext<string>();
   const id = useId();
@@ -149,6 +157,8 @@ export function MarkdownField({
         textareaClassName={textareaClassName}
         actions={actions}
         mentions={mentions}
+        attachments={attachments}
+        hostedImages={hostedImages}
         value={field.state.value}
         onChange={field.handleChange}
       />
@@ -198,6 +208,7 @@ export function SelectControl({
   order,
   annotations,
   sizeToContent = false,
+  placeholder,
 }: {
   label?: ReactNode;
   /** value → display label; rendered in the object's key order unless `order`
@@ -223,6 +234,8 @@ export function SelectControl({
    *  width, capped at 28rem) instead of clamping to the trigger — for long
    *  values like branch names. Overlong options truncate with an ellipsis. */
   sizeToContent?: boolean;
+  /** Text the closed trigger shows while no value is selected. */
+  placeholder?: string;
 }) {
   const id = useId();
   // Opt-in rich rows: wrap the label so it can truncate and leave room for a
@@ -267,7 +280,10 @@ export function SelectControl({
         disabled={disabled}
       >
         <SelectTrigger id={id} className="w-full">
-          <SelectValue onMouseEnter={clipTitleFromText} />
+          <SelectValue
+            placeholder={placeholder}
+            onMouseEnter={clipTitleFromText}
+          />
         </SelectTrigger>
         <SelectContent
           {...(sizeToContent
@@ -327,6 +343,7 @@ export function SelectField({
   order,
   annotations,
   sizeToContent = false,
+  placeholder,
 }: Omit<ComponentProps<typeof SelectControl>, "value" | "onValueChange">) {
   const field = useFieldContext<string>();
   return (
@@ -340,6 +357,7 @@ export function SelectField({
       order={order}
       annotations={annotations}
       sizeToContent={sizeToContent}
+      placeholder={placeholder}
     />
   );
 }

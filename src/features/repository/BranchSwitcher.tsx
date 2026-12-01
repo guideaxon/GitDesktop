@@ -40,6 +40,7 @@ import { RelativeTime } from "@/components/relative-time";
 import { Badge } from "@/components/ui/badge";
 import {
   ContextMenu,
+  ContextMenuCheckboxItem,
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
@@ -61,6 +62,19 @@ import {
 import { clipTitle } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
 import { suppressContextMenu } from "@/lib/context-menu";
+import {
+  DELETE_CONFIRM_RESTORABLE,
+  DELETE_PIN_HELD,
+  DELETE_TIP_MOVED,
+  deleteDismissed,
+  deletedBranchTitle,
+  switchedAndKept,
+} from "@/lib/deleted-branches/copy";
+import { deletedToastOptions } from "@/lib/deleted-branches/restore";
+import {
+  mintDeletedBranch,
+  recordDeletedBranches,
+} from "@/lib/deleted-branches/store";
 import { isDirtyTreeRefusal, presentError } from "@/lib/error-summary";
 import { applyFrozenOrder } from "@/lib/frozen-order";
 import {
@@ -69,28 +83,33 @@ import {
   gitRemotePushUrl,
   gitRemoteUrl,
 } from "@/lib/git/api";
+import { FULL_OID_RE } from "@/lib/git/oid";
 import { normPath } from "@/lib/git/path";
 import {
-  headTrackingMatchesRow,
   rowTrackingMatches,
+  upstreamBranchName,
 } from "@/lib/git/push-tracking";
 import {
   BRANCH_PUSH_ACTIVE_MESSAGE,
+  BRANCH_PUSH_ELSEWHERE_MESSAGE,
   type BranchPushState,
-  branchPublishLabel,
+  branchPreparingLabel,
   branchPushHoldItemReason,
   branchPushHoldReason,
   branchPushLabel,
   branchRewriteStatusOptions,
   carriesAllLocalCommits,
   forgeFeatureReady,
+  headerDetectionFor,
+  type ListedBranchTips,
   nextPushLatch,
-  pendingMutationEntries,
+  publishHoldsBranch,
+  publishHoldsBranchNow,
   REMOTE_BRANCHES_STALE_TIME,
+  refuseWhileBranchPushes,
   refuseWhilePushRuns,
   remoteBranchesOptions,
   repoKeys,
-  repoStatusOptions,
   useBranchAhead,
   useBranchDivergence,
   useBranches,
@@ -104,6 +123,9 @@ import {
   useDiscardAll,
   useForgeStatus,
   useHardResetToCommit,
+  useHeaderDetection,
+  useKeepLocalHookStatus,
+  useListedBranchTips,
   useMergeBranch,
   usePendingBranchPushes,
   usePendingBranchPushIds,
@@ -118,6 +140,7 @@ import {
   useRepoStatus,
   userWorktreesOptions,
   useSetBranchArchived,
+  useSetBranchKeepLocal,
   useStashAll,
   useStashCount,
   useStashPop,
@@ -126,14 +149,9 @@ import {
   useUpdateBranchFrom,
   useUserWorktrees,
 } from "@/lib/git/queries";
-import {
-  branchPushKey,
-  pendingBranchPushesFor,
-} from "@/lib/git/queries/push-writes";
 import { isSessionBranchName } from "@/lib/git/ref-name";
 import type {
   Branch,
-  BranchHead,
   BranchRewriteStatus,
   ForkPrMatch,
   RemoteBranch,
@@ -141,7 +159,6 @@ import type {
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
 import { secondaryClickLabel } from "@/lib/hotkeys/binding";
 import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
-import { focusInOpenModal } from "@/lib/hotkeys/open-modal";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import {
   OFFLINE_ITEM_REASON,
@@ -156,9 +173,9 @@ import {
   type PrAuditState,
   REMOTE_AUDIT_STATE,
 } from "@/lib/pulls/audit";
-import { PR_AUDIT_ICON, PR_NOUN } from "@/lib/pulls/pr-state";
+import { PR_AUDIT_ICON, PR_NOUN, prRef } from "@/lib/pulls/pr-state";
 import { useLocalPrs } from "@/lib/pulls/queries";
-import { useSetRepoLens } from "@/lib/repo-lens/queries";
+import { slugFromRemoteUrl, useSetRepoLens } from "@/lib/repo-lens/queries";
 import {
   useAiConfigured,
   useAiEnabled,
@@ -168,6 +185,8 @@ import {
 import { type ConfirmRequest, useConfirm } from "@/lib/stores/confirm";
 import {
   landedIn,
+  notifyRepoChanged,
+  originNoteFor,
   refuseIfSwitched,
   repoNameFromPath,
 } from "@/lib/stores/notifications";
@@ -181,6 +200,7 @@ import {
   WORKTREE_PROMOTING_MESSAGE,
 } from "@/lib/stores/worktree-removal";
 import { isAppError } from "@/lib/tauri/invoke";
+import { compareInstantsNewestFirst } from "@/lib/time";
 import { errorToastAction, toastError, toastErrorWithNote } from "@/lib/toast";
 import {
   ARIA_DISABLED_CLASS,
@@ -211,9 +231,10 @@ import {
   isLocalUpstream,
   type PushOutcome,
   presenceUnderUrls,
-  pushesBranch,
+  publishUpdatesForkPr,
   pushOutcome,
   pushSuccessCopy,
+  pushWouldCreate,
   remoteHasBranch,
   resolveUpdateFromDefault,
   type UpdateSource,
@@ -223,10 +244,16 @@ import {
 } from "./branch-sync-state";
 import {
   CleanupBranchesDialog,
+  defaultBranchReadFailed,
   prCheckStateFrom,
   worktreeCheckStateFrom,
 } from "./CleanupBranchesDialog";
 import { CreateBranchDialog } from "./CreateBranchDialog";
+import {
+  confirmEntries,
+  discardConfirmCopy,
+  stashConfirmCopy,
+} from "./changes-confirm-copy";
 import {
   baseName,
   PROMOTION_BLOCKS_CHECKOUT,
@@ -234,6 +261,17 @@ import {
 } from "./checkout-copy";
 import { DeleteWorktreeDialog } from "./DeleteWorktreeDialog";
 import { ForkPrPublishGuard } from "./ForkPrPublishGuard";
+import { KeepLocalHookDialog } from "./KeepLocalHookDialog";
+import { KeptLocalChip } from "./KeptLocalChip";
+import {
+  KEEP_LOCAL_HOOK_ITEM,
+  KEEP_LOCAL_ITEM,
+  KEEP_LOCAL_ON_DESCRIPTION,
+  KEEP_LOCAL_PALETTE_NO_BRANCH,
+  KEEP_LOCAL_PALETTE_SESSION,
+  keepLocalOffTitle,
+  keepLocalOnTitle,
+} from "./keep-local-copy";
 import { OperationHistoryDialog } from "./OperationHistoryDialog";
 import { PromoteWorktreeDialog } from "./PromoteWorktreeDialog";
 import {
@@ -243,6 +281,7 @@ import {
 } from "./PublishPendingBanner";
 import {
   askPublishConfirm,
+  noticeLateForkMatch,
   PUBLISH_FORK_CHECK_BOUND_MS,
   PUBLISH_FORK_CHECK_NOTE,
   PUBLISH_FORK_CHECK_REASON,
@@ -251,11 +290,22 @@ import {
   withdrawPublishConfirm,
 } from "./publish-confirm";
 import { RebaseOntoDialog } from "./RebaseOntoDialog";
-import { RenameBranchDialog } from "./RenameBranchDialog";
+import {
+  type RemoteRenameOffer,
+  RenameBranchDialog,
+} from "./RenameBranchDialog";
 import { StashesDialog } from "./StashesDialog";
 import { statusReadFailed } from "./StatusReadError";
 import { SwitchWithChangesDialog } from "./SwitchWithChangesDialog";
 import {
+  deriveMismatchMenu,
+  KEPT_LOCAL_SUFFIX,
+  keptLocalReason,
+  type RowUpstreamFacts,
+  rowNameMismatch,
+  rowPushItem,
+  rowPushTarget,
+  rowSyncIndicator,
   STATUS_PENDING_REASON,
   STATUS_READ_FAILED_REASON,
 } from "./sync-controls-state";
@@ -275,6 +325,11 @@ import {
  *  status-icon hints where the phrase leads a sentence. */
 const secondaryClickCapitalized =
   secondaryClickLabel.charAt(0).toUpperCase() + secondaryClickLabel.slice(1);
+
+/** A list row's upstream facts for the shared indicator and menu derivations. */
+function rowUpstreamFacts(b: Branch): RowUpstreamFacts {
+  return { ...b, upstreamBranch: upstreamBranchName(b.upstreamRemoteRef) };
+}
 
 /** How many closed PRs the branch surfaces scan. Merged state lives only in the
  *  closed list, and gh's default 30 covers too little history for the cleanup
@@ -307,6 +362,9 @@ interface BranchPr {
   /** The branch this PR targets. A merge into anything but the default branch
    *  can't stand in for "merged into the default branch". */
   base: string;
+  /** The PR head commit, unvalidated; null for a local PR or a forge row that
+   *  left it empty. */
+  headSha: string | null;
   select: SelectedPr;
 }
 
@@ -317,6 +375,11 @@ interface PublishDetect {
   remote: string | null;
   repo: string;
 }
+
+/** A row another worktree of this repository is pushing: its spinner label and
+ *  the parenthetical on the items that push it or move its ref. */
+const FOREIGN_PUSH_LABEL = "Pushing from another worktree";
+const FOREIGN_PUSH_ITEM_REASON = "another worktree is pushing";
 
 /** Sentence-initial state words for the badge's own hint — the audit chip's
  *  labels lead with "PR", which reads wrong mid-sentence here. */
@@ -435,7 +498,8 @@ function MenuRow({
         type="button"
         aria-describedby={describedBy}
         className={cn(
-          "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50",
+          // Inset focus: the popup scrolls, so an outset ring is clipped.
+          "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-ring/50 disabled:pointer-events-none disabled:opacity-50",
           ARIA_DISABLED_CLASS,
         )}
       >
@@ -626,6 +690,19 @@ function BranchMenuList({
   );
 }
 
+/** The single delete's pin from its confirm's tips read: the tip to send, or
+ *  why there is none. A tip that isn't a full object id can't pin a delete. */
+function deletePinOf(
+  listed: ListedBranchTips,
+  name: string,
+): { tip: string } | { held: keyof typeof DELETE_PIN_HELD } {
+  if (listed.waiting.has(name)) return { held: "waiting" };
+  if (listed.failed.has(name)) return { held: "failed" };
+  const tip = listed.tips.get(name);
+  if (tip === undefined) return { held: "notListed" };
+  return FULL_OID_RE.test(tip) ? { tip } : { held: "failed" };
+}
+
 export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   const status = useRepoStatus(repoPath);
   const branches = useBranches(repoPath);
@@ -652,6 +729,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   const offlineSuffix = offlineHold ? ` (${OFFLINE_ITEM_REASON})` : "";
   const remotes = useRemotes(repoPath);
   const setBranchArchived = useSetBranchArchived(repoPath);
+  const setBranchKeepLocal = useSetBranchKeepLocal(repoPath);
   const openWorktree = useOpenWorktree();
   const unlockWorktree = useUnlockUserWorktree(repoPath);
   const recovery = useStashReapplyRecovery(repoPath);
@@ -684,33 +762,92 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const shownDeleteTarget = useRetained(deleteTarget);
   // The delete confirm's open session: minted by openDelete with the repo it
-  // opened in, dropped by every close. The confirm is dismissible mid-delete and
-  // this switcher outlives repo switches, so a settle closes only the confirm it
-  // was fired from, never one reopened on a same-named branch here or in another
-  // repo, and a confirm answered after a switch refuses.
-  const deleteSessionRef = useRef<{ repo: string } | null>(null);
+  // opened in, dropped by every close. A repo switch closes the confirm in render
+  // and the first effect below drops the session marked `switched`, so a delete
+  // waiting on a read or the fallback checkout stops even after a switch back.
+  // An unmount (leaving the repo view, or closing the repo) closes the confirm
+  // with the switcher, so the second drops it unmarked and that delete stops as
+  // dismissed, even once the same repo is open again. The confirm is dismissible
+  // mid-delete and this switcher outlives repo switches, so a settle closes only
+  // the confirm it was fired from, never one reopened on a same-named branch here
+  // or in another repo, and a confirm answered after a switch refuses.
+  const deleteSessionRef = useRef<{ repo: string; switched: boolean } | null>(
+    null,
+  );
+  // The session's repo for render: the ref stays the press-time gate.
+  const [deleteSessionRepo, setDeleteSessionRepo] = useState<string | null>(
+    null,
+  );
+  // An effect, not the render-phase repo block: a ref is never written in render.
+  // React flushes it before the next render, so a switch back sees it dropped.
+  useEffect(() => {
+    const session = deleteSessionRef.current;
+    if (session !== null && session.repo !== repoPath) {
+      session.switched = true;
+      deleteSessionRef.current = null;
+    }
+  }, [repoPath]);
+  // No <Activity> hides this switcher, so the cleanup runs only on a real
+  // unmount; the StrictMode mount replay finds no session to drop yet.
+  useEffect(
+    () => () => {
+      deleteSessionRef.current = null;
+    },
+    [],
+  );
   function openDelete(branch: string) {
-    deleteSessionRef.current = { repo: repoPath };
+    deleteSessionRef.current = { repo: repoPath, switched: false };
+    setDeleteSessionRepo(repoPath);
     setDeleteTarget(branch);
   }
   function closeDelete() {
     deleteSessionRef.current = null;
+    setDeleteSessionRepo(null);
     setDeleteTarget(null);
   }
+  // The delete is pinned to the tip read when its confirm opens. The hook
+  // follows this switcher's repo, so its answer pins only while that is still
+  // the session's repo; a press after a switch refuses through refuseIfSwitched.
+  const deleteTips = useListedBranchTips(
+    repoPath,
+    deleteTarget === null ? [] : [deleteTarget],
+    deleteTarget !== null,
+  );
+  const deletePin =
+    deleteTarget !== null && deleteSessionRepo === repoPath
+      ? deletePinOf(deleteTips, deleteTarget)
+      : null;
+  // One delete at a time: the latch is set before the first await, before any
+  // mutation reads pending. The ref gates, since two presses can land before a
+  // re-render; the state holds the confirm's button.
+  const deleteRunningRef = useRef(false);
+  const [deleteRunning, setDeleteRunning] = useState(false);
   // The worktree a branch row offers to remove (resolved from `userWorktrees`).
   const [removeWorktreeTarget, setRemoveWorktreeTarget] =
     useState<UserWorktree | null>(null);
   // The remote-only branch pending a server-side delete confirm. Every confirm
   // below records the repo it opened in (`repo`, or the `…In` value itself): a
-  // confirm answered after a switch away from it refuses.
+  // confirm answered after a switch away from it refuses. `tip` is the row's tip
+  // when the confirm opened: the delete is leased on what the user was shown.
   const [remoteDeleteTarget, setRemoteDeleteTarget] = useState<{
     remote: string;
     name: string;
     repo: string;
+    tip: string | undefined;
   } | null>(null);
   const shownRemoteDeleteTarget = useRetained(remoteDeleteTarget);
   const [discardAllIn, setDiscardAllIn] = useState<string | null>(null);
   const [stashAllIn, setStashAllIn] = useState<string | null>(null);
+  const entriesFor = (repo: string) =>
+    confirmEntries(repo, repoPath, status.data?.entries ?? []);
+  const discardAllCopy = discardConfirmCopy(
+    { kind: "all", repo: discardAllIn ?? repoPath },
+    entriesFor(discardAllIn ?? repoPath),
+  );
+  const stashAllCopy = stashConfirmCopy(
+    { kind: "all", repo: stashAllIn ?? repoPath },
+    entriesFor(stashAllIn ?? repoPath),
+  );
   const [stashPopIn, setStashPopIn] = useState<string | null>(null);
   const [stashesOpen, setStashesOpen] = useState(false);
   // Which view the Stashes dialog opens to — "recoverable" for "Recover lost
@@ -725,12 +862,30 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     repo: string;
   } | null>(null);
   const [rebaseOntoIn, setRebaseOntoIn] = useState<string | null>(null);
+  // The terminal push guard dialog: the repo it opened for and its open-session
+  // token, minted by the menu item or the palette action after the list's close
+  // settles. A close drops the token and keeps the repo, so the dialog stays
+  // mounted for its exit; a repo switch drops the whole state in the render that
+  // switches.
+  const [hookDialog, setHookDialog] = useState<{
+    repo: string;
+    session: object | null;
+  } | null>(null);
+  if (hookDialog !== null && hookDialog.repo !== repoPath) setHookDialog(null);
+  // The live state, readable after an install or remove settles. A layout effect,
+  // so a settle landing between a close's commit and its passive effects reads it
+  // closed. No cleanup: an <Activity> hide would run it and orphan the settle.
+  const hookDialogRef = useRef(hookDialog);
+  useLayoutEffect(() => {
+    hookDialogRef.current = hookDialog;
+  }, [hookDialog]);
   // The publish intercepted by the fork-PR guard, with everything needed to
   // resume it verbatim if the user publishes anyway.
   const [forkGuard, setForkGuard] = useState<{
     match: ForkPrMatch;
     branch: Branch;
     remote?: string;
+    retrack: boolean;
     repo: string;
   } | null>(null);
   // A publish still deciding, with the repo it runs in: from the press until
@@ -794,8 +949,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // Memoized by hand: every downstream memo lists `allBranches` as a dep, so
   // its identity holds per `branches.data` whatever the compiler decides.
   const allBranches = useMemo(
-    () =>
-      (branches.data ?? []).filter((b) => !b.name.startsWith("gd/session/")),
+    () => (branches.data ?? []).filter((b) => !isSessionBranchName(b.name)),
     [branches.data],
   );
   // Archived branches are hidden from the list and the merge picker.
@@ -934,14 +1088,24 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   const repoName = useUiStore((s) => s.repoName);
   const setLens = useSetRepoLens(repoPath);
 
-  const prByBranch = useMemo(() => {
+  const prProvider = gh.data?.provider;
+  // Two maps from one pass: `remote` holds only origin's PRs, for the renamed
+  // copy's fallback below, where a local PR on the old name is someone else's.
+  const prMaps = useMemo(() => {
     const map = new Map<string, BranchPr>();
-    const consider = (branchName: string, cand: BranchPr) => {
-      const cur = map.get(branchName);
+    const remote = new Map<string, BranchPr>();
+    const best = (
+      into: Map<string, BranchPr>,
+      branchName: string,
+      cand: BranchPr,
+    ) => {
+      const cur = into.get(branchName);
       if (!cur || PR_RANK[cand.state] > PR_RANK[cur.state]) {
-        map.set(branchName, cand);
+        into.set(branchName, cand);
       }
     };
+    const consider = (branchName: string, cand: BranchPr) =>
+      best(map, branchName, cand);
     // Remote PRs first, so they win ties against a local PR of equal state.
     for (const pr of [...(openPrs.data ?? []), ...(closedPrs.data ?? [])]) {
       // A cross-repository PR's head lives in a contributor's fork, so it must not
@@ -954,12 +1118,15 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         pr.isDraft && pr.state === "OPEN"
           ? "draft"
           : (REMOTE_AUDIT_STATE[pr.state] ?? "open");
-      consider(pr.headRefName, {
+      const cand: BranchPr = {
         state,
-        label: `#${pr.number}`,
+        label: prRef(prProvider, pr.number),
         base: pr.baseRefName,
+        headSha: pr.headSha || null,
         select: { kind: "remote", id: String(pr.number) },
-      });
+      };
+      consider(pr.headRefName, cand);
+      best(remote, pr.headRefName, cand);
     }
     for (const pr of localPrs.data ?? []) {
       const state: PrAuditState = LOCAL_AUDIT_STATE[pr.status];
@@ -967,30 +1134,59 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         state,
         label: "local",
         base: pr.base,
+        headSha: null,
         select: { kind: "local", id: pr.id },
       });
     }
-    return map;
-  }, [openPrs.data, closedPrs.data, localPrs.data]);
+    return { all: map, remote };
+  }, [openPrs.data, closedPrs.data, localPrs.data, prProvider]);
+  const prByBranch = prMaps.all;
+
+  // A renamed copy (the backend's reflog read) still tracks the origin branch it
+  // was renamed from, whose PR is its own, so the chip falls back to that name.
+  // Only the chip: the Clean up maps below stay keyed by head name.
+  const rowPr = (branch: Branch) => {
+    const own = prByBranch.get(branch.name);
+    if (own !== undefined) return own;
+    if (
+      branch.renamedFromUpstream !== true ||
+      branch.upstreamRemote !== "origin"
+    )
+      return undefined;
+    const upstream = upstreamBranchName(branch.upstreamRemoteRef);
+    return upstream === null ? undefined : prMaps.remote.get(upstream);
+  };
 
   // Branch name → the merged PR that carries it, for the cleanup dialog. Remote
   // PRs only: a local PR's merge is a real git merge, which divergence already
   // sees, and it has no PR number to attribute the badge to. The base must be the
   // default branch — a PR merged into a release branch or a stack parent says
   // nothing about the default branch, which is what that dialog is about. A null
-  // `defaultName` matches nothing, so an unresolved default badges nothing.
+  // `defaultName` matches nothing, so an unresolved default badges nothing. The
+  // head rides along for the dialog's content check.
   const mergedPrByBranch = useMemo(() => {
-    const map = new Map<string, string>();
+    const map = new Map<string, { label: string; headSha: string | null }>();
     for (const [name, pr] of prByBranch) {
       if (
         pr.state === "merged" &&
         pr.select.kind === "remote" &&
         pr.base === defaultName
       )
-        map.set(name, pr.label);
+        map.set(name, { label: pr.label, headSha: pr.headSha });
     }
     return map;
   }, [prByBranch, defaultName]);
+
+  // Branch name → the PR it maps to that closed without merging, any base, for
+  // the cleanup dialog's Closed PR criterion. Remote PRs only, as above; a
+  // branch whose best-ranked PR merged elsewhere carries neither label.
+  const prClosedByBranch = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const [name, pr] of prByBranch)
+      if (pr.state === "closed" && pr.select.kind === "remote")
+        map.set(name, pr.label);
+    return map;
+  }, [prByBranch]);
 
   const prNoun = PR_NOUN[gh.data?.provider ?? "github"];
   /** A row's PR in words: its state, the forge's noun, and the PR's label. */
@@ -1034,6 +1230,23 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     }
     return map;
   }, [userWorktrees.data, activeNorm]);
+  // The same branches with what the cleanup dialog needs to remove their
+  // worktree. Main-workspace entries stay in, so the dialog can tell "held by
+  // main" (never removable) from "not held".
+  const worktreeFacts = useMemo(() => {
+    const map = new Map<
+      string,
+      { path: string; isLocked: boolean; isMain: boolean }
+    >();
+    for (const w of userWorktrees.data ?? [])
+      if (w.branch && normPath(w.path) !== activeNorm)
+        map.set(w.branch, {
+          path: w.path,
+          isLocked: w.isLocked,
+          isMain: w.isMain,
+        });
+    return map;
+  }, [userWorktrees.data, activeNorm]);
   // Cross-worktree state (same fetch as the map above): the main workspace the
   // banner links to, the count the Worktrees row shows, and whether you're
   // currently in a linked (non-main) worktree — where a branch checkout lands
@@ -1063,7 +1276,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       [...allBranches].sort((a, b) => {
         if (a.name === defaultName) return -1;
         if (b.name === defaultName) return 1;
-        return b.lastCommitDate.localeCompare(a.lastCommitDate);
+        return compareInstantsNewestFirst(a.lastCommitDate, b.lastCommitDate);
       }),
     [allBranches, defaultName],
   );
@@ -1077,7 +1290,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // This instance outlives repo switches, and a held cross-repo landing can switch
   // under an open menu: drop the old repo's snapshot and arrow cursor (both name
   // its rows) so the effect below re-snapshots the new list. The filter stays: it
-  // is the user's visible input, and the switch can land mid-keystroke.
+  // is the user's visible input, and the switch can land mid-keystroke. A delete
+  // confirm closes too: back in its repo the tips read re-mints, and its pin would
+  // no longer be the commit read when it opened. So do the Rename and Create
+  // dialogs, whose typed name would otherwise act in the new repo.
   const [orderRepo, setOrderRepo] = useState(repoPath);
   if (orderRepo !== repoPath) {
     setOrderRepo(repoPath);
@@ -1085,6 +1301,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     setActiveBranch(null);
     setMenuTarget(null);
     setRewriteProbe(null);
+    setDeleteTarget(null);
+    setDeleteSessionRepo(null);
+    setRenameTarget(null);
+    setCreateOpen(false);
   }
   const snapshotOrder = () =>
     setFrozenOrder(
@@ -1167,7 +1387,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           (!bq || b.name.toLowerCase().includes(bq)),
       )
       .filter((b) => (seen.has(b.name) ? false : (seen.add(b.name), true)))
-      .sort((a, b) => b.lastCommitDate.localeCompare(a.lastCommitDate));
+      .sort((a, b) =>
+        compareInstantsNewestFirst(a.lastCommitDate, b.lastCommitDate),
+      );
   }, [remoteBranchesQuery.data, localNames, bq]);
   // One gate for the Remote group's render and its arrow-key rows, so the nav
   // list never reaches a row that isn't on screen.
@@ -1213,6 +1435,24 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   const shownMenuRow = useRetained<Branch | RemoteBranch | undefined>(
     menuLocal ?? menuRemote,
   );
+  // The terminal push guard item's read, while the menu is open on a kept-local
+  // row; the dialog observes the same entry while it is open.
+  const hookStatus = useKeepLocalHookStatus(
+    repoPath,
+    branchMenuOpen && menuLocal?.keepLocal === true,
+  );
+  const hookItem = ((): keyof typeof KEEP_LOCAL_HOOK_ITEM => {
+    switch (true) {
+      case hookStatus.isFetching:
+        return "checking";
+      case hookStatus.data !== undefined:
+        return hookStatus.data.state === "installed" ? "on" : "block";
+      case hookStatus.isError:
+        return "unknown";
+      default:
+        return "checking";
+    }
+  })();
   // An open menu whose row is gone (deleted, now local, or cleared by a repo
   // switch) closes before that frame paints. Through the actions handle, so
   // both close callbacks run.
@@ -1234,16 +1474,40 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     renameTarget === null
       ? undefined
       : branches.data?.find((b) => b.name === renameTarget);
+  const renameUpstreamBranch = upstreamBranchName(
+    renameRow?.upstreamRemoteRef ?? null,
+  );
   const renameTargetUpstream =
     renameRow &&
     !renameRow.upstreamGone &&
     renameRow.upstreamRemote &&
     renameRow.upstreamRemote !== "." &&
-    renameRow.upstreamRemoteRef?.startsWith("refs/heads/")
-      ? {
-          remote: renameRow.upstreamRemote,
-          branch: renameRow.upstreamRemoteRef.slice("refs/heads/".length),
-        }
+    renameUpstreamBranch !== null
+      ? { remote: renameRow.upstreamRemote, branch: renameUpstreamBranch }
+      : null;
+  // The remote step is offered only for a live upstream of the SAME name on a
+  // listed remote; the backend re-derives every fact at the check.
+  const renameRemoteOffer: RemoteRenameOffer =
+    renameRow &&
+    renameTargetUpstream !== null &&
+    renameTargetUpstream.branch === renameTarget &&
+    (remotes.data ?? []).includes(renameTargetUpstream.remote)
+      ? ((): NonNullable<RemoteRenameOffer> => {
+          const remote = renameTargetUpstream.remote;
+          if (renameRow.upstreamIsRemoteDefault)
+            return { remote, blocked: "remoteDefault" };
+          if (renameRow.keepLocal) return { remote, blocked: "keepLocal" };
+          // A push remote other than the upstream's would publish the new name
+          // there; an unknown routing leaves the call to the backend's check.
+          const pushTarget = rowPushTarget(rowUpstreamFacts(renameRow));
+          if (pushTarget.kind === "to" && pushTarget.remote !== remote)
+            return {
+              remote,
+              blocked: "pushesElsewhere",
+              pushRemote: pushTarget.remote,
+            };
+          return { remote, blocked: null };
+        })()
       : null;
   // The same ref in rev form: a branch by its full ref (a bare name resolves to a
   // same-named tag first); the detached literal stays as it is.
@@ -1395,7 +1659,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // the outcome would never reach the user. Every mutation below follows suit.
   async function setArchived(name: string, archived: boolean) {
     // Unarchiving is exempt, as in the menu's render hold.
-    if (archived && refuseWhileBranchPushes(name)) return;
+    if (archived && refuseWhileRowPushes(name)) return;
     const done = archived ? `Archived ${name}` : `Unarchived ${name}`;
     try {
       await setBranchArchived.mutateAsync({ name, archived });
@@ -1403,6 +1667,38 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     } catch (e) {
       onError(e);
     }
+  }
+
+  // Held in both directions while the row pushes. No await precedes the write,
+  // so it lands in the repo it started in; the toast names that repo once left.
+  async function setKeepLocal(name: string, on: boolean) {
+    if (refuseWhileRowPushes(name)) return;
+    const toggledIn = repoPath;
+    try {
+      await setBranchKeepLocal.mutateAsync({ name, keepLocal: on });
+    } catch (e) {
+      const note = originNoteFor(toggledIn);
+      if (note) toastErrorWithNote(e, note);
+      else onError(e);
+      return;
+    }
+    const { away } = landedIn(toggledIn);
+    if (on)
+      toast.success(`${keepLocalOnTitle(name)}${away}`, {
+        description: KEEP_LOCAL_ON_DESCRIPTION[aiEnabled ? "ai" : "noAi"],
+      });
+    else toast.success(`${keepLocalOffTitle(name)}${away}`);
+  }
+
+  // The dialog opens once the list's close has returned focus to its trigger,
+  // and only in the repo the item was pressed in: a switch meanwhile started
+  // nothing, so it opens nothing and says nothing.
+  async function openKeepLocalHook() {
+    const pinned = repoPath;
+    setOpen(false);
+    await listClose.waitClosed();
+    if (!landedIn(pinned).live) return;
+    setHookDialog({ repo: pinned, session: {} });
   }
 
   async function doUnlockWorktree(path: string) {
@@ -1691,6 +1987,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     // been reopened on another branch, or the same name in another repo.
     const session = deleteSessionRef.current;
     if (!deleteTarget || !session) return;
+    if (deleteRunningRef.current) return;
     const deleteIn = session.repo;
     const clearTarget = () => {
       if (deleteSessionRef.current === session) closeDelete();
@@ -1717,7 +2014,25 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       return;
     }
     // Outside the try, whose `.finally` cleanup would close the confirm.
-    if (refuseWhileBranchPushes(deleteTarget)) return;
+    if (refuseWhileRowPushes(deleteTarget)) return;
+    // A repository publish pushes its checkout's branch by name.
+    const publishHoldsTarget = () =>
+      publishHoldsBranchNow(queryClient, repoPath, deleteTarget, currentName);
+    if (publishHoldsTarget() && refuseWhilePublishing(queryClient, repoPath))
+      return;
+    // The button already holds without a pin; this backstop leaves the confirm
+    // open. The one tip read here is what the delete sends, on both routes.
+    if (deletePin === null || !("tip" in deletePin)) {
+      if (deletePin !== null) toast.info(DELETE_PIN_HELD[deletePin.held]);
+      return;
+    }
+    const expectedTip = deletePin.tip;
+    // Set at the first await: nothing above it can interleave with a press.
+    deleteRunningRef.current = true;
+    setDeleteRunning(true);
+    // The branch a landed fallback checkout left checked out, so a failure
+    // after it says where HEAD went; a failed checkout claims no switch.
+    let switchedTo: string | undefined;
     await (async () => {
       try {
         // Between freeing its branch and checking it out, a promote leaves that
@@ -1726,6 +2041,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           toast.info(PROMOTION_BLOCKS_CHECKOUT);
           return;
         }
+        // The branch a current-branch delete checks out first. Every step past
+        // that checkout runs only once it landed, so a refusal there names it.
+        let fallback: string | undefined;
         // git refuses to delete the checked-out branch: move off it first — onto a
         // branch not already occupied by another worktree (that checkout fails too).
         if (deleteTarget === currentName) {
@@ -1748,20 +2066,27 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           // A mutate past an await builds from the observer's CURRENT options, so
           // the checkout and delete below would act on whichever repo is live now;
           // a switch during the lookup refuses instead.
-          if (
-            refuseIfSwitched(
-              deleteIn,
-              "nothing was deleted",
-              "before the delete started",
-            )
-          )
+          const readOutcome = "nothing was deleted";
+          const readWhen = "before the delete started";
+          if (refuseIfSwitched(deleteIn, readOutcome, readWhen)) return;
+          // A close during the read cancels every step not yet started; one a
+          // switch caused says so in the switch's words, even after a return.
+          if (deleteSessionRef.current !== session) {
+            if (session.switched)
+              notifyRepoChanged(deleteIn, readOutcome, readWhen);
+            else toast.info(deleteDismissed(deleteTarget));
             return;
+          }
           // Inside the try, so the `.finally` clearTarget closes the confirm on
           // this refusal; the one before the try leaves it open.
-          if (refuseWhileBranchPushes(deleteTarget)) return;
+          if (refuseWhileRowPushes(deleteTarget)) return;
+          if (
+            publishHoldsTarget() &&
+            refuseWhilePublishing(queryClient, repoPath)
+          )
+            return;
           const free = (b: string | null | undefined): b is string =>
             Boolean(b) && b !== deleteTarget && !occupied.has(b as string);
-          let fallback: string | undefined;
           if (free(defaultName)) {
             fallback = defaultName;
           } else {
@@ -1782,30 +2107,97 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
             return;
           }
           await checkout.mutateAsync(fallback);
+          switchedTo = fallback;
           // The same for the delete, which starts only after the checkout lands.
-          if (
-            refuseIfSwitched(
-              deleteIn,
-              `${fallback} is checked out and ${deleteTarget} was kept`,
-              `before ${deleteTarget} was deleted`,
-            )
-          )
+          const checkoutOutcome = `${fallback} is checked out and ${deleteTarget} was kept`;
+          const checkoutWhen = `before ${deleteTarget} was deleted`;
+          if (refuseIfSwitched(deleteIn, checkoutOutcome, checkoutWhen)) return;
+          // The checkout can't be recalled, but a close still stops the delete.
+          if (deleteSessionRef.current !== session) {
+            if (session.switched)
+              notifyRepoChanged(deleteIn, checkoutOutcome, checkoutWhen);
+            else toast.info(deleteDismissed(deleteTarget, fallback));
             return;
+          }
           if (
-            refuseWhileBranchPushes(
+            refuseWhileRowPushes(
               deleteTarget,
               `A push is already running — ${fallback} is checked out and ${deleteTarget} was kept.`,
+              `Another worktree is pushing this branch — ${fallback} is checked out and ${deleteTarget} was kept.`,
             )
           )
             return;
+          // The checkout is long enough for a promote to start and free its branch.
+          if (promotionBlocksCheckout(repoPath)) {
+            toast.info(PROMOTION_BLOCKS_CHECKOUT, {
+              description: switchedAndKept(fallback, deleteTarget),
+            });
+            return;
+          }
+          // HEAD is on `fallback` now, so a publish recorded with no branch holds it.
+          if (
+            publishHoldsBranchNow(queryClient, repoPath, deleteTarget, fallback)
+          ) {
+            toast.info(PUBLISH_HOLD_REASON, {
+              description: switchedAndKept(fallback, deleteTarget),
+            });
+            return;
+          }
         }
-        await deleteBranch.mutateAsync(deleteTarget);
-        toast.success(`Deleted ${deleteTarget}`);
+        const outcome = await deleteBranch.mutateAsync({
+          name: deleteTarget,
+          expectedTip,
+        });
+        switch (outcome.status) {
+          case "deleted": {
+            // Closed before the record write, so a second press can't re-enter.
+            clearTarget();
+            // Read by the delete under its own lock: what Restore re-applies.
+            const entry = mintDeletedBranch({
+              name: deleteTarget,
+              tip: outcome.tip,
+              keptLocal: outcome.keptLocal,
+              upstream: outcome.upstream,
+            });
+            const recorded = await recordDeletedBranches(deleteIn, [entry]);
+            const title = deletedBranchTitle(
+              deleteTarget,
+              outcome.tip,
+              landedIn(deleteIn).away,
+            );
+            toast.success(
+              title,
+              deletedToastOptions(
+                queryClient,
+                deleteIn,
+                [entry],
+                new Set(recorded ? [] : [entry.id]),
+                { kind: "success", title, single: true },
+              ),
+            );
+            break;
+          }
+          case "tipMoved":
+            toast.info(
+              DELETE_TIP_MOVED(deleteTarget),
+              switchedTo === undefined
+                ? undefined
+                : { description: switchedAndKept(switchedTo, deleteTarget) },
+            );
+            break;
+          default: {
+            const unhandled: never = outcome;
+            return unhandled;
+          }
+        }
       } catch (e) {
-        onError(e);
+        if (switchedTo === undefined) onError(e);
+        else toastErrorWithNote(e, switchedAndKept(switchedTo, deleteTarget));
       }
     })().finally(() => {
       clearTarget();
+      deleteRunningRef.current = false;
+      setDeleteRunning(false);
     });
   }
 
@@ -1830,6 +2222,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         await deleteRemoteBranch.mutateAsync({
           remote: target.remote,
           name: target.name,
+          expectedTip: target.tip,
         });
         toast.success(
           `Deleted ${target.name} on ${target.remote}${landedIn(target.repo).away}`,
@@ -2250,14 +2643,13 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
 
   // An update moves `target`'s ref, which that branch's own push may be sending,
   // and one of the CURRENT branch merges in place, on the network lock a push
-  // holds. Any other branch updates in a throwaway worktree, off that lock. Read at
-  // fire time, for a menu or shortcut pressed from before the push started.
+  // holds; while the status is unread, any branch may be the current one. Any
+  // other branch updates in a throwaway worktree, off that lock. Read at fire
+  // time, for a menu or shortcut pressed from before the push started.
   function refuseUpdateWhilePushing(target: string): boolean {
-    if (branchPushing(target)) {
-      toast.info(BRANCH_PUSH_ACTIVE_MESSAGE);
-      return true;
-    }
-    return target === currentName && pushAlreadyActive();
+    if (refuseWhileRowPushes(target)) return true;
+    const mayBeInPlace = status.data === undefined || target === currentName;
+    return mayBeInPlace && pushAlreadyActive();
   }
 
   // Pull `target`'s own upstream (e.g. `origin/master`) into it without checking
@@ -2329,7 +2721,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     // move's `expectedTip` refuses only when that branch sits elsewhere. A switch
     // under the prompt refuses instead.
     if (refuseIfSwitched(resetIn, "nothing was reset")) return;
-    if (refuseWhileBranchPushes(branch.name)) return;
+    if (refuseWhileRowPushes(branch.name)) return;
     // Below the confirm: a promote can start while the prompt is open.
     if (promotionBlocksCheckout(repoPath)) {
       toast.info(PROMOTION_BLOCKS_CHECKOUT);
@@ -2366,7 +2758,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       }
       if (refuseIfSwitched(resetIn, "nothing was reset")) return;
       // A push can start during the re-read; the reset moves the tip it sends.
-      if (refuseWhileBranchPushes(branch.name)) return;
+      if (refuseWhileRowPushes(branch.name)) return;
       // No measurable upstream tip proves nothing moved.
       if (fresh.upstreamTip === null) {
         toast.info(UNCONFIRMED_NOTICE(base, branch.name));
@@ -2398,6 +2790,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           hash: tip,
           expectedHead: localTip,
           expectedBranch: branch.name,
+          expectedUpstream: tip,
         });
       } catch (e) {
         onError(e);
@@ -2419,39 +2812,65 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   }
 
   // Push a branch's ref without checking it out — the outbound counterpart of
-  // doUpdateFromUpstream. Whether this publishes (-u) or plain pushes is decided
-  // backend-side from the branch's tracking state. The publish arms pass an
-  // explicit `remote` (the chosen destination); a tracked push passes none and
-  // the backend resolves to the branch's own upstream remote. A tracked push or
-  // a publish the remote already has leaves the list open: a push holds only the
-  // network lock, so the row shows its progress and the rest of the list stays
-  // usable. A publish that would create the branch closes it for its prompt.
-  function doPushBranch(branch: Branch, remote?: string) {
+  // doUpdateFromUpstream. An untracked or gone branch publishes (-u) from its
+  // tracking state alone; `retrack` asks for -u on a TRACKED branch (the mismatch
+  // menu's publish item), which its tracking state can't express. Every push
+  // names its remote: the chosen one, else the row's routed destination, else
+  // the upstream's remote; a row the backend would refuse names none, so its
+  // typed refusal is what the user reads. A tracked push or a publish the remote
+  // already has leaves the list open: a push holds only the network lock, so the
+  // row shows its progress and the rest of the list stays usable. A push that
+  // would create the branch closes it for its prompt.
+  function doPushBranch(branch: Branch, remote?: string, retrack = false) {
     if (
       refuseWhileOffline() ||
       pushAlreadyActive() ||
       refuseWhilePublishing(queryClient, repoPath)
     )
       return;
-    if (willPublish(branch)) void beginPublishBranch(branch, remote);
-    else
-      void runPushBranch(
-        branch,
-        remote,
-        pushOutcome({
-          willPublish: false,
-          create: undefined,
-          presence: undefined,
-        }),
-      );
+    if (refuseWhileSiblingPush(branch.name)) return;
+    if (willPublish({ ...branch, setUpstream: retrack })) {
+      void beginPublishBranch(branch, remote, retrack);
+      return;
+    }
+    const target = rowPushTarget(rowUpstreamFacts(branch));
+    if (remote === undefined && target.kind === "to" && !target.toUpstream) {
+      void beginPushBranchElsewhere(branch, target);
+      return;
+    }
+    const routed = (() => {
+      switch (target.kind) {
+        case "to":
+          return target.remote;
+        case "refused":
+          return undefined;
+        case "unknown":
+          return branch.upstreamRemote ?? undefined;
+      }
+    })();
+    void runPushBranch(
+      branch,
+      remote ?? routed,
+      pushOutcome({
+        willPublish: false,
+        create: undefined,
+        presence: undefined,
+      }),
+      false,
+    );
   }
 
   // One push at a time, re-checked where each network-lock route fires: a menu
   // can be stale under the pointer, and the backend would queue the route behind
   // the push for up to a minute. The shared cache check, plus this switcher's
   // own fork-PR detection, read live from its ref. The publish that owns the
-  // detection passes it as `mine`: its own check is not another push.
+  // detection passes it as `mine`: its own check is not another push. The sync
+  // bar's publish check (a module store) is never `mine`, so it always refuses.
   function pushAlreadyActive(mine?: PublishDetect): boolean {
+    if (headerDetectionFor(repoPath) !== null) {
+      toast.info(BRANCH_PUSH_ACTIVE_MESSAGE);
+      return true;
+    }
     if (publishDetectRef.current === mine)
       return refuseWhilePushRuns(queryClient, repoPath);
     if (publishDetectRef.current?.repo === repoPath) {
@@ -2461,31 +2880,42 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     return refuseWhilePushRuns(queryClient, repoPath);
   }
 
-  // Fire-time hold for routes that move or remove `branch`'s ref: the fork-PR
-  // detection, the latched render read, and the live cache for pushes started
-  // after this render. A HEAD push's recorded start keeps that branch held after
-  // a checkout, and the current branch is held too.
-  function refuseWhileBranchPushes(
+  // A push of `branch` refuses while a sibling worktree of the repository pushes
+  // it; this checkout's own pushes are pushAlreadyActive's. Never the row hold
+  // below: its fork-PR arm would refuse the publish that owns the detection.
+  function refuseWhileSiblingPush(branch: string): boolean {
+    return refuseWhileBranchPushes(
+      queryClient,
+      repoPath,
+      branch,
+      currentNameRef.current,
+    );
+  }
+
+  // Fire-time hold for routes that move or remove `branch`'s ref: this switcher's
+  // fork-PR detection and the latched render read hold on top of the shared live
+  // check, which also sees pushes started after this render or in a sibling
+  // worktree of the repository.
+  function refuseWhileRowPushes(
     branch: string,
-    message = BRANCH_PUSH_ACTIVE_MESSAGE,
+    message?: string,
+    elsewhereMessage?: string,
   ): boolean {
     const detect = publishDetectRef.current;
-    const live = pendingBranchPushesFor(
-      pendingMutationEntries(
-        queryClient
-          .getMutationCache()
-          .findAll({ mutationKey: branchPushKey(repoPath), status: "pending" }),
-      ),
+    return refuseWhileBranchPushes(
+      queryClient,
       repoPath,
+      branch,
+      currentNameRef.current,
+      {
+        message,
+        elsewhereMessage,
+        alsoHeld:
+          (detect?.repo === repoPath && detect.branch === branch) ||
+          headerDetectionFor(repoPath)?.branch === branch ||
+          branchPushing(branch),
+      },
     );
-    if (
-      !(detect?.repo === repoPath && detect.branch === branch) &&
-      !branchPushing(branch) &&
-      !pushesBranch(live, branch, currentNameRef.current)
-    )
-      return false;
-    toast.info(message);
-    return true;
   }
 
   // Publishing a branch that is really a local copy of a fork PR's head pushes a
@@ -2493,11 +2923,20 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // before publishing, and let the guard offer the fork instead. Advisory: a
   // detection failure is indistinguishable from no match and falls through to
   // the publish confirm.
-  async function beginPublishBranch(branch: Branch, remote?: string) {
+  async function beginPublishBranch(
+    branch: Branch,
+    remote?: string,
+    retrack = false,
+  ) {
     const publishIn = repoPath;
+    // The chosen remote, else where the backend routes this branch (its row),
+    // else origin.
+    const target = rowPushTarget(rowUpstreamFacts(branch));
+    const destination =
+      remote ?? (target.kind === "to" ? target.remote : "origin");
     const mine: PublishDetect = {
       branch: branch.name,
-      remote: remote ?? null,
+      remote: destination,
       repo: publishIn,
     };
     publishDetectRef.current = mine;
@@ -2524,13 +2963,25 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     // The guard dialog takes over from the list.
     const openGuard = (match: ForkPrMatch) => {
       setOpen(false);
-      setForkGuard({ match, branch, remote, repo: publishIn });
+      setForkGuard({
+        match,
+        branch,
+        remote: destination,
+        retrack,
+        repo: publishIn,
+      });
     };
+    // The destination's push URL, once read: a match whose head repository and
+    // branch ARE that destination is no separate copy, since the publish updates
+    // that pull request, so it counts as no match.
+    const route = { pushUrl: null as string | null };
+    const updatesForkPr = (m: ForkPrMatch) =>
+      publishUpdatesForkPr(m, route.pushUrl, branch.name, slugFromRemoteUrl);
     // A match lands only on this press's own prompt, still showing, in the repo
-    // it was asked in; anything later is dropped without a word.
+    // it was asked in; a later one is announced once the push lands.
     const onPromptSettle = (m: ForkPrMatch | null) => {
       clearTimeout(timer);
-      if (m === null) {
+      if (m === null || updatesForkPr(m)) {
         useConfirm.getState().setRequestHold(asked, {});
         return;
       }
@@ -2552,11 +3003,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         if (asked !== null) onPromptSettle(m);
         return m;
       });
-    // A named publish with no remote goes to origin (the backend's default). A
-    // branch the destination already has (as of the last fetch) only
-    // fast-forwards and tracks, so only a create asks first; the list mirrors the
-    // destination's FETCH side, so a differing push URL asks too.
-    const destination = remote ?? "origin";
+    // Publish goes where `destination` names, explicitly. A branch it already
+    // has (as of the last fetch) only fast-forwards and tracks, so only a create
+    // asks first; the list mirrors the destination's FETCH side, so a differing
+    // push URL asks too.
     const switchedAway = () =>
       refuseIfSwitched(
         publishIn,
@@ -2582,6 +3032,11 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       releaseMark();
       return;
     }
+    if (refuseWhileSiblingPush(branch.name)) {
+      releaseMark();
+      return;
+    }
+    route.pushUrl = pushUrl;
     const presence = presenceUnderUrls(
       remoteHasBranch(list, destination, branch.name),
       fetchUrl,
@@ -2589,6 +3044,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     );
     const create = willCreateOnRemote({
       upstream: branch.upstream,
+      setUpstream: retrack,
       upstreamGone: branch.upstreamGone,
       remoteHasSameName: presence,
     });
@@ -2608,9 +3064,11 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       if (probe.settled && probe.found) {
         // Also takes over from this switcher's own publish prompt when a
         // repeat press matched while it was up.
-        withdrawPublishConfirm(publishAsk);
-        openGuard(probe.found);
-        return;
+        if (!updatesForkPr(probe.found)) {
+          withdrawPublishConfirm(publishAsk);
+          openGuard(probe.found);
+          return;
+        }
       }
       const answer = askPublishConfirm(
         {
@@ -2622,9 +3080,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
             : null,
           goneUpstream: branch.upstreamGone,
           upstreamRemote: branch.upstreamRemote,
-          upstreamBranch: branch.upstreamRemoteRef?.startsWith("refs/heads/")
-            ? branch.upstreamRemoteRef.slice("refs/heads/".length)
-            : null,
+          upstreamBranch: upstreamBranchName(branch.upstreamRemoteRef),
           heldReason: probe.settled ? undefined : PUBLISH_FORK_CHECK_REASON,
         },
         publishAsk,
@@ -2660,27 +3116,44 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       }
       if (pushAlreadyActive() || refuseWhilePublishing(queryClient, repoPath))
         return;
-      if (match) {
+      if (refuseWhileSiblingPush(branch.name)) return;
+      if (match && !updatesForkPr(match)) {
         withdrawPublishConfirm(publishAsk);
         openGuard(match);
         return;
       }
     }
     // runPushBranch re-checks offline and running pushes at its own entry.
-    void runPushBranch(
+    const ran = runPushBranch(
       branch,
-      remote,
+      destination,
       pushOutcome({ willPublish: true, create, presence }),
+      retrack,
     );
+    // Only a match the guard would have offered counts as late.
+    noticeLateForkMatch({
+      ran,
+      check: check.then((m) => (m === null || updatesForkPr(m) ? null : m)),
+      repo: publishIn,
+      branch: branch.name,
+      remote: destination,
+    });
   }
 
   // `outcome` is decided before the push from last-fetch presence: the push
-  // IPC reports no created-vs-updated signal.
+  // IPC reports no created-vs-updated signal. `tracks`: whether the push sets
+  // or keeps this branch's tracking (false for a copy to another remote).
+  // `remoteBranch` pins the destination branch and turns off `-u` in the
+  // backend, so publishes leave it unset. Resolves true only when the push
+  // mutation resolved.
   async function runPushBranch(
     branch: Branch,
     remote: string | undefined,
     outcome: PushOutcome,
-  ) {
+    retrack = false,
+    tracks = true,
+    remoteBranch?: string,
+  ): Promise<boolean> {
     // The fork-PR guard's "Publish anyway" and the detection's fall-through land
     // here without passing doPushBranch.
     if (
@@ -2688,28 +3161,136 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       pushAlreadyActive() ||
       refuseWhilePublishing(queryClient, repoPath)
     )
-      return;
+      return false;
+    if (refuseWhileSiblingPush(branch.name)) return false;
     const copyRemote = remote ?? "origin";
+    // What the row's Push item named: its routed destination, else the upstream.
+    const target = rowPushTarget(rowUpstreamFacts(branch));
+    const pushedTo =
+      target.kind === "to"
+        ? `${target.remote}/${target.branch}`
+        : branch.upstream;
     const pushedIn = repoPath;
     try {
       await push.mutateAsync({
-        setUpstream: false,
+        setUpstream: retrack,
         branch: branch.name,
         remote,
+        remoteBranch,
+        creates: outcome === "created",
       });
       const { away } = landedIn(pushedIn);
       const copy = pushSuccessCopy({
         outcome,
         branch: branch.name,
         remote: copyRemote,
-        tracks: true,
+        tracks,
         away,
       });
       if (copy) toast.success(copy.title, { description: copy.description });
-      else toast.success(`Pushed ${branch.name} to ${branch.upstream}${away}`);
+      else toast.success(`Pushed ${branch.name} to ${pushedTo}${away}`);
+      return true;
     } catch (e) {
       onError(e);
+      return false;
     }
+  }
+
+  // A tracked row whose push goes to another remote than its upstream's: the
+  // sync bar's bare-push shape. The row paints and holds through this switcher's
+  // detection slot from the press, so a second press refuses at once; a create
+  // asks first, and the push never claims the branch now tracks that copy.
+  async function beginPushBranchElsewhere(
+    branch: Branch,
+    target: { remote: string; branch: string },
+  ) {
+    const pushIn = repoPath;
+    const mine: PublishDetect = {
+      branch: branch.name,
+      remote: target.remote,
+      repo: pushIn,
+    };
+    publishDetectRef.current = mine;
+    setPublishDetect(mine);
+    // Compare-and-clear, so a newer detection keeps its slot.
+    let marked = true;
+    const releaseMark = () => {
+      if (!marked) return;
+      marked = false;
+      if (publishDetectRef.current === mine) publishDetectRef.current = null;
+      setPublishDetect((cur) => (cur === mine ? null : cur));
+    };
+    const switchedAway = () =>
+      refuseIfSwitched(pushIn, "nothing was pushed", "before the push started");
+    const [list, fetchUrl, pushUrl] = await Promise.all([
+      queryClient
+        .fetchQuery(remoteBranchesOptions(pushIn))
+        .catch(() => undefined),
+      gitRemoteUrl(pushIn, target.remote).catch(() => null),
+      gitRemotePushUrl(pushIn, target.remote).catch(() => null),
+    ]);
+    if (switchedAway()) {
+      releaseMark();
+      return;
+    }
+    if (
+      pushAlreadyActive(mine) ||
+      refuseWhilePublishing(queryClient, repoPath)
+    ) {
+      releaseMark();
+      return;
+    }
+    if (refuseWhileSiblingPush(branch.name)) {
+      releaseMark();
+      return;
+    }
+    const presence = presenceUnderUrls(
+      remoteHasBranch(list, target.remote, target.branch),
+      fetchUrl,
+      pushUrl,
+    );
+    const create = pushWouldCreate({
+      pushRemote: target.remote,
+      pushBranch: target.branch,
+      presence,
+    });
+    if (create === true) {
+      setOpen(false);
+      await listClose.waitClosed();
+      releaseMark();
+      if (switchedAway()) return;
+      const ok = await askPublishConfirm(
+        {
+          branch: branch.name,
+          remote: target.remote,
+          pushUrl,
+          visibility: visibilityApplies(target.remote, fetchUrl, pushUrl)
+            ? recordedVisibility(settings.data?.recentRepos, pushIn)
+            : null,
+          goneUpstream: false,
+          upstreamRemote: null,
+          upstreamBranch: null,
+          ...(target.branch === branch.name
+            ? {}
+            : { createdBranch: target.branch }),
+        },
+        publishAsk,
+      );
+      if (!ok) return;
+      if (switchedAway()) return;
+    }
+    releaseMark();
+    // runPushBranch re-checks offline and running pushes at its own entry. The
+    // destination branch is pinned: the backend would otherwise re-derive it
+    // from the upstream it reads at push time.
+    void runPushBranch(
+      branch,
+      target.remote,
+      pushOutcome({ willPublish: create === true, create, presence }),
+      false,
+      false,
+      target.branch,
+    );
   }
 
   // Every in-flight branch update in this repo, branch → base, read from the
@@ -2743,7 +3324,14 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
 
   // Every push in flight in this repo, from the mutation cache, so a reopened
   // list or a switch back still shows a push an earlier render started.
-  const pendingPushes = usePendingBranchPushes(repoPath);
+  // Another worktree's pushes come back marked `foreign`: they only paint and
+  // hold the row they name, and every own-push derivation below skips them.
+  const anyPendingPushes = usePendingBranchPushes(repoPath, { foreign: true });
+  const pendingPushes = anyPendingPushes.filter((p) => !p.foreign);
+  const foreignPushOn = (name: string) =>
+    anyPendingPushes.some(
+      (p) => p.foreign && (p.branch ?? p.startedOn) === name,
+    );
   const pendingPushIds = usePendingBranchPushIds();
   // A HEAD push (the header's plain push) names no branch, so for display each
   // is latched to the branch it recorded starting on, else the one current when
@@ -2770,24 +3358,55 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       ? pushLatch[p.mutationId]
       : null);
   // A publish of THIS repo still deciding counts as a push (see `publishDetect`
-  // for when it lets go): the push it decides comes next.
-  const detectingBranch =
-    publishDetect !== null && publishDetect.repo === repoPath
-      ? publishDetect.branch
-      : null;
+  // for when it lets go): the push it decides comes next. The sync bar's own
+  // publish check counts the same way.
+  const headerDetect = useHeaderDetection(repoPath);
+  const detections = [
+    ...(publishDetect !== null && publishDetect.repo === repoPath
+      ? [publishDetect]
+      : []),
+    ...(headerDetect !== null ? [headerDetect] : []),
+  ];
+  const detectionOn = (name: string) =>
+    detections.find((d) => d.branch === name);
   // "A push is running" in this repo — what one-push-at-a-time and the items
   // that would queue on the network lock hold on.
-  const pushActive = pendingPushes.length > 0 || detectingBranch !== null;
+  const pushActive = pendingPushes.length > 0 || detections.length > 0;
   // A repository publish (from any worktree) holds every push route; the
   // handlers re-check at the press.
-  const publishActive = usePendingPublishes(repoPath).length > 0;
+  const pendingPublishes = usePendingPublishes(repoPath);
+  const publishActive = pendingPublishes.length > 0;
+  // A publish pushes its checkout's branch by name, so that branch's rename,
+  // delete and archive wait for it (the viewer's own HEAD when it recorded none).
+  const publishHolds = (name: string | null) =>
+    publishHoldsBranch(pendingPublishes, name, currentName);
   // Feeds the parked-write copy: a push parked offline is waiting, not running.
   const pushPaused = pendingPushes.some((p) => p.paused);
   const pushOnBranch = (name: string) =>
     pendingPushes.find((p) => pushBranchOf(p) === name);
   const branchPushing = (name: string) =>
-    detectingBranch === name || pushOnBranch(name) !== undefined;
+    detectionOn(name) !== undefined || pushOnBranch(name) !== undefined;
   const currentRowPushing = currentName !== null && branchPushing(currentName);
+  // Opening Rename is the one route a branch's own remote rename in this
+  // checkout leaves open (the dialog shows that run). What else holds it, by
+  // who runs it: "here" (this checkout's other push or check of the branch)
+  // outranks "elsewhere" (another worktree's push or rename of it).
+  const renameHoldOf = (name: string): "here" | "elsewhere" | null => {
+    if (
+      detectionOn(name) !== undefined ||
+      pendingPushes.some((p) => !p.renaming && pushBranchOf(p) === name)
+    )
+      return "here";
+    if (
+      anyPendingPushes.some(
+        (p) => p.foreign && (p.branch ?? p.startedOn) === name,
+      )
+    )
+      return "elsewhere";
+    return null;
+  };
+  const currentRenameHold =
+    currentName === null ? null : renameHoldOf(currentName);
   const currentPushPaused =
     currentName !== null && (pushOnBranch(currentName)?.paused ?? false);
   // The current branch's own push holds the rebases that would rewrite it, with
@@ -2853,11 +3472,15 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // reason — a row must not say it twice.
   const renameCurrentBlockedReason = (() => {
     // A rename moves the ref the running push is sending.
-    if (currentRowPushing) return branchPushHoldReason(pushPaused);
+    if (currentRenameHold === "here") return branchPushHoldReason(pushPaused);
+    if (currentRenameHold === "elsewhere") return BRANCH_PUSH_ELSEWHERE_MESSAGE;
     if (headUnread !== null) return headUnread;
     if (currentName !== null && isSessionBranchName(currentName))
       return "Agent-session branches can't be renamed — renaming one breaks the session's Resume.";
-    return "HEAD is detached — there's no current branch to rename.";
+    if (currentName === null)
+      return "HEAD is detached — there's no current branch to rename.";
+    if (publishHolds(currentName)) return PUBLISH_HOLD_REASON;
+    return null;
   })();
   const deleteCurrentBlockedReason = (() => {
     if (!currentName)
@@ -2868,6 +3491,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     if (isDeletionBlocked(rulesConfig, currentName)) return null;
     // A delete removes the ref the running push is sending.
     if (currentRowPushing) return branchPushHoldReason(pushPaused);
+    if (publishHolds(currentName)) return PUBLISH_HOLD_REASON;
     return null;
   })();
   const updateFromDefaultBlockedReason = (() => {
@@ -2948,8 +3572,6 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   useHotkeyAction(
     "show-branches",
     () => {
-      // Silent: a toast over the modal would be noise, and focus stays put.
-      if (focusInOpenModal()) return;
       if (!open) snapshotOrder();
       setOpen(true);
     },
@@ -2974,29 +3596,40 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       queryKey: repoKeys.branches(pushIn),
     });
   }
+  // Both push-to-origin routes refuse a kept-local branch before their fresh
+  // read; the hotkey stays live so the press says why.
+  function refuseKeptLocalPush(branch: Branch): boolean {
+    if (!branch.keepLocal) return false;
+    toast.info(
+      keptLocalReason(branch.name, willPublish(branch) ? "publish" : "push"),
+    );
+    return true;
+  }
   // The branch list refreshes on focus and after in-app actions, never on the
-  // status poll, so its current row can lag a checkout or tracking change made
-  // outside the app; a fresh status read confirms HEAD before this route acts.
+  // status poll, so its current row can lag a checkout, tracking or push-routing
+  // change made outside the app; a fresh branch-list read confirms HEAD's row
+  // before this route acts.
   async function pushCurrentBranchToOrigin(listed: Branch) {
+    if (refuseKeptLocalPush(listed)) return;
     if (pushHotkeyChecking.current) return;
     // Every value the continuation acts on, pinned before the read: the repo, and
     // the listed row whose name and destination facts decide the push. The fresh
     // read confirms both, since the backend re-reads tracking when it pushes.
     const pushIn = repoPath;
     pushHotkeyChecking.current = true;
-    let fresh: BranchHead | undefined;
+    let freshRows: Branch[] | undefined;
     await (async () => {
       try {
-        // The factory's queryFn straight, never fetchQuery: that joins an
-        // in-flight poll, which may have been spawned before the press.
-        fresh = (await repoStatusOptions(pushIn).queryFn()).branch;
+        // The api read straight, never fetchQuery: that can join a refetch spawned
+        // before the press.
+        freshRows = await gitBranches(pushIn);
       } catch {
         toast.info("Couldn't confirm the current branch — nothing was pushed.");
       }
     })().finally(() => {
       pushHotkeyChecking.current = false;
     });
-    if (fresh === undefined) return;
+    if (freshRows === undefined) return;
     // `push` follows the live repo, so a switch during the read refuses.
     if (
       refuseIfSwitched(pushIn, "nothing was pushed", "before the push started")
@@ -3007,19 +3640,22 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     const liveRow = queryClient
       .getQueryData<Branch[]>(repoKeys.branches(pushIn))
       ?.find((b) => b.isCurrent);
+    const freshRow = freshRows.find((b) => b.isCurrent);
     if (
-      fresh.name !== listed.name ||
+      freshRow?.name !== listed.name ||
       liveRow !== listed ||
-      !headTrackingMatchesRow(fresh, listed)
+      !rowTrackingMatches(freshRow, listed)
     ) {
       refuseWhileListCatchesUp(pushIn);
       return;
     }
+    if (refuseKeptLocalPush(freshRow)) return;
     pushBranchToOrigin(listed, false);
   }
   // Opening the list doesn't refetch it, so the highlighted row's tracking can
   // be just as stale; a fresh branch-list read confirms it before this route acts.
   async function pushListedBranchToOrigin(row: Branch) {
+    if (refuseKeptLocalPush(row)) return;
     if (pushHotkeyChecking.current) return;
     const pushIn = repoPath;
     pushHotkeyChecking.current = true;
@@ -3045,6 +3681,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       refuseWhileListCatchesUp(pushIn);
       return;
     }
+    if (refuseKeptLocalPush(freshRow)) return;
     pushBranchToOrigin(row, true);
   }
   // `fromRow`: the highlighted row of the open list, rather than the current
@@ -3058,23 +3695,79 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       !!branch.upstreamRemote &&
       branch.upstreamRemote !== "origin" &&
       remoteNames.includes(branch.upstreamRemote);
-    // The upstream's exact branch name, from its merge ref: the short upstream
-    // string can't be split (remote names may contain `/`), and a non-branch
-    // upstream (`refs/pull/N/head`) is no cross-name push.
-    const upstreamBranch = branch.upstreamRemoteRef?.startsWith("refs/heads/")
-      ? branch.upstreamRemoteRef.slice("refs/heads/".length)
-      : null;
+    // A branch the backend routes to another remote is never pushed to origin
+    // by this origin-scoped shortcut; the toast names where it goes and only an
+    // item the row really has. A route to the upstream itself with no live Push
+    // item (a start point on that remote) is the tracks-other-remote arm's.
+    const target = rowPushTarget(rowUpstreamFacts(branch));
+    const hasPushItem =
+      rowPushItem(rowUpstreamFacts(branch), remoteNames) === "live";
     if (
-      tracksOrigin &&
-      upstreamBranch !== null &&
-      upstreamBranch !== branch.name
+      target.kind === "to" &&
+      target.remote !== "origin" &&
+      (!target.toUpstream || hasPushItem)
     ) {
+      const dest = `${target.remote}/${target.branch}`;
+      const diverged = branch.upstreamAhead > 0 && branch.upstreamBehind > 0;
+      toast.info(
+        (() => {
+          switch (true) {
+            case fromRow && hasPushItem:
+              return `${branch.name} pushes to ${dest}, not origin — push it from its context menu`;
+            case !fromRow && !diverged:
+              return `${branch.name} pushes to ${dest}, not origin — use the sync bar's Push instead`;
+            default:
+              return `${branch.name} pushes to ${dest}, not origin`;
+          }
+        })(),
+      );
+      return;
+    }
+    // Routed to origin, but not onto the upstream: the row's routed push, which
+    // asks before it creates the branch there.
+    const pushesElsewhere = target.kind === "to" && !target.toUpstream;
+    if (pushesElsewhere && hasPushItem) {
+      doPushBranch(branch);
+      return;
+    }
+    if (
+      pushesElsewhere &&
+      rowPushItem(rowUpstreamFacts(branch), remoteNames) === "held"
+    ) {
+      toast.info(
+        `${branch.name} has diverged — update it from its upstream first`,
+      );
+      return;
+    }
+    // The rows' one different-name predicate (merge-ref split; a non-branch
+    // upstream is no cross-name push). `enabled` guarantees origin exists. A
+    // routed push offers neither the start point's publish nor "track it".
+    const mismatch = pushesElsewhere
+      ? null
+      : rowNameMismatch(rowUpstreamFacts(branch), remoteNames);
+    if (mismatch?.remote === "origin") {
       // An origin push of this branch would land on a differently-named
       // branch, which this origin-scoped shortcut never decides for the user.
+      // A row tracking its start point has no Push item, only the publish.
       toast.info(
-        fromRow
-          ? `${branch.name} tracks ${branch.upstream}, which has a different name — push it from its context menu`
-          : `${branch.name} tracks ${branch.upstream}, which has a different name — use the sync bar's Push instead`,
+        (() => {
+          switch (true) {
+            case fromRow &&
+              mismatch.isRemoteDefault &&
+              remoteHasBranch(
+                remoteBranchesQuery.data,
+                mismatch.remote,
+                branch.name,
+              ) === true:
+              return `${branch.name} tracks ${branch.upstream}, where it started. ${mismatch.remote}/${branch.name} exists, so track it from its context menu`;
+            case fromRow && mismatch.isRemoteDefault:
+              return `${branch.name} tracks ${branch.upstream}, where it started — publish it from its context menu`;
+            case fromRow:
+              return `${branch.name} tracks ${branch.upstream}, which has a different name — push it from its context menu`;
+            default:
+              return `${branch.name} tracks ${branch.upstream}, which has a different name — use the sync bar's Push instead`;
+          }
+        })(),
       );
     } else if (
       tracksOrigin &&
@@ -3109,8 +3802,23 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         `${branch.name} tracks a local branch (${branch.upstream}), not a remote`,
       );
     } else if (tracksOtherKnownRemote) {
+      // A start point on that remote: its menu offers only the publish item.
       toast.info(
-        `${branch.name} tracks ${branch.upstreamRemote} — push it from its context menu`,
+        (() => {
+          switch (true) {
+            case mismatch?.isRemoteDefault &&
+              remoteHasBranch(
+                remoteBranchesQuery.data,
+                mismatch.remote,
+                branch.name,
+              ) === true:
+              return `${branch.name} tracks ${branch.upstream}, where it started. ${mismatch.remote}/${branch.name} exists, so track it from its context menu`;
+            case mismatch?.isRemoteDefault:
+              return `${branch.name} tracks ${branch.upstream}, where it started — publish it as ${mismatch.remote}/${branch.name} from its context menu`;
+            default:
+              return `${branch.name} tracks ${branch.upstreamRemote} — push it from its context menu`;
+          }
+        })(),
       );
     } else {
       // Tracked, but the upstream's remote is no longer configured.
@@ -3145,19 +3853,69 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   );
 
   useHotkeyAction("new-branch", openCreate);
+  // Palette-only. `allBranches` never lists a gd/session row, so that arm
+  // refuses outright rather than waiting for the list.
+  useHotkeyAction("toggle-keep-local", () => {
+    if (!currentName) {
+      toast.info(KEEP_LOCAL_PALETTE_NO_BRANCH);
+      return;
+    }
+    if (isSessionBranchName(currentName)) {
+      toast.info(KEEP_LOCAL_PALETTE_SESSION);
+      return;
+    }
+    const row = allBranches.find((b) => b.name === currentName);
+    if (!row) {
+      refuseWhileListCatchesUp(repoPath);
+      return;
+    }
+    void setKeepLocal(row.name, !row.keepLocal);
+  });
+  // Palette-only, with or without a kept-local branch: the hook reads the marks
+  // only when a push runs. A press while this repo's dialog is open leaves it,
+  // and any write it is running, alone.
+  useHotkeyAction("keep-local-hook", () => {
+    const shown = hookDialogRef.current;
+    if (shown?.repo === repoPath && shown.session !== null) return;
+    void openKeepLocalHook();
+  });
   // The hotkeys a push holds stay live and refuse with the toast, so a press
   // never goes silent; their menu rows hold with a reason instead. The rename,
   // delete and rebase twins wait on the CURRENT branch's push: each moves or
   // removes the ref it is sending.
   function refuseWhileCurrentPushes(): boolean {
-    if (!currentRowPushing) return false;
-    toast.info(BRANCH_PUSH_ACTIVE_MESSAGE);
-    return true;
+    const current = currentNameRef.current;
+    return current !== null && refuseWhileRowPushes(current);
+  }
+  // The rename hotkey's twin of refuseWhileCurrentPushes: the current branch's
+  // own remote rename lets it through, as its menu rows do. `alsoHeld` carries
+  // only this checkout's own holds, so another worktree's reads as elsewhere.
+  function refuseRenameWhilePushes(): boolean {
+    const current = currentNameRef.current;
+    if (current === null) return false;
+    const detect = publishDetectRef.current;
+    return refuseWhileBranchPushes(queryClient, repoPath, current, current, {
+      exceptOwnRename: true,
+      alsoHeld:
+        (detect?.repo === repoPath && detect.branch === current) ||
+        headerDetectionFor(repoPath)?.branch === current ||
+        renameHoldOf(current) === "here",
+    });
   }
   useHotkeyAction(
     "rename-branch",
     () => {
-      if (refuseWhileCurrentPushes()) return;
+      if (refuseRenameWhilePushes()) return;
+      if (
+        publishHoldsBranchNow(
+          queryClient,
+          repoPath,
+          currentName,
+          currentName,
+        ) &&
+        refuseWhilePublishing(queryClient, repoPath)
+      )
+        return;
       if (currentName) openRename(currentName);
     },
     Boolean(currentName) && !isSessionBranchName(currentName ?? ""),
@@ -3166,6 +3924,16 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     "delete-branch",
     () => {
       if (refuseWhileCurrentPushes()) return;
+      if (
+        publishHoldsBranchNow(
+          queryClient,
+          repoPath,
+          currentName,
+          currentName,
+        ) &&
+        refuseWhilePublishing(queryClient, repoPath)
+      )
+        return;
       setOpen(false);
       if (currentName) openDelete(currentName);
     },
@@ -3357,8 +4125,12 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     const rowUpdateBase = updatingBase.get(branch.name);
     // A push (or its fork check) in flight on THIS row holds the items that
     // move or remove its ref; other rows hold only what would queue behind it.
-    const rowDetecting = detectingBranch === branch.name;
+    const rowDetection = detectionOn(branch.name);
+    const rowDetecting = rowDetection !== undefined;
     const rowPush = pushOnBranch(branch.name);
+    // Another worktree's push of this branch, painted read-only.
+    const rowForeign =
+      !rowDetecting && rowPush === undefined && foreignPushOn(branch.name);
     // The worktree (other than the active checkout) this branch occupies, when
     // any — the row's whole worktree menu group hangs off it, and it narrows the
     // object those items act on.
@@ -3368,15 +4140,17 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     return {
       rowUpdateBase,
       rowUpdating: rowUpdateBase !== undefined,
+      rowDetection,
       rowDetecting,
       rowPush,
+      rowForeign,
       rowWorktree,
       // `worktreeByBranch` admits the main workspace (it's a worktree to git,
       // and any checkout other than the active one qualifies), so the strings
       // that NAME this row's holding checkout come from the record instead of
       // saying "worktree" flat.
       rowCopy: rowCheckoutCopy(rowWorktree?.isMain),
-      pr: prByBranch.get(branch.name),
+      pr: rowPr(branch),
     };
   };
 
@@ -3387,17 +4161,25 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     const {
       rowUpdateBase,
       rowUpdating,
-      rowDetecting,
+      rowDetection,
       rowPush,
+      rowForeign,
       rowWorktree,
       rowCopy,
       pr,
     } = branchRowFacts(branch);
+    const target = rowPushTarget(rowUpstreamFacts(branch));
     const rowSpinnerLabel = (() => {
       if (rowUpdating) return `Updating from ${rowUpdateBase}`;
-      if (rowDetecting)
-        return branchPublishLabel(publishDetect?.remote ?? null);
-      if (rowPush !== undefined) return branchPushLabel(rowPush, branch);
+      if (rowDetection !== undefined)
+        return branchPreparingLabel(rowDetection.remote);
+      if (rowPush !== undefined)
+        return branchPushLabel(
+          rowPush,
+          branch,
+          target.kind === "to" ? target : null,
+        );
+      if (rowForeign) return FOREIGN_PUSH_LABEL;
       return null;
     })();
     return (
@@ -3467,6 +4249,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
               {rowCopy.noun}
             </span>
           )}
+          {/* Outside the remotes gate: the mark can be set before a remote
+              exists. Its label joins the row button's accessible name. */}
+          {branch.keepLocal && <KeptLocalChip />}
           {/* Two distinct indicators: the sync indicator shows the
               branch's OWN upstream state in ARROW vocabulary (matching
               the header's Push/Pull counts); the divergence indicator
@@ -3475,95 +4260,79 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
               skipped on a remoteless repo. */}
           {remoteNames.length > 0 &&
             (() => {
-              // A branch tracking a REMOVED remote offers neither Push
-              // nor Publish, so arrows would imply an action the menu
-              // can't honor — muted marker with a no-action title
-              // instead. The `isLocalUpstream` conjunct keeps a
-              // LOCAL-upstream branch (git's `%(upstream:remotename)`
-              // reads `.`) out of this case so its truthful arrows still
-              // show below.
-              if (
-                branch.upstream &&
-                !branch.upstreamGone &&
-                !isLocalUpstream(branch.upstreamRemote) &&
-                !remoteNames.includes(branch.upstreamRemote)
-              ) {
-                const label = `Tracks ${branch.upstream}, but that remote is no longer configured.`;
-                return (
-                  <span
-                    role="img"
-                    aria-label={label}
-                    className="flex shrink-0 items-center text-muted-foreground"
-                    title={label}
-                  >
-                    <CloudSlashIcon className="size-3" />
-                  </span>
-                );
-              }
-              if (branch.upstream && !branch.upstreamGone) {
-                if (branch.upstreamAhead === 0 && branch.upstreamBehind === 0) {
-                  // In sync with the upstream — silence means synced.
-                  return null;
-                }
-                const parts: string[] = [];
-                if (branch.upstreamAhead > 0)
-                  parts.push(`${branch.upstreamAhead} to push`);
-                if (branch.upstreamBehind > 0)
-                  parts.push(`${branch.upstreamBehind} to pull`);
-                const label = `${parts.join(", ")} — vs ${branch.upstream}`;
-                return (
-                  <span
-                    // No text color: inherits the row foreground (a step
-                    // stronger than the muted divergence) and follows the
-                    // hover accent-foreground automatically. The arrow SVGs are
-                    // aria-hidden, so the span carries the name for readers —
-                    // role="img" because aria-label is not valid (nor reliably
-                    // announced) on a generic span.
-                    role="img"
-                    aria-label={label}
-                    className="flex shrink-0 items-center gap-1 text-[11px] tabular-nums"
-                    title={label}
-                  >
-                    {branch.upstreamAhead > 0 && (
-                      <span className="flex items-center gap-0.5">
-                        <ArrowUpIcon className="size-3" weight="bold" />
-                        {branch.upstreamAhead}
-                      </span>
-                    )}
-                    {branch.upstreamBehind > 0 && (
-                      <span className="flex items-center gap-0.5">
-                        <ArrowDownIcon className="size-3" weight="bold" />
-                        {branch.upstreamBehind}
-                      </span>
-                    )}
-                  </span>
-                );
-              }
-              if (branch.upstreamGone) {
-                const label = `Upstream ${branch.upstream} was deleted on the remote — likely merged. ${secondaryClickCapitalized} to publish again or delete.`;
-                return (
-                  <span
-                    role="img"
-                    aria-label={label}
-                    className="flex shrink-0 items-center text-muted-foreground"
-                    title={label}
-                  >
-                    <CloudXIcon className="size-3" />
-                  </span>
-                );
-              }
-              // !branch.upstream
-              const publishHint = `Local only — never published. ${secondaryClickCapitalized} to publish.`;
-              return (
-                <span
-                  role="img"
-                  aria-label={publishHint}
-                  className="flex shrink-0 items-center text-muted-foreground"
-                  title={publishHint}
-                >
-                  <CloudSlashIcon className="size-3" />
-                </span>
+              const sync = rowSyncIndicator(
+                rowUpstreamFacts(branch),
+                remoteNames,
+                secondaryClickCapitalized,
+                branch.upstreamRemote !== null &&
+                  remoteHasBranch(
+                    remoteBranchesQuery.data,
+                    branch.upstreamRemote,
+                    branch.name,
+                  ) === true,
               );
+              switch (sync.kind) {
+                case "none":
+                  return null;
+                case "arrows":
+                  return (
+                    <span
+                      // No text color: inherits the row foreground (a step
+                      // stronger than the muted divergence) and follows the
+                      // hover accent-foreground automatically. The arrow SVGs
+                      // are aria-hidden, so the span carries the name for
+                      // readers — role="img" because aria-label is not valid
+                      // (nor reliably announced) on a generic span. A named
+                      // upstream may shrink; its label already names it.
+                      role="img"
+                      aria-label={sync.label}
+                      className={cn(
+                        "flex items-center gap-1 text-[11px] tabular-nums",
+                        sync.upstreamName === null ? "shrink-0" : "min-w-0",
+                      )}
+                      title={sync.label}
+                    >
+                      {sync.ahead > 0 && (
+                        <span className="flex items-center gap-0.5">
+                          <ArrowUpIcon className="size-3" weight="bold" />
+                          {sync.ahead}
+                        </span>
+                      )}
+                      {sync.behind > 0 && (
+                        <span className="flex items-center gap-0.5">
+                          <ArrowDownIcon className="size-3" weight="bold" />
+                          {sync.behind}
+                        </span>
+                      )}
+                      {sync.upstreamName !== null && (
+                        <span
+                          className="min-w-0 truncate"
+                          onMouseEnter={clipTitle(sync.upstreamName)}
+                        >
+                          {sync.upstreamName}
+                        </span>
+                      )}
+                    </span>
+                  );
+                default:
+                  // Muted markers with a no-arrow title: a deleted upstream
+                  // wears CloudX, the rest (never published, a start point,
+                  // a removed remote) CloudSlash.
+                  return (
+                    <span
+                      role="img"
+                      aria-label={sync.label}
+                      className="flex shrink-0 items-center text-muted-foreground"
+                      title={sync.label}
+                    >
+                      {sync.kind === "gone" ? (
+                        <CloudXIcon className="size-3" />
+                      ) : (
+                        <CloudSlashIcon className="size-3" />
+                      )}
+                    </span>
+                  );
+              }
             })()}
           {div &&
             (div.ahead > 0 || div.behind > 0) &&
@@ -3639,19 +4408,34 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     // A promotion branch takes its changes through promotions, so the one-click
     // update from the default branch is withheld.
     const rowPromotion = isPromotionBranch(rulesConfig, branch.name);
-    const { rowUpdating, rowDetecting, rowPush, rowWorktree, rowCopy, pr } =
-      branchRowFacts(branch);
-    const rowPushing = rowDetecting || rowPush !== undefined;
+    const {
+      rowUpdating,
+      rowDetecting,
+      rowPush,
+      rowForeign,
+      rowWorktree,
+      rowCopy,
+      pr,
+    } = branchRowFacts(branch);
+    const rowPushing = rowDetecting || rowPush !== undefined || rowForeign;
+    const rowRenameHold = renameHoldOf(branch.name);
     // The push item's own hold: its parked copy says the push waits offline.
-    const rowPushReason = pendingItemReason(
-      rowPush?.paused ?? false,
-      "pushing…",
-    );
+    const rowPushReason = rowForeign
+      ? FOREIGN_PUSH_ITEM_REASON
+      : pendingItemReason(rowPush?.paused ?? false, "pushing…");
     // Every other item it holds: a parked push is what waits, never that item.
-    const rowPushHeldReason = rowPush?.paused
-      ? branchPushHoldItemReason(true)
-      : "pushing…";
+    const rowPushHeldReason = (() => {
+      switch (true) {
+        case rowForeign:
+          return FOREIGN_PUSH_ITEM_REASON;
+        case rowPush?.paused:
+          return branchPushHoldItemReason(true);
+        default:
+          return "pushing…";
+      }
+    })();
     const pushRunningReason = branchPushHoldItemReason(pushPaused);
+    const rowPublishHeld = publishHolds(branch.name);
     // Archiving hides a branch from the branch surfaces, so it's refused for a
     // branch that is somewhere in use: the one you're on, the default, and one
     // another worktree has checked out. Unarchiving is never refused — an
@@ -3662,9 +4446,12 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     // alone holds carry the reason in the label. A structural reason always
     // wins — this arm shows only where nothing else explains the dimming.
     const busySuffix = busy ? " (operation in progress)" : "";
-    // Push and Publish: one push at a time, never while this row updates.
+    // Push and Publish: one push at a time, never while this row updates. Keep
+    // local is structural, so it outranks every transient hold.
     const pushItemSuffix = (() => {
       switch (true) {
+        case branch.keepLocal:
+          return KEPT_LOCAL_SUFFIX;
         case publishActive:
           return ` (${PUBLISH_HOLD_ITEM_REASON})`;
         case rowPushing:
@@ -3678,6 +4465,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       }
     })();
     const pushItemDisabled =
+      branch.keepLocal ||
       rowPushing ||
       rowUpdating ||
       pushActive ||
@@ -3739,6 +4527,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       if (branch.name === defaultName) return "default branch";
       // Ahead of the removal arm, whose null would leave the item enabled.
       if (rowPushing) return rowPushHeldReason;
+      if (rowPublishHeld) return PUBLISH_HOLD_ITEM_REASON;
       if (removals.some((r) => r.branch === branch.name && !r.promotePhase))
         return null;
       if (userWorktrees.data === undefined && !userWorktrees.isError)
@@ -3746,20 +4535,45 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       if (inWorktree) return rowCopy.blocked;
       return null;
     })();
-    // Outbound sync gating. `pushable` = tracked on a KNOWN remote and ahead →
-    // offer a plain push to that remote (disabled with "(diverged)" when also
-    // behind); the backend resolves to the branch's own upstream remote.
-    // `publishable` = untracked or gone AND at least one remote exists → offer
-    // Publish (one item per remote on a multi-remote repo). Hidden (not disabled)
-    // when in-sync, or tracked on a remote that no longer exists.
-    const upstreamRemote =
-      branch.upstream &&
-      !branch.upstreamGone &&
-      branch.upstreamRemote &&
-      remoteNames.includes(branch.upstreamRemote)
-        ? branch.upstreamRemote
-        : null;
-    const pushable = Boolean(upstreamRemote) && branch.upstreamAhead > 0;
+    // Outbound sync gating. `pushable` = `rowPushItem` offers the plain push (its
+    // doc has the rule: tracked on a KNOWN remote and ahead, or routed to another
+    // remote at any count), labelled with where the backend routes it when that
+    // is known (`target`), held when diverged; ahead and behind stay measured
+    // against the upstream. `publishable` = untracked or gone AND at least one
+    // remote exists → offer Publish (one item per remote on a multi-remote
+    // repo). With neither, and no mismatch menu below, the row has no outbound
+    // item (hidden, not disabled).
+    const target = rowPushTarget(rowUpstreamFacts(branch));
+    // A push whose destination is not the upstream (another remote, or a row
+    // whose upstream is not a live branch) copies the branch there, so the
+    // different-name pair and the start-point suppression don't apply to it.
+    const pushesElsewhere = target.kind === "to" && !target.toUpstream;
+    // A different-name upstream follows the sync bar's mismatch menu: no push
+    // into the remote's default branch, and a publish under the row's own name.
+    // The remote-branches read can land after paint and relabel the publish
+    // item to "and track it": same action, destination and confirm.
+    const rowMismatch = pushesElsewhere
+      ? null
+      : rowNameMismatch(rowUpstreamFacts(branch), remoteNames);
+    const mismatchMenu =
+      rowMismatch &&
+      deriveMismatchMenu({
+        branch: branch.name,
+        remote: rowMismatch.remote,
+        remoteBranch: rowMismatch.remoteBranch,
+        ahead: branch.upstreamAhead,
+        behind: branch.upstreamBehind,
+        upstreamIsRemoteDefault: rowMismatch.isRemoteDefault,
+        remoteNewExists:
+          remoteHasBranch(
+            remoteBranchesQuery.data,
+            rowMismatch.remote,
+            branch.name,
+          ) === true,
+        keptLocal: branch.keepLocal,
+      });
+    const pushItem = rowPushItem(rowUpstreamFacts(branch), remoteNames);
+    const pushable = pushItem !== "none";
     const publishable =
       (!branch.upstream || branch.upstreamGone) && remoteNames.length > 0;
     // Publish destinations: origin first, then the rest alphabetical.
@@ -3812,7 +4626,8 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         {(rowUpdateSources.length > 0 ||
           (branch.upstream && branch.upstreamBehind > 0) ||
           pushable ||
-          publishable) && (
+          publishable ||
+          mismatchMenu !== null) && (
           <>
             {rowUpdateSources.map((source) => (
               <ContextMenuItem
@@ -3898,7 +4713,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
                   </ContextMenuItem>
                 );
               })()}
-            {/* Sync-out below sync-in. Push a branch's ref to origin without
+            {/* Sync-out below sync-in. Push a branch's ref to its remote without
                 checking it out — works even when the branch is checked out in
                 another worktree, since a push touches refs, never a working
                 tree (hence deliberately NO inWorktree gate). Diverged branches
@@ -3907,16 +4722,54 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
             {pushable && (
               <ContextMenuItem
                 className={MENU_HELD_ROW_CLASS}
-                disabled={pushItemDisabled || branch.upstreamBehind > 0}
+                disabled={pushItemDisabled || pushItem === "held"}
                 onClick={() => {
                   // The list stays open under the closing menu.
                   fallThroughGuardUntil.current = Date.now() + 300;
                   doPushBranch(branch);
                 }}
               >
-                {branch.upstreamBehind > 0
-                  ? `Push to ${branch.upstream} (diverged)`
-                  : `Push to ${branch.upstream}${pushItemSuffix}`}
+                {(() => {
+                  // A refused route names no destination: pressing it shows
+                  // the backend's refusal.
+                  const pushTo = (() => {
+                    switch (target.kind) {
+                      case "to":
+                        return `Push to ${target.remote}/${target.branch}`;
+                      case "refused":
+                        return "Push";
+                      case "unknown":
+                        return `Push to ${branch.upstream}`;
+                    }
+                  })();
+                  switch (true) {
+                    case branch.keepLocal:
+                      return `${pushTo}${KEPT_LOCAL_SUFFIX}`;
+                    case pushItem === "held" && pushesElsewhere:
+                      return `${pushTo} (diverged from ${branch.upstream})`;
+                    case pushItem === "held":
+                      return `${pushTo} (diverged)`;
+                    default:
+                      return `${pushTo}${pushItemSuffix}`;
+                  }
+                })()}
+              </ContextMenuItem>
+            )}
+            {/* Publish under the row's own name and track it there. A held
+                label already carries its reason; a live one takes the
+                row's push hold. */}
+            {mismatchMenu && (
+              <ContextMenuItem
+                className={MENU_HELD_ROW_CLASS}
+                disabled={mismatchMenu.publish.disabled || pushItemDisabled}
+                onClick={() => {
+                  fallThroughGuardUntil.current = Date.now() + 300;
+                  doPushBranch(branch, mismatchMenu.remote, true);
+                }}
+              >
+                {mismatchMenu.publish.disabled
+                  ? mismatchMenu.publish.label
+                  : `${mismatchMenu.publish.label}${pushItemSuffix}`}
               </ContextMenuItem>
             )}
             {/* Publish an unpushed / upstream-deleted branch: one remote → a
@@ -3964,7 +4817,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         )}
         <ContextMenuItem
           className={MENU_HELD_ROW_CLASS}
-          disabled={rowUpdating || rowPushing}
+          disabled={rowUpdating || rowRenameHold !== null || rowPublishHeld}
           onClick={() => openRename(branch.name)}
         >
           Rename branch…
@@ -3972,8 +4825,12 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
             switch (true) {
               case rowUpdating:
                 return " (updating…)";
-              case rowPushing:
+              case rowRenameHold === "here":
                 return ` (${rowPushHeldReason})`;
+              case rowRenameHold === "elsewhere":
+                return ` (${FOREIGN_PUSH_ITEM_REASON})`;
+              case rowPublishHeld:
+                return ` (${PUBLISH_HOLD_ITEM_REASON})`;
               default:
                 return "";
             }
@@ -3993,6 +4850,33 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
             ? archiveLabel
             : `${archiveLabel} (${archiveBlockedReason})`}
         </ContextMenuItem>
+        <ContextMenuCheckboxItem
+          checked={branch.keepLocal}
+          closeOnClick
+          className={MENU_HELD_ROW_CLASS}
+          disabled={rowPushing}
+          onClick={() => void setKeepLocal(branch.name, !branch.keepLocal)}
+        >
+          {rowPushing
+            ? `${KEEP_LOCAL_ITEM} (${rowPushHeldReason})`
+            : KEEP_LOCAL_ITEM}
+        </ContextMenuCheckboxItem>
+        {branch.keepLocal && (
+          // The slot waits disabled, with no handler, until the read answers:
+          // an enabled item never changes meaning under the pointer, and a
+          // failed read opens its own dialog state, never "not installed".
+          <ContextMenuItem
+            className={MENU_HELD_ROW_CLASS}
+            disabled={hookItem === "checking"}
+            onClick={
+              hookItem === "checking"
+                ? undefined
+                : () => void openKeepLocalHook()
+            }
+          >
+            {KEEP_LOCAL_HOOK_ITEM[hookItem]}
+          </ContextMenuItem>
+        )}
         <ContextMenuSeparator />
         {rowWorktree && (
           <>
@@ -4090,7 +4974,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         )}
         <ContextMenuItem
           className={MENU_HELD_ROW_CLASS}
-          disabled={deletionBlocked || inWorktree || rowPushing}
+          disabled={
+            deletionBlocked || inWorktree || rowPushing || rowPublishHeld
+          }
           onClick={() => {
             setOpen(false);
             openDelete(branch.name);
@@ -4104,6 +4990,8 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
                 return `Delete branch… (${rowCopy.held})`;
               case rowPushing:
                 return `Delete branch… (${rowPushHeldReason})`;
+              case rowPublishHeld:
+                return `Delete branch… (${PUBLISH_HOLD_ITEM_REASON})`;
               default:
                 return "Delete branch…";
             }
@@ -4176,6 +5064,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
               remote: branch.remote,
               name: branch.name,
               repo: repoPath,
+              tip: branch.tip,
             });
           }}
         >
@@ -4183,10 +5072,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
             switch (true) {
               case deletionBlocked:
                 return `Delete on ${branch.remote}… (protected)`;
-              case publishActive:
-                return `Delete on ${branch.remote}… (${PUBLISH_HOLD_ITEM_REASON})`;
               case pushActive:
                 return `Delete on ${branch.remote}… (${branchPushHoldItemReason(pushPaused)})`;
+              case publishActive:
+                return `Delete on ${branch.remote}… (${PUBLISH_HOLD_ITEM_REASON})`;
               default:
                 return `Delete on ${branch.remote}…${offlineSuffix}`;
             }
@@ -4214,7 +5103,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         return (
           <button
             type="button"
-            className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11px] text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+            className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11px] text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-ring/50"
             onClick={() => setShowArchived((v) => !v)}
           >
             <CaretDownIcon
@@ -4230,7 +5119,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         return (
           <button
             type="button"
-            className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11px] text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+            className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11px] text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-ring/50"
             onClick={() => setShowRemote((v) => !v)}
             title="Branches on your remotes you haven't checked out yet"
           >
@@ -4412,7 +5301,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           >
             <Popover.Popup
               ref={branchPopupRef}
-              className="w-108 rounded-none bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10"
+              // Bounded by the space the positioner leaves, scrolling itself so
+              // the footer rows stay reachable in a short window.
+              className="relative max-h-[var(--available-height)] w-108 overflow-x-hidden overflow-y-auto rounded-none bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10"
               // Arrow keys move through the branch rows whether focus is on the
               // filter input, a row, or the popup itself (Esc/Tab pass through).
               onKeyDown={onBranchKeyDown}
@@ -4577,9 +5468,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
                 <MenuRow onClick={openCreate}>New branch…</MenuRow>
                 <MenuRow
                   disabled={
-                    currentRowPushing ||
+                    currentRenameHold !== null ||
                     !currentName ||
-                    isSessionBranchName(currentName)
+                    isSessionBranchName(currentName) ||
+                    publishHolds(currentName)
                   }
                   reason={renameCurrentBlockedReason}
                   onClick={() => {
@@ -4594,7 +5486,8 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
                   disabled={
                     !currentName ||
                     isDeletionBlocked(rulesConfig, currentName) ||
-                    currentRowPushing
+                    currentRowPushing ||
+                    publishHolds(currentName)
                   }
                   reason={deleteCurrentBlockedReason}
                   onClick={() => {
@@ -4621,7 +5514,8 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
                     WorktreesDialog instance and the one "worktrees" handler, so
                     a second mount here would stack a duplicate dialog on top of
                     it, and a second registration would shadow the ⋮ menu's
-                    handler (dispatch runs the newest enabled one). Direct call
+                    handler (dispatch runs the newest enabled entry within its
+                    tier). Direct call
                     in the same tick, as RepoSwitcher's rows do — the palette's
                     setTimeout exists for closing a MODAL, which a popover
                     isn't. */}
@@ -4826,6 +5720,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         repoPath={repoPath}
         target={renameTarget}
         targetUpstream={renameTargetUpstream}
+        remoteRename={renameRemoteOffer}
         currentName={currentName}
         onClose={() => setRenameTarget(null)}
         aiEnabled={aiEnabled}
@@ -4844,15 +5739,19 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         open={cleanupOpen}
         onClose={() => setCleanupOpen(false)}
         branches={allBranches}
-        defaultBranch={defaultName}
+        // undefined only while the default-branch read is loading; null once
+        // it settled with none or with an error, which only the query can
+        // tell apart: a failed read lists nothing, a null answer still lists.
+        defaultBranch={defaultBranch.isPending ? undefined : defaultName}
+        defaultBranchFailed={defaultBranchReadFailed(defaultBranch)}
         currentBranch={currentName}
         isProtected={(name) => isDeletionBlocked(rulesConfig, name)}
         // Until both rules scopes land, `isProtected` excludes nothing, so the
         // dialog holds its list rather than offering a branch a rule refuses.
         rulesSettling={rulesSettling}
-        isInWorktree={(name) => worktreeByBranch.has(name)}
-        // From the removal store, not the worktree read: `isInWorktree` still
-        // matches a worktree git lists until its removal finishes, and that
+        worktreeFacts={worktreeFacts}
+        // From the removal store, not the worktree read: `worktreeFacts` still
+        // lists a worktree git lists until its removal finishes, and that
         // read is gated on this menu or the dialog being open, so it can lag —
         // either way the exclusion holds a branch already on its way out. A
         // promote's removal (`promotePhase`) doesn't count: it frees the branch
@@ -4865,6 +5764,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         // exclusion that isn't answering yet.
         worktreeCheckState={worktreeCheckStateFrom(userWorktrees)}
         prMergedByBranch={mergedPrByBranch}
+        prClosedByBranch={prClosedByBranch}
         // Only the closed list carries merged PRs, and `canGh` is what says the
         // query runs at all — so the dialog is told which of the four it got,
         // never-ran included.
@@ -4884,17 +5784,28 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
             only on it.
             {shownDeleteTarget === currentName &&
               " You'll be switched to another branch first."}
+            {DELETE_CONFIRM_RESTORABLE}
           </>
         }
         confirmLabel="Delete"
         confirmVariant="destructive"
-        // This branch's push only: a local delete takes no network lock.
-        heldReason={
-          deleteTarget !== null && branchPushing(deleteTarget)
-            ? branchPushHoldReason(pushOnBranch(deleteTarget)?.paused ?? false)
-            : undefined
-        }
-        pending={deleteBranch.isPending || checkout.isPending}
+        // This branch's push first (a local delete takes no network lock),
+        // then a publish of the checked-out branch, then a missing pin.
+        heldReason={(() => {
+          switch (true) {
+            case deleteTarget !== null && branchPushing(deleteTarget):
+              return branchPushHoldReason(
+                pushOnBranch(deleteTarget)?.paused ?? false,
+              );
+            case publishHolds(deleteTarget):
+              return PUBLISH_HOLD_REASON;
+            case deletePin !== null && "held" in deletePin:
+              return DELETE_PIN_HELD[deletePin.held];
+            default:
+              return undefined;
+          }
+        })()}
+        pending={deleteRunning || deleteBranch.isPending || checkout.isPending}
         onConfirm={doDelete}
       />
 
@@ -4961,8 +5872,8 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       <ConfirmDialog
         open={discardAllIn !== null}
         onCancel={() => setDiscardAllIn(null)}
-        title="Discard all changes?"
-        body="All uncommitted changes are discarded: tracked files reset to the last commit, untracked files move to the recycle bin."
+        title={discardAllCopy.title}
+        body={discardAllCopy.body}
         confirmLabel="Discard all"
         confirmVariant="destructive"
         pending={discardAll.isPending}
@@ -4972,10 +5883,8 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       <ConfirmDialog
         open={stashAllIn !== null}
         onCancel={() => setStashAllIn(null)}
-        title="Stash all changes?"
-        body={
-          'Sets your working tree back to the last commit and saves all uncommitted changes — including untracked files — to the stash. "Pop latest stash" restores them.'
-        }
+        title={stashAllCopy.title}
+        body={stashAllCopy.body}
         confirmLabel="Stash changes"
         pending={stashAll.isPending}
         onConfirm={doStashAll}
@@ -5039,9 +5948,24 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
                 create: undefined,
                 presence: undefined,
               }),
+              forkGuard.retrack,
             );
         }}
       />
+
+      {hookDialog && (
+        // Keyed and bound to the repo it opened for, never the live one.
+        <KeepLocalHookDialog
+          key={hookDialog.repo}
+          repoPath={hookDialog.repo}
+          open={hookDialog.session !== null}
+          session={hookDialog.session}
+          isLiveSession={(s) => hookDialogRef.current?.session === s}
+          onOpenChange={(o) => {
+            if (!o) setHookDialog((d) => d && { ...d, session: null });
+          }}
+        />
+      )}
 
       <SwitchWithChangesDialog
         target={switchTarget}

@@ -1,6 +1,6 @@
 [package]
 name = "gitdesktop"
-version = "0.13.8"
+version = "0.16.0"
 description = "A fast, native desktop Git client"
 authors = ["theBGuy"]
 edition = "2021"
@@ -31,6 +31,10 @@ tauri-plugin-window-state = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Workflow-dispatch input parsing (github::workflow_inputs): forbid(unsafe) pure-Rust
+# YAML with parse budgets and capped alias replay on by default, and anchors supported
+# (GitHub Actions accepts them). Deserialize-only; the yml comes from the forge.
+serde-saphyr = { version = "2.1.1", default-features = false, features = ["deserialize"] }
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 trash = "5"
 tokio = { version = "1", features = ["process", "time", "macros", "sync", "rt-multi-thread", "io-std", "net"] }
@@ -55,6 +59,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # `sha1_hex(file_path)_<old_pos>_<new_pos>` (see forge/gitlab.rs `gl_line_code`).
 # RustCrypto sha1 — hashing only, no extra default features needed.
 sha1 = "0.11"
+# SHA-256 repositories' git blob ids (forge/pr_content.rs), on the same digest 0.11.
+sha2 = "0.11"
 # The AI-ignore gitignore engine evaluates patterns in a throwaway EMPTY repo, so
 # only the user's patterns apply (git::ai_ignore). TempDir gives it an
 # unpredictable, exclusively-created path: a guessable one in a shared /tmp lets a
@@ -78,16 +84,21 @@ tauri-plugin-updater = "2"
 winreg = "0.56"
 # Broadcasting WM_SETTINGCHANGE so a freshly-added PATH entry (the "add gitdesktop
 # to PATH" launcher) reaches new terminals without a logout (path_launcher.rs), and
-# job objects so a timed-out git takes its whole process tree with it (runner.rs).
+# job objects so an abandoned child takes its whole process tree with it (proc_tree.rs).
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_System_JobObjects",
   "Win32_UI_WindowsAndMessaging",
 ] }
+# Windows-only because WebView2's web clipboard adds CRs (src/lib/clipboard.ts);
+# the other platforms keep the web API.
+tauri-plugin-clipboard-manager = "2"
 
-# Unix-only: `killpg`, so a timed-out git or a cancelled agent takes its whole process
-# group with it (runner.rs `kill_process_group`). A spawned `kill -KILL -<pgid>` is
-# misparsed by procps-ng's kill (probed on Ubuntu 22.04 and 24.04).
+# Unix-only: `killpg`, so an abandoned or cancelled child takes its whole process
+# group with it (proc_tree.rs `kill_process_group`). A spawned `kill -KILL -<pgid>` is
+# misparsed by procps-ng's kill (probed on Ubuntu 22.04 and 24.04). Also `setsid`
+# (agent.rs `configure_probe_shell`), `waitid` (`exited_unreaped`), `access`
+# (`executable_by_us`) and `geteuid` (attachments.rs `root_is_private`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

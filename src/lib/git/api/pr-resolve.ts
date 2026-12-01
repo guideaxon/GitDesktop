@@ -5,9 +5,11 @@ export type MergeStrategy = "merge" | "squash" | "rebase" | "fast_forward";
 
 /** Outcome of starting or finishing a local-PR merge: `merged` committed; `conflicts`
  *  paused in an isolated worktree for the user to resolve, without touching their
- *  branch or working tree (the worktree fields feed finish/abort). */
+ *  branch or working tree (the worktree fields feed finish/abort). `already-merged`
+ *  answers a start only: the head was already part of the base, so nothing was
+ *  written and no worktree was made. */
 export interface LocalPrMergeOutcome {
-  status: "merged" | "conflicts";
+  status: "merged" | "conflicts" | "already-merged";
   conflicts: string[];
   /** The base tip after a successful merge (informational). */
   baseTip: string;
@@ -17,6 +19,9 @@ export interface LocalPrMergeOutcome {
   worktreeId: string | null;
   /** The oplog entry id, passed to finish/abort. */
   opId: string | null;
+  /** The checkout path that entry is filed under, passed to finish/abort: records are
+   *  shared by every checkout of the repository, the journal is keyed per checkout. */
+  journalRepo: string;
 }
 
 export const gitMergeLocalPr = (
@@ -45,6 +50,7 @@ export const gitFinishLocalPrMerge = (
   worktreePath: string,
   worktreeId: string,
   opId: string | null,
+  journalRepo: string | null,
 ) =>
   invoke<LocalPrMergeOutcome>("git_finish_local_pr_merge", {
     repoPath,
@@ -54,7 +60,21 @@ export const gitFinishLocalPrMerge = (
     worktreePath,
     worktreeId,
     opId,
+    journalRepo,
   });
+
+/** What an abort did: `removed` = nothing this repository can remove backs the
+ *  record any more (a path that is not one of its minted leaves is not its to
+ *  remove, even one git still lists), false on a failed registry read or when a
+ *  leaf of ours survived the removal; `closed` = the abort ended the merge, false
+ *  when the entry was already closed as done while no registered worktree of ours
+ *  backed it, and whenever `removed` is false (the entry is then left open). An
+ *  abort refused while a finish or another abort holds the entry, or whose held
+ *  claim the journal could not re-assert, rejects instead, having removed nothing. */
+export interface LocalPrMergeAbortOutcome {
+  removed: boolean;
+  closed: boolean;
+}
 
 /** Rolls a paused local-PR merge back by deleting the merge worktree — the user's
  *  branch and working tree were never touched, so nothing else to undo. */
@@ -62,11 +82,108 @@ export const gitAbortLocalPrMerge = (
   repoPath: string,
   worktreePath: string,
   opId: string | null,
+  journalRepo: string | null,
 ) =>
-  invoke<void>("git_abort_local_pr_merge", {
+  invoke<LocalPrMergeAbortOutcome>("git_abort_local_pr_merge", {
     repoPath,
     worktreePath,
     opId,
+    journalRepo,
+  });
+
+/** Outcome of starting or finishing a local PR's branch update (its base merged INTO
+ *  its head): `updated` moved the head and left no worktree; `conflicts` paused in an
+ *  isolated worktree whose fields, with `opId` and `journalRepo`, feed finish and
+ *  discard. */
+export interface LocalPrUpdateOutcome {
+  status: "updated" | "conflicts";
+  conflicts: string[];
+  /** The head's new tip when updated; the tip the update started from on conflicts. */
+  headTip: string;
+  worktreePath: string | null;
+  worktreeId: string | null;
+  /** The journal entry the finish reads its anchor from; always present. */
+  opId: string;
+  /** The checkout path that entry is filed under (the journal is keyed per checkout). */
+  journalRepo: string;
+}
+
+/** `updated` when the update had already landed (its resolved commit is on the head,
+ *  even if no finish reported it): the caller treats it as a finish. */
+export interface LocalPrDiscardOutcome {
+  status: "discarded" | "updated";
+}
+
+/** Merges a local PR's base INTO its head in a hidden detached worktree. A clean merge
+ *  moves the head at once (fast-forwarding a checked-out head's working tree); on
+ *  conflicts the user's branch and working tree are untouched while they resolve. */
+export const gitUpdateLocalPrHead = (
+  repoPath: string,
+  base: string,
+  head: string,
+) =>
+  invoke<LocalPrUpdateOutcome>("git_update_local_pr_head", {
+    repoPath,
+    base,
+    head,
+  });
+
+/** Commits a paused update's staged resolution and moves the head to it. No refusal
+ *  removes the worktree or closes the entry, so the update stays retryable or
+ *  discardable; one about the update itself that a retry cannot clear says to
+ *  discard it and start again. */
+export const gitFinishLocalPrUpdate = (
+  repoPath: string,
+  base: string,
+  head: string,
+  worktreePath: string,
+  worktreeId: string,
+  opId: string,
+  journalRepo: string,
+) =>
+  invoke<LocalPrUpdateOutcome>("git_finish_local_pr_update", {
+    repoPath,
+    base,
+    head,
+    worktreePath,
+    worktreeId,
+    opId,
+    journalRepo,
+  });
+
+/** Throws a paused update away. Once the repository resolves, and unless the
+ *  update landed (by the journal, or by an unfinished entry's worktree commit;
+ *  it then answers updated), it refuses while a finish holds the entry, or when
+ *  its close could not be saved while a fresh read still finds the entry
+ *  unfinished; a retry clears the entry once the journal can be written again.
+ *  A journal unreadable from the start rules nothing out: the discard then
+ *  answers discarded without removing a registered worktree. */
+export const gitDiscardLocalPrUpdate = (
+  repoPath: string,
+  head: string,
+  worktreePath: string,
+  worktreeId: string,
+  opId: string,
+  journalRepo: string,
+) =>
+  invoke<LocalPrDiscardOutcome>("git_discard_local_pr_update", {
+    repoPath,
+    head,
+    worktreePath,
+    worktreeId,
+    opId,
+    journalRepo,
+  });
+
+/** Closes this checkout's unfinished update and paused merge journal entries whose
+ *  id is not kept; resolves to how many it closed. */
+export const gitCloseAbandonedLocalPrUpdates = (
+  repoPath: string,
+  keepOpIds: string[],
+) =>
+  invoke<number>("git_close_abandoned_local_pr_updates", {
+    repoPath,
+    keepOpIds,
   });
 
 /** Outcome of merging a remote PR's base INTO its head branch: `pushed` merged clean

@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod auth;
 pub mod avatar;
+pub mod blob_sizes;
 pub mod collaborators;
 pub mod discussion;
 pub mod insights;
@@ -26,6 +27,7 @@ pub mod secrets;
 pub mod security;
 pub mod security_findings;
 pub mod teams;
+pub mod workflow_inputs;
 
 use crate::error::{AppError, AppResult};
 use crate::github::runner::GhOutput;
@@ -75,9 +77,14 @@ pub(crate) async fn gh_origin_slug(repo_path: &str) -> AppResult<String> {
 /// plus the cross-repo branch delete in `pr.rs`, interpolate API-produced values.
 pub(crate) async fn gh_lens_slug(repo_path: &str, lens: Option<&str>) -> AppResult<String> {
     let remote = lens_remote(lens)?;
-    let url =
-        crate::git::remote::git_remote_url(repo_path.to_string(), remote.to_string()).await?;
-    let slug = crate::forge::remote_path(&url).ok_or_else(|| {
+    let url = crate::git::remote::git_remote_url(repo_path.to_string(), remote.to_string()).await?;
+    slug_from_remote_url(remote, &url)
+}
+
+/// The grammar-checked slug of `remote`'s already-read `url`, so a caller that must pair
+/// the slug with other values from the same URL reads it only once.
+pub(crate) fn slug_from_remote_url(remote: &str, url: &str) -> AppResult<String> {
+    let slug = crate::forge::remote_path(url).ok_or_else(|| {
         AppError::Gh(format!(
             "could not determine the GitHub repository from the {remote} remote"
         ))
@@ -91,8 +98,10 @@ pub(crate) async fn gh_lens_slug(repo_path: &str, lens: Option<&str>) -> AppResu
 }
 
 /// Whether a slug is safe to interpolate into a `gh api` endpoint and to pass as
-/// `gh -R <slug>` argv: gh expands `{…}` in an endpoint and splits it on `?`/`#`
+/// `gh -R <slug>` argv: gh expands `{…}` and the colon forms `:owner`, `:repo` and
+/// `:branch` (at a word boundary) in an endpoint and splits it on `?`/`#`
 /// (query/fragment), a leading `-` reads as a flag, and `.`/`..` traverse the path.
+/// Other user values ride `-f` fields, never the path.
 fn valid_github_slug(slug: &str) -> bool {
     let Some((owner, repo)) = slug.split_once('/') else {
         return false;

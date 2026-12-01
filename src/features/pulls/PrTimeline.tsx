@@ -30,8 +30,9 @@ import { ForgeUserAvatar } from "@/components/forge-user-avatar";
 import { RelativeTime } from "@/components/relative-time";
 import type { CommitRow } from "@/features/conversations/CommitsList";
 import { clipTitle } from "@/lib/clip-title";
-import type { ForgeTimelineEvent } from "@/lib/git/types";
+import type { ForgeProvider, ForgeTimelineEvent } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { PR_SIGIL } from "@/lib/pulls/pr-state";
 import { parseableDate } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -355,15 +356,19 @@ function ReferenceChip({
   chip,
   onOpenRef,
   selfRepo,
+  provider,
 }: {
   chip: ReferenceChipData;
   onOpenRef?: (kind: "pr" | "issue", number: number) => void;
   selfRepo?: string;
+  provider?: ForgeProvider | null;
 }) {
   const sameRepo =
     chip.repo === "" || chip.repo.toLowerCase() === selfRepo?.toLowerCase();
   const kind = chip.kind === "pr" || chip.kind === "issue" ? chip.kind : null;
-  const ref = `${sameRepo ? "" : chip.repo}#${chip.number}`;
+  // Only a request takes its forge's sigil: an issue is `#` on every forge.
+  const sigil = kind === "pr" ? PR_SIGIL[provider ?? "github"] : "#";
+  const ref = `${sameRepo ? "" : chip.repo}${sigil}${chip.number}`;
   const body = (
     <>
       <span className="shrink-0 font-mono">{ref}</span>
@@ -398,6 +403,7 @@ export function TimelineEventRow({
   ghHost,
   onOpenRef,
   selfRepo,
+  provider,
 }: {
   event: ForgeTimelineEvent;
   /** GitHub host for the actor's login-derived avatar (`null` off GitHub). Resolved
@@ -410,6 +416,8 @@ export function TimelineEventRow({
   /** The viewed repo's `owner/name`, so a cross-repo reference can be told apart
    *  from a local one and rendered non-interactive. */
   selfRepo?: string;
+  /** The timeline's forge, for a request chip's sigil; unset reads as GitHub. */
+  provider?: ForgeProvider | null;
 }) {
   const { Icon, tone, label, colorDot, refChip } = eventPresentation(event);
   return (
@@ -445,6 +453,7 @@ export function TimelineEventRow({
             chip={refChip}
             onOpenRef={onOpenRef}
             selfRepo={selfRepo}
+            provider={provider}
           />
         )}
         {parseableDate(event.date) && (
@@ -472,10 +481,9 @@ export function PushedCommitsRow({
 }) {
   const [open, setOpen] = useState(false);
   const n = commits.length;
-  // The feed is sorted oldest→newest and the run preserves that order, so the
-  // newest commit (the run's timestamp) is the last one. This is the AUTHORED
-  // date — no push time exists in the PR payload — so a rebased/cherry-picked
-  // batch can read older than its position in the feed.
+  // The run's last commit is its newest. Local PRs pass the committer date; the
+  // remote feed passes the authored date (its payload has no push time), so a
+  // rebased batch there can read older than its place in the feed.
   const headerDate = commits[n - 1]?.date;
 
   // Arrow keys walk the sublist; Enter/Space activate the focused row — both

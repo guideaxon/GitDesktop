@@ -216,6 +216,18 @@ export const ACTIONS = [
     defaultBinding: "mod+w",
   },
   {
+    id: "go-back",
+    label: "Go back",
+    category: "Navigation",
+    defaultBinding: "alt+left",
+  },
+  {
+    id: "go-forward",
+    label: "Go forward",
+    category: "Navigation",
+    defaultBinding: "alt+right",
+  },
+  {
     id: "focus-filter",
     label: "Focus the filter",
     category: "Navigation",
@@ -644,6 +656,12 @@ export const ACTIONS = [
     defaultBinding: null,
   },
   {
+    id: "choose-submodule-commit",
+    label: "Choose submodule commit…",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
     id: "worktrees",
     label: "Worktrees",
     category: "Repository",
@@ -670,6 +688,12 @@ export const ACTIONS = [
   {
     id: "remove-upstream-remote",
     label: "Remove upstream remote…",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "add-upstream-remote",
+    label: "Add upstream remote",
     category: "Repository",
     defaultBinding: null,
   },
@@ -756,6 +780,18 @@ export const ACTIONS = [
   {
     id: "cleanup-branches",
     label: "Clean up branches",
+    category: "Branches & stash",
+    defaultBinding: null,
+  },
+  {
+    id: "toggle-keep-local",
+    label: "Turn Keep local on or off for the current branch",
+    category: "Branches & stash",
+    defaultBinding: null,
+  },
+  {
+    id: "keep-local-hook",
+    label: "Terminal push guard…",
     category: "Branches & stash",
     defaultBinding: null,
   },
@@ -978,6 +1014,30 @@ export const ACTIONS = [
     category: "Changes",
     // Palette-only: live only while a markdown/MDX diff with readable local
     // revs is on screen (the toolbar's Raw ⇄ Preview control).
+    defaultBinding: null,
+  },
+  {
+    id: "toggle-hide-whitespace",
+    // Two-way on purpose: a palette row can't show the mode it would flip.
+    label: "Show or hide whitespace changes",
+    category: "Changes",
+    // Palette-only: live only while a diff that follows the setting is on
+    // screen (local diffs and pull request diffs).
+    defaultBinding: null,
+  },
+  {
+    id: "toggle-diff-view-mode",
+    label: "Use unified or split diff",
+    category: "Changes",
+    // Palette-only: live only while a text diff's toolbar is on screen and the
+    // pane is wide enough for split.
+    defaultBinding: null,
+  },
+  {
+    id: "open-changed-file",
+    label: "Open changed file",
+    category: "Changes",
+    // Palette-only: the pointer route is a double-click on the file's row.
     defaultBinding: null,
   },
 
@@ -1224,6 +1284,12 @@ export const ACTIONS = [
     category: "Pull requests",
     defaultBinding: null,
   },
+  {
+    id: "pr-checkout-worktree",
+    label: "Check out pull request in a worktree…",
+    category: "Pull requests",
+    defaultBinding: null,
+  },
 
   // Actions
   {
@@ -1252,9 +1318,157 @@ export const ACTIONS = [
     category: "Actions",
     defaultBinding: null,
   },
+  // App-wide GUI zoom, registered module-level by src/lib/zoom/zoom.ts so they
+  // answer on every screen. Distinct from the roadmap-zoom-* rows above.
+  {
+    id: "app-zoom-in",
+    label: "Zoom in",
+    category: "Application",
+    defaultBinding: "mod+=",
+  },
+  {
+    id: "app-zoom-out",
+    label: "Zoom out",
+    category: "Application",
+    defaultBinding: "mod+-",
+  },
+  {
+    id: "app-zoom-reset",
+    label: "Reset zoom",
+    category: "Application",
+    defaultBinding: "mod+0",
+  },
+  // Actions tab run filters and forge link-outs, palette-only. One link id per
+  // provider so each static label can name its forge.
+  {
+    id: "filter-runs",
+    label: "Filter runs…",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "clear-run-filters",
+    label: "Clear filters",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "toggle-workflows-section",
+    label: "Show or hide workflows",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "open-actions-github-caches",
+    label: "Open Actions caches on GitHub",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "open-actions-github-deployments",
+    label: "Open Deployments on GitHub",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "open-actions-github-attestations",
+    label: "Open Attestations on GitHub",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "open-actions-github-runners",
+    label: "Open Runners on GitHub",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "open-actions-github-usage",
+    label: "Open Actions usage on GitHub",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "open-actions-github-performance",
+    label: "Open Actions performance on GitHub",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "open-actions-gitlab-pipelines",
+    label: "Open Pipelines & caches on GitLab",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "open-actions-gitlab-environments",
+    label: "Open Environments on GitLab",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "open-actions-gitlab-ci-settings",
+    label: "Open CI/CD settings (runners) on GitLab",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "open-actions-gitlab-ci-analytics",
+    label: "Open CI/CD analytics on GitLab",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "open-actions-bitbucket-pipelines",
+    label: "Open Pipelines & caches on Bitbucket",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "open-actions-bitbucket-deployments",
+    label: "Open Deployments on Bitbucket",
+    category: "Actions",
+    defaultBinding: null,
+  },
+  {
+    id: "edit-commit-dates",
+    label: "Edit dates…",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "attach-image",
+    label: "Attach image",
+    category: "Navigation",
+    // Palette-only by default: it applies only while an editor that accepts
+    // images is on screen, so it ships without spending a chord. Users can
+    // bind a key.
+    defaultBinding: null,
+  },
 ] as const satisfies readonly ActionDef[];
 
 export type ActionId = (typeof ACTIONS)[number]["id"];
+
+/** Actions whose default differs on macOS. Read only through `defaultBindingOf`
+ *  (default-binding.ts); `scripts/zoom-steps.test.mjs` reads this literal, so
+ *  each entry stays one plain `"id": "binding",` pair. */
+export const MAC_DEFAULT_BINDINGS: Partial<Record<ActionId, string>> = {
+  "go-back": "mod+[",
+  "go-forward": "mod+]",
+};
+
+/** The default `action` ships with on a platform. The table is read by own key
+ *  only, so an id spelled like an `Object.prototype` member keeps its row's
+ *  value. */
+export function resolveDefaultBinding(
+  action: { id: string; defaultBinding: string | null },
+  mac: boolean,
+): string | null {
+  if (mac && Object.hasOwn(MAC_DEFAULT_BINDINGS, action.id)) {
+    return MAC_DEFAULT_BINDINGS[action.id as ActionId] ?? null;
+  }
+  return action.defaultBinding;
+}
 
 export const CATEGORY_ORDER: ActionCategory[] = [
   "Application",
@@ -1282,13 +1496,34 @@ export const BUILT_IN_KEYS: {
     keys: "↑ / ↓",
     what: "Move through lists (files, commits, PRs, repositories)",
   },
-  { keys: "Shift+↑ / Shift+↓", what: "Extend the selection in History" },
+  {
+    keys: "Shift+↑ / Shift+↓",
+    what: "Extend the selection in History and Edit history",
+  },
+  { keys: "Shift+click", what: "Select a range of commits in Edit history" },
+  {
+    keys: "Ctrl+click",
+    what: "Add or remove a commit from the selection in Edit history",
+    binding: "mod+click",
+  },
+  { keys: "D", what: "Open the focused commit's date editor in Edit history" },
   { keys: "Enter", what: "Open or select the highlighted item" },
   { keys: "Space", what: "Stage or unstage the focused file in Changes" },
   { keys: "Esc", what: "Close dialogs, menus, and settings" },
   {
+    keys: "Mouse back / forward",
+    what: "Go back or forward through the tabs and items you visited, including in repositories a board card or notification opened",
+  },
+  {
     keys: "Ctrl+Enter",
     what: "Submit a comment from its text box, or a PR or issue create/edit dialog from any field",
     binding: "mod+enter",
+  },
+  // Display-only: "scroll" is no event key, and formatBinding passes it through
+  // as spelled, matching the Settings hint and the guide.
+  {
+    keys: "Ctrl+scroll",
+    what: "Zoom the app in or out",
+    binding: "mod+scroll",
   },
 ];

@@ -9,13 +9,13 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::error::{AppError, AppResult};
 use crate::git::branches::{
-    direct_tracking_target, remove_deleted_branch_section, restore_upstream, TrackedBy,
-    UPSTREAM_WRITE_FAILED,
+    delete_branch_ref_at, direct_tracking_target, full_object_id, restore_upstream, RefDeleteAt,
+    TrackedBy, UPSTREAM_WRITE_FAILED,
 };
 use crate::git::runner::{
     acquire_repo_lock, acquire_repo_lock_unbounded, config_lock_busy, is_config_lock_contention,
-    run_git, run_git_raw, run_git_worktree_admin, try_acquire_repo_lock, with_config_write_lock,
-    DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    run_git, run_git_raw, run_git_raw_input, run_git_worktree_admin, try_acquire_repo_lock,
+    with_config_write_lock, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
 use crate::state::AppState;
 
@@ -206,21 +206,17 @@ pub(crate) async fn prune_worktrees_if_free(state: &AppState, repo_path: &str) -
 /// clear it otherwise. Git never prunes a *locked* worktree, so one on a
 /// temporarily-disconnected drive is safe if the user locked it. The list read
 /// itself is lock-free, so it still answers while a removal runs.
+///
+/// `prune: Some(false)` skips the prune and its orphan sweep for a passive read (a
+/// row hint painting), so rendering never unlinks an unlocked worktree on a
+/// disconnected drive; absent or `true` keeps the prune-first read.
 #[tauri::command]
 pub async fn git_worktree_list_user(
     app: AppHandle,
     state: State<'_, AppState>,
     repo_path: String,
+    prune: Option<bool>,
 ) -> AppResult<Vec<UserWorktree>> {
-    prune_worktrees_if_free(&state, &repo_path).await;
-    let out = run_git(
-        Some(&repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    let raw = parse_worktree_porcelain(&out.stdout_lossy());
-
     // Authoritative exclusion: the sessions registry's owned worktree paths.
     let session_paths = crate::sessions::session_worktree_paths(&app);
     // Defense-in-depth: anything under the app-data worktrees root.
@@ -229,6 +225,36 @@ pub async fn git_worktree_list_user(
         .app_data_dir()
         .ok()
         .map(|d| normalize_wt_path(&d.join("worktrees").to_string_lossy()));
+    list_user_worktrees_impl(
+        &state,
+        &repo_path,
+        &session_paths,
+        app_data_root.as_deref(),
+        prune.unwrap_or(true),
+    )
+    .await
+}
+
+/// The body of `git_worktree_list_user` with the app-derived exclusions already
+/// resolved. `prune` false never calls `prune_worktrees_if_free`, so neither the
+/// prune nor the orphan sweep it fires runs; the list and filters are shared.
+async fn list_user_worktrees_impl(
+    state: &AppState,
+    repo_path: &str,
+    session_paths: &std::collections::HashSet<String>,
+    app_data_root: Option<&str>,
+    prune: bool,
+) -> AppResult<Vec<UserWorktree>> {
+    if prune {
+        prune_worktrees_if_free(state, repo_path).await;
+    }
+    let out = run_git(
+        Some(repo_path),
+        &["worktree", "list", "--porcelain"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    let raw = parse_worktree_porcelain(&out.stdout_lossy());
 
     let user = raw
         .into_iter()
@@ -236,9 +262,7 @@ pub async fn git_worktree_list_user(
         .filter(|(_, w)| !w.prunable)
         // The main worktree (index 0) is never a session worktree; keep it
         // unconditionally so the user can always switch back to it.
-        .filter(|(i, w)| {
-            *i == 0 || !is_session_worktree(w, &session_paths, app_data_root.as_deref())
-        })
+        .filter(|(i, w)| *i == 0 || !is_session_worktree(w, session_paths, app_data_root))
         .map(|(i, w)| UserWorktree {
             is_main: i == 0,
             is_detached: w.detached,
@@ -292,7 +316,9 @@ pub(crate) async fn git_worktree_add_user_core(
         return Err(AppError::InvalidArgument("a branch is required".into()));
     }
     if path.is_empty() {
-        return Err(AppError::InvalidArgument("a worktree path is required".into()));
+        return Err(AppError::InvalidArgument(
+            "a worktree path is required".into(),
+        ));
     }
     // A leading '-' would be parsed as a git option, not a path/branch.
     if path.starts_with('-') || branch.starts_with('-') {
@@ -300,13 +326,21 @@ pub(crate) async fn git_worktree_add_user_core(
             "path and branch must not start with '-'".into(),
         ));
     }
+    refuse_ambiguous_worktree_path(path, cfg!(windows))?;
     crate::git::branches::refuse_session_branch_name(branch)?;
+    if new_branch {
+        // `-b` mints the name, and git would expand rev syntax such as `@{-1}` to another
+        // branch's name, which the case-twin check never saw.
+        crate::git::branches::validate_branch_name(branch)?;
+    }
     if std::path::Path::new(repo_path).join(path).exists() {
         return Err(AppError::InvalidArgument(format!(
             "{path} already exists — choose a new folder"
         )));
     }
     let base = worktree_base_ref(base_ref)?;
+    // Before the add: a line written ahead of a failed add is inert.
+    exclude_if_inside_gitdesktop(repo_path, &resolve_worktree_path(repo_path, path)).await;
     if new_branch {
         return add_worktree_on_new_branch(state, repo_path, path, branch, base).await;
     }
@@ -322,12 +356,14 @@ pub(crate) async fn git_worktree_add_user_core(
 }
 
 /// The worktree manager's `worktree add -b`, run under the held admin domain without the
-/// config-write mutex. If its child `git branch` loses the config lock (branch created,
-/// no upstream, no worktree), it finishes as `finish_tracking_setup` does: the worktree
-/// leg runs first, whatever the upstream's fate, then only an upstream git itself would
-/// have pinned is restored, under the mutex as a leaf (`inherit` is never guessed). One
-/// that can't be pinned leaves git's error, and one whose repair fails says what landed;
-/// either way the worktree was added.
+/// config-write mutex; the case-twin check before it takes a short hold of the mutex,
+/// released before the add, so it runs after any create in flight while the checkout
+/// stays off the mutex. If the add's child `git branch` loses the config lock (branch
+/// created, no upstream, no worktree), it finishes as `finish_tracking_setup` does: the
+/// worktree leg runs first, whatever the upstream's fate, then only an upstream git itself
+/// would have pinned is restored, under the mutex as a leaf (`inherit` is never guessed).
+/// One that can't be pinned leaves git's error, and one whose repair fails says what
+/// landed; either way the worktree was added.
 async fn add_worktree_on_new_branch(
     state: &AppState,
     repo_path: &str,
@@ -337,6 +373,10 @@ async fn add_worktree_on_new_branch(
 ) -> AppResult<()> {
     let domain = state.worktree_admin_lock(repo_path).await;
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a worktree operation").await?;
+    with_config_write_lock(repo_path, |_held| {
+        crate::git::branches::refuse_new_name_twin(repo_path, branch, None)
+    })
+    .await?;
     let args = ["worktree", "add", "-b", branch, path, base];
     let out = run_git_raw(Some(repo_path), &args, WORKTREE_OP_TIMEOUT).await?;
     let lost_upstream =
@@ -418,17 +458,7 @@ pub async fn git_worktree_lock(
     path: String,
     reason: Option<String>,
 ) -> AppResult<()> {
-    let path = path.trim();
-    if path.is_empty() {
-        return Err(AppError::InvalidArgument(
-            "a worktree path is required".into(),
-        ));
-    }
-    if path.starts_with('-') {
-        return Err(AppError::InvalidArgument(
-            "path must not start with '-'".into(),
-        ));
-    }
+    let path = worktree_path_arg(&path)?;
     let reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let mut args: Vec<&str> = vec!["worktree", "lock"];
     // `--reason` consumes the next token as its value, so a reason starting with
@@ -449,17 +479,7 @@ pub async fn git_worktree_unlock(
     repo_path: String,
     path: String,
 ) -> AppResult<()> {
-    let path = path.trim();
-    if path.is_empty() {
-        return Err(AppError::InvalidArgument(
-            "a worktree path is required".into(),
-        ));
-    }
-    if path.starts_with('-') {
-        return Err(AppError::InvalidArgument(
-            "path must not start with '-'".into(),
-        ));
-    }
+    let path = worktree_path_arg(&path)?;
     run_git_worktree_admin(
         &state,
         &repo_path,
@@ -476,17 +496,8 @@ pub async fn git_worktree_unlock(
 /// `.git/worktrees/<id>/gitdir`). Run from anywhere in the repo; it re-derives
 /// the paths. Safe + idempotent — a no-op when the links are already correct.
 #[tauri::command]
-pub async fn git_worktree_repair(
-    state: State<'_, AppState>,
-    repo_path: String,
-) -> AppResult<()> {
-    run_git_worktree_admin(
-        &state,
-        &repo_path,
-        &["worktree", "repair"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
+pub async fn git_worktree_repair(state: State<'_, AppState>, repo_path: String) -> AppResult<()> {
+    run_git_worktree_admin(&state, &repo_path, &["worktree", "repair"], DEFAULT_TIMEOUT).await?;
     Ok(())
 }
 
@@ -560,9 +571,11 @@ async fn worktree_is_registered(repo_path: &str, path: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub enum BranchCleanup {
     Deleted,
-    /// The tip gained commits since the removal began, so deleting it would drop them.
+    /// The tip moved since the removal began, so deleting it would drop commits; with
+    /// `tip_moved` set, it had moved off the caller's pin and nothing was removed.
     SparedMoved,
-    /// The tip couldn't be read or git refused the delete; the branch is left as is.
+    /// The tip couldn't be read, or the delete's guards or git refused it; the branch is
+    /// left as is.
     SparedUnreadable,
     /// No branch was passed, or it was already gone.
     NotRequested,
@@ -574,11 +587,31 @@ pub enum BranchCleanup {
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeRemoveOutcome {
     pub branch_cleanup: BranchCleanup,
+    /// The commit the deleted branch pointed at; `Some` exactly when `branch_cleanup` is
+    /// `Deleted`.
+    pub branch_tip: Option<String>,
+    /// The deleted branch's Keep local mark, read under the delete's lock (`true` when
+    /// unreadable); `Some` exactly when `branch_cleanup` is `Deleted`.
+    pub branch_kept_local: Option<bool>,
+    /// The deleted branch's upstream, display form (`origin/x`); `None` unless
+    /// `branch_cleanup` is `Deleted` and an upstream was read.
+    pub branch_upstream: Option<String>,
+    /// `Some` only when a pinned branch tip missed BEFORE the removal began: nothing was
+    /// removed, and `branch_cleanup` reads `SparedMoved`.
+    pub tip_moved: Option<WorktreeTipMoved>,
+}
+
+/// Where a pinned branch pointed instead of its pin.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct WorktreeTipMoved {
+    pub expected: String,
+    pub actual: String,
 }
 
 /// Removes a session worktree and (when given) deletes its branch. `force` is
 /// needed to drop a worktree with uncommitted changes (a discarded session
-/// whose output was never committed) or a locked one.
+/// whose output was never committed) or a locked one. `expected_branch_tip` pins the
+/// branch: removal and delete run only while it still points there.
 #[tauri::command]
 pub async fn git_worktree_remove(
     state: State<'_, AppState>,
@@ -586,8 +619,17 @@ pub async fn git_worktree_remove(
     path: String,
     branch: Option<String>,
     force: bool,
+    expected_branch_tip: Option<String>,
 ) -> AppResult<WorktreeRemoveOutcome> {
-    remove_worktree(&state, &repo_path, &path, branch, force).await
+    remove_worktree(
+        &state,
+        &repo_path,
+        &path,
+        branch,
+        force,
+        expected_branch_tip,
+    )
+    .await
 }
 
 /// The body of `git_worktree_remove`, callable without a Tauri `State`.
@@ -597,7 +639,22 @@ pub(crate) async fn remove_worktree(
     path: &str,
     branch: Option<String>,
     force: bool,
+    expected_branch_tip: Option<String>,
 ) -> AppResult<WorktreeRemoveOutcome> {
+    let pin = expected_branch_tip
+        .as_deref()
+        .map(full_object_id)
+        .transpose()
+        .map_err(|_| {
+            AppError::InvalidArgument(
+                "expectedBranchTip must be a full commit id (40 or 64 hex characters)".into(),
+            )
+        })?;
+    if pin.is_some() && branch.as_deref().is_none_or(|b| b.is_empty()) {
+        return Err(AppError::InvalidArgument(
+            "expectedBranchTip needs a branch".into(),
+        ));
+    }
     let mut args = vec!["worktree", "remove"];
     if force {
         // Doubled deliberately: git requires `--force` TWICE to remove a LOCKED
@@ -616,16 +673,43 @@ pub(crate) async fn remove_worktree(
     let domain = state.worktree_admin_lock(repo_path).await;
     let _guard = acquire_repo_lock_unbounded(&domain, "a worktree removal").await;
 
-    // The branch delete is decided from the tip observed BEFORE the removal instead
-    // of from a working-tree hold: git itself refuses to delete a branch checked out
-    // in any worktree, and the equality check below covers the commit race the old
-    // whole-repo hold closed — a hold that never reached another process (the MCP
-    // server) anyway. An unreadable tip skips the delete.
+    // The branch delete is decided from the tip read BEFORE the removal: the delete's
+    // guards refuse a branch checked out in any worktree, and its compare-and-delete at
+    // this tip spares a branch that gained a commit during the removal; a lock here
+    // could not exclude the MCP server process. An unreadable tip skips the delete.
     let branch = branch.as_deref().filter(|b| !b.is_empty());
     let expected_tip = match branch {
         Some(b) => read_branch_tip(repo_path, b).await,
         None => TipRead::Absent,
     };
+    // A pinned call removes nothing unless the branch is still where the caller saw it.
+    if let (Some(branch), Some(pin)) = (branch, pin) {
+        match &expected_tip {
+            TipRead::Present(tip) if *tip == pin => {}
+            TipRead::Present(tip) => {
+                return Ok(WorktreeRemoveOutcome {
+                    branch_cleanup: BranchCleanup::SparedMoved,
+                    branch_tip: None,
+                    branch_kept_local: None,
+                    branch_upstream: None,
+                    tip_moved: Some(WorktreeTipMoved {
+                        expected: pin,
+                        actual: tip.clone(),
+                    }),
+                });
+            }
+            TipRead::Absent => {
+                return Err(AppError::Command(format!(
+                    "{branch} no longer exists, so nothing was removed."
+                )));
+            }
+            TipRead::Unreadable => {
+                return Err(AppError::Command(format!(
+                    "{branch}'s commit couldn't be read, so nothing was removed."
+                )));
+            }
+        }
+    }
 
     // `git worktree remove` deletes the directory itself, but its recursive delete
     // mishandles Windows reparse points: a worktree with pnpm-installed deps
@@ -669,55 +753,54 @@ pub(crate) async fn remove_worktree(
     }
     // The branch can only be deleted once it's no longer checked out (i.e. after
     // the worktree is gone). Best-effort: a failure here shouldn't fail removal.
-    let branch_cleanup = match (branch, expected_tip) {
+    let (branch_cleanup, deleted) = match (branch, expected_tip) {
         (Some(branch), TipRead::Present(expected_tip)) => {
-            delete_branch_if_unmoved(repo_path, branch, &expected_tip).await
+            delete_branch_if_unmoved(state, repo_path, branch, &expected_tip).await
         }
-        (Some(_), TipRead::Unreadable) => BranchCleanup::SparedUnreadable,
-        _ => BranchCleanup::NotRequested,
+        (Some(_), TipRead::Unreadable) => (BranchCleanup::SparedUnreadable, None),
+        _ => (BranchCleanup::NotRequested, None),
     };
-    Ok(WorktreeRemoveOutcome { branch_cleanup })
+    let (branch_tip, branch_kept_local, branch_upstream) = match deleted {
+        Some(d) => (Some(d.tip), Some(d.kept_local), d.upstream),
+        None => (None, None, None),
+    };
+    Ok(WorktreeRemoveOutcome {
+        branch_cleanup,
+        branch_tip,
+        branch_kept_local,
+        branch_upstream,
+        tip_moved: None,
+    })
+}
+
+/// What [`delete_branch_if_unmoved`] removed: the tip it deleted at, with the Keep local
+/// mark and upstream the delete read under its lock.
+#[derive(Debug, PartialEq, Eq)]
+struct DeletedBranch {
+    tip: String,
+    kept_local: bool,
+    upstream: Option<String>,
 }
 
 /// A branch-tip read that keeps "gone" apart from "couldn't tell".
 #[derive(Debug, PartialEq, Eq)]
 enum TipRead {
     Present(String),
-    /// `rev-parse --verify --quiet` exits 1 with no output for a missing ref.
+    /// A run that listed no ref of exactly this name: a case variant and git's
+    /// ref-search fallback read as absent too.
     Absent,
     /// An invalid name, a failed spawn, or any other git failure.
     Unreadable,
 }
 
-/// The commit `refs/heads/<branch>` points at.
-///
-/// Fully qualified: bare `rev-parse <name>` resolves a same-named TAG first, which
-/// would compare a tag's tip against a branch delete. The name is IPC-supplied and
-/// validated here, so an invalid name skips the whole delete rather than reaching
-/// this template or the `branch -D` argv downstream.
+/// The commit `refs/heads/<branch>` points at, by the delete's own exact read. The name
+/// is IPC-supplied and validated there, so an invalid name skips the whole delete
+/// rather than reaching the `update-ref` argv downstream.
 async fn read_branch_tip(repo_path: &str, branch: &str) -> TipRead {
-    if crate::git::branches::validate_ref_name(branch).is_err() {
-        return TipRead::Unreadable;
-    }
-    let Ok(out) = run_git_raw(
-        Some(repo_path),
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ],
-        DEFAULT_TIMEOUT,
-    )
-    .await
-    else {
-        return TipRead::Unreadable;
-    };
-    let tip = out.stdout_lossy().trim().to_string();
-    match out.code {
-        0 if !tip.is_empty() => TipRead::Present(tip),
-        1 if tip.is_empty() => TipRead::Absent,
-        _ => TipRead::Unreadable,
+    match crate::git::branches::exact_branch_tip(repo_path, branch).await {
+        Ok(Some(tip)) => TipRead::Present(tip),
+        Ok(None) => TipRead::Absent,
+        Err(_) => TipRead::Unreadable,
     }
 }
 
@@ -730,38 +813,35 @@ async fn validated_branch_tip(repo_path: &str, branch: &str) -> Option<String> {
     }
 }
 
-/// Deletes `branch` ONLY IF its tip is still `expected_tip` — a commit that landed
-/// on it since would otherwise be discarded by a `-D` decided before it existed.
-/// Never an error: a refusal must not turn a completed removal into a reported
-/// failure, so the outcome reports what happened to the branch instead.
+/// Deletes `branch` ONLY IF its tip is still `expected_tip` (git's compare-and-delete),
+/// so a commit that landed on it since is never discarded; what it removed rides
+/// beside `Deleted`, and only there. Never an error: a refusal must not turn a completed
+/// removal into a reported failure, so the outcome reports what happened to the branch
+/// instead.
 async fn delete_branch_if_unmoved(
+    state: &AppState,
     repo_path: &str,
     branch: &str,
     expected_tip: &str,
-) -> BranchCleanup {
-    match read_branch_tip(repo_path, branch).await {
-        TipRead::Present(tip) if tip == expected_tip => {}
-        TipRead::Present(_) => return BranchCleanup::SparedMoved,
-        TipRead::Absent => return BranchCleanup::NotRequested,
-        TipRead::Unreadable => return BranchCleanup::SparedUnreadable,
+) -> (BranchCleanup, Option<DeletedBranch>) {
+    match delete_branch_ref_at(state, repo_path, branch, expected_tip).await {
+        Ok(RefDeleteAt::Deleted {
+            kept_local,
+            upstream,
+        }) => (
+            BranchCleanup::Deleted,
+            Some(DeletedBranch {
+                tip: expected_tip.to_string(),
+                kept_local,
+                upstream,
+            }),
+        ),
+        Ok(RefDeleteAt::Moved { actual: Some(_) }) => (BranchCleanup::SparedMoved, None),
+        Ok(RefDeleteAt::Moved { actual: None }) => (BranchCleanup::NotRequested, None),
+        // One of the delete's guards refused (checked out elsewhere, mid-rebase or
+        // mid-update) or git failed.
+        Err(_) => (BranchCleanup::SparedUnreadable, None),
     }
-    // `-D` rewrites `branch.*`, so it runs under the config-write mutex (a leaf below
-    // the held admin domain), and a lost config lock is repaired before the result goes.
-    with_config_write_lock(repo_path, |held| async move {
-        let deleted =
-            run_git_raw(Some(repo_path), &["branch", "-D", branch], DEFAULT_TIMEOUT).await;
-        match deleted {
-            Ok(out) if out.code == 0 => {
-                if is_config_lock_contention(&out.stderr) {
-                    remove_deleted_branch_section(&held, repo_path, branch).await;
-                }
-                BranchCleanup::Deleted
-            }
-            // git refused (the branch is checked out elsewhere) or the run failed.
-            _ => BranchCleanup::SparedUnreadable,
-        }
-    })
-    .await
 }
 
 /// Prunes stale worktree admin entries (a worktree whose directory was deleted
@@ -825,12 +905,7 @@ pub(crate) async fn worktree_commit_all(
             stderr: commit.full_failure_text(),
         });
     }
-    let head = run_git(
-        Some(worktree_path),
-        &["rev-parse", "HEAD"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
+    let head = run_git(Some(worktree_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
     Ok(Some(head.stdout_lossy().trim().to_string()))
 }
 
@@ -932,7 +1007,8 @@ fn parse_worktree_porcelain(porcelain: &str) -> Vec<RawWorktree> {
     let mut out: Vec<RawWorktree> = Vec::new();
     let mut cur: Option<RawWorktree> = None;
     for line in porcelain.lines() {
-        let line = line.trim_end();
+        // Only a stray CR is stripped: a path or branch name may end in whitespace.
+        let line = line.trim_end_matches('\r');
         if let Some(p) = line.strip_prefix("worktree ") {
             if let Some(w) = cur.take() {
                 out.push(w);
@@ -975,7 +1051,7 @@ fn is_session_worktree(
     if session_paths.contains(&norm) {
         return true;
     }
-    if w.branch.starts_with("gd/session/") {
+    if crate::git::branches::is_session_branch_name(&w.branch) {
         return true;
     }
     if let Some(root) = app_data_root {
@@ -1055,9 +1131,830 @@ fn parse_worktree_list(porcelain: &str) -> Vec<WorktreeInfo> {
     out
 }
 
+/// A worktree path argument trimmed, refused when blank or when a leading '-' would
+/// make git (or gh) read it as an option.
+pub(crate) fn worktree_path_arg(path: &str) -> AppResult<&str> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err(AppError::InvalidArgument(
+            "a worktree path is required".into(),
+        ));
+    }
+    if path.starts_with('-') {
+        return Err(AppError::InvalidArgument(
+            "path must not start with '-'".into(),
+        ));
+    }
+    Ok(path)
+}
+
+/// Lexical refusals for a path a NEW worktree would be created at. Control characters
+/// are refused everywhere; with `windows`, so is any segment Win32 would respell (a
+/// trailing dot or space is dropped, a device name opens the device), since git and
+/// the filesystem would then disagree on which folder the worktree is.
+pub(crate) fn refuse_ambiguous_worktree_path(path: &str, windows: bool) -> AppResult<()> {
+    if let Some(segment) = path
+        .split(['/', '\\'])
+        .find(|s| s.chars().any(char::is_control))
+    {
+        return Err(AppError::InvalidArgument(format!(
+            "\"{}\" contains a control character, so it can't name a worktree folder — choose another folder name.",
+            segment.escape_debug()
+        )));
+    }
+    if !windows {
+        return Ok(());
+    }
+    // A drive prefix without a root (`C:x`, `C:..`) resolves against a per-drive cwd, so
+    // the probe (the app's cwd) and gh (the repo's) would read different folders. Lexical
+    // so non-Windows test hosts, whose `Path` parses no prefixes, see the same verdict.
+    if let [drive, b':', rest @ ..] = path.as_bytes() {
+        if drive.is_ascii_alphabetic() && !matches!(rest.first(), Some(b'/' | b'\\')) {
+            let drive = drive.to_ascii_uppercase() as char;
+            return Err(AppError::InvalidArgument(format!(
+                "\"{path}\" is relative to drive {drive}:'s current folder, so the worktree path is ambiguous — use a full path like {drive}:\\... or a path relative to the repository."
+            )));
+        }
+    }
+    for component in std::path::Path::new(path).components() {
+        let std::path::Component::Normal(name) = component else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        if name.ends_with('.') || name.ends_with(' ') {
+            return Err(AppError::InvalidArgument(format!(
+                "\"{name}\" ends in a dot or space, which Windows drops, so the worktree path is ambiguous — choose another folder name."
+            )));
+        }
+        if crate::fsops::path_has_reserved_component(std::path::Path::new(&*name)) {
+            return Err(AppError::InvalidArgument(format!(
+                "\"{name}\" is a reserved Windows device name — choose another folder name."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A user-supplied worktree path as git resolves it: relative paths are joined onto
+/// the repo, which is the cwd gh and git run the checkout from.
+pub(crate) fn resolve_worktree_path(repo_path: &str, path: &str) -> String {
+    let p = std::path::Path::new(path);
+    if p.is_absolute() {
+        path.to_string()
+    } else {
+        std::path::Path::new(repo_path)
+            .join(p)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// The info/exclude line that keeps in-repo worktrees out of `git status`.
+pub(crate) const GITDESKTOP_WORKTREES_EXCLUDE: &str = "/.gitdesktop/worktrees/";
+
+/// A path git printed on its own line, with only the line terminator removed: on POSIX
+/// a trailing space is part of a folder's name.
+pub(crate) fn stdout_path(stdout: &str) -> &str {
+    stdout.trim_end_matches(['\r', '\n'])
+}
+
+/// The repo's absolute common dir. Strict, unlike the identity resolver: a failed
+/// read is an Err, never the raw path, which would put `info/exclude` in the tree.
+pub(crate) async fn git_common_dir(repo_path: &str) -> AppResult<String> {
+    let out = run_git(
+        Some(repo_path),
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    let common = stdout_path(&out.stdout_lossy()).to_string();
+    if common.is_empty() {
+        return Err(AppError::Command("git named no common directory".into()));
+    }
+    Ok(common)
+}
+
+/// The main worktree root: the common dir's parent when the common dir is named
+/// `.git`, else None (a bare repo, or a separate git dir under another name).
+/// Case is kept: `is_inside_gitdesktop_worktrees` applies the platform's own fold.
+fn main_root_from_common_dir(common: &str) -> Option<String> {
+    let unified = strip_verbatim(common).replace('\\', "/");
+    let (parent, last) = unified.trim_end_matches('/').rsplit_once('/')?;
+    last.eq_ignore_ascii_case(".git")
+        .then(|| parent.to_string())
+}
+
+/// Lexical: `resolved_target` (resolve_worktree_path's output) lies strictly
+/// inside `<root>/.gitdesktop/worktrees/`. Pure strings, no Path parsing: `.` and
+/// empty segments (a typed `./` or trailing slash) fold away, a `..` past the prefix
+/// refuses. Case folds on Windows and macOS, where checkouts normally sit on
+/// case-insensitive filesystems (git's init-time `core.ignorecase` probe), since the
+/// exclude line only hides a folder git matches it against.
+pub(crate) fn is_inside_gitdesktop_worktrees(root: &str, resolved_target: &str) -> bool {
+    inside_gitdesktop_worktrees(
+        root,
+        resolved_target,
+        cfg!(any(windows, target_os = "macos")),
+    )
+}
+
+fn inside_gitdesktop_worktrees(root: &str, resolved_target: &str, fold_case: bool) -> bool {
+    let (root_lead, root) = lexical_segments(root, fold_case);
+    let (target_lead, target) = lexical_segments(resolved_target, fold_case);
+    let prefix_len = root.len() + 2;
+    root_lead == target_lead
+        && target.len() > prefix_len
+        && target.starts_with(&root)
+        && target[root.len()..prefix_len] == [".gitdesktop", "worktrees"]
+        && !target[prefix_len..].iter().any(|s| s == "..")
+}
+
+/// A path's leading-separator count (so `//server/share` stays apart from `/server`)
+/// and its segments, with separators normalized and `.`/empty segments dropped.
+fn lexical_segments(p: &str, fold_case: bool) -> (usize, Vec<String>) {
+    let mut s = strip_verbatim(p).replace('\\', "/");
+    if fold_case {
+        s = s.to_lowercase();
+    }
+    let rest = s.trim_start_matches('/');
+    let lead = s.len() - rest.len();
+    let segments = rest
+        .split('/')
+        .filter(|seg| !matches!(*seg, "" | "."))
+        .map(str::to_string)
+        .collect();
+    (lead, segments)
+}
+
+/// The bytes to append so `existing` gains `line`, or None when a line already
+/// equals it. Only trailing spaces are trimmed, as git ignores them: a leading space
+/// is part of git's pattern. Append-only and byte-level: nothing is rewritten.
+fn exclude_append_bytes(existing: &[u8], line: &str) -> Option<Vec<u8>> {
+    let present = existing.split(|&b| b == b'\n').any(|l| {
+        let l = l.strip_suffix(b"\r").unwrap_or(l);
+        let end = l.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+        &l[..end] == line.as_bytes()
+    });
+    if present {
+        return None;
+    }
+    let eol: &[u8] = if existing.windows(2).any(|w| w == b"\r\n") {
+        b"\r\n"
+    } else {
+        b"\n"
+    };
+    let mut out = Vec::new();
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
+        out.extend_from_slice(eol);
+    }
+    out.extend_from_slice(line.as_bytes());
+    out.extend_from_slice(eol);
+    Some(out)
+}
+
+async fn append_exclude(common: &str) -> AppResult<bool> {
+    let info = std::path::Path::new(common).join("info");
+    tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+        use std::io::Write;
+        std::fs::create_dir_all(&info)?;
+        let file = info.join("exclude");
+        let existing = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let Some(bytes) = exclude_append_bytes(&existing, GITDESKTOP_WORKTREES_EXCLUDE) else {
+            return Ok(false);
+        };
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)?
+            .write_all(&bytes)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?
+    .map_err(AppError::Io)
+}
+
+/// Appends GITDESKTOP_WORKTREES_EXCLUDE to `<git common dir>/info/exclude`
+/// unless a line already equals it. Ok(true) = appended, Ok(false) = present.
+/// For callers that settle anchoring themselves; the checkout paths use the wrapper.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn ensure_gitdesktop_excluded(repo_path: &str) -> AppResult<bool> {
+    append_exclude(&git_common_dir(repo_path).await?).await
+}
+
+/// Call-site wrapper: appends when the target is inside the MAIN worktree
+/// root's or the open checkout's `.gitdesktop/worktrees/`. Never fails.
+pub(crate) async fn exclude_if_inside_gitdesktop(repo_path: &str, resolved_target: &str) {
+    let result = async {
+        let common = git_common_dir(repo_path).await?;
+        let anchored = main_root_from_common_dir(&common)
+            .is_some_and(|m| is_inside_gitdesktop_worktrees(&m, resolved_target))
+            || is_inside_gitdesktop_worktrees(repo_path, resolved_target);
+        if anchored {
+            append_exclude(&common).await?;
+        }
+        AppResult::Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        eprintln!("gitdesktop: couldn't add the worktree exclude (continuing): {e}");
+    }
+}
+
+/// The most commits a divergence report lists; `more` says a further one exists. Its
+/// twins: `DIVERGED_COMMIT_CAP` in src/lib/git/api/pr-actions.ts and the guide's "newest 20".
+const DIVERGED_COMMIT_CAP: usize = 20;
+
+/// A commit a forced re-sync would reset away: full sha and subject line.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DivergedCommit {
+    pub sha: String,
+    pub subject: String,
+}
+
+/// `AppError::WorktreeDiverged`'s Display. One plain sentence first, because the
+/// frontend takes line 1 as the toast title.
+pub(crate) fn diverged_message(path: &str, count: usize, more: bool, dirty: bool) -> String {
+    let commits = if more {
+        format!("more than {DIVERGED_COMMIT_CAP} commits that aren't")
+    } else if count == 1 {
+        "1 commit that isn't".to_string()
+    } else {
+        format!("{count} commits that aren't")
+    };
+    let mut message = format!("The worktree at {path} has {commits} on the pull request's branch.");
+    if dirty {
+        message.push_str(" It also has uncommitted changes.");
+    }
+    message
+}
+
+/// The registered worktree at a checkout target, as `git worktree list` reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WtEntry {
+    /// Stanza 0: the repo's main worktree.
+    pub is_main: bool,
+    /// The branch with exactly `refs/heads/` stripped; "" when detached.
+    pub branch: String,
+    /// The full HEAD oid from the porcelain stanza.
+    pub head: String,
+    pub detached: bool,
+    /// git's spelling of the path.
+    pub path: String,
+}
+
+/// What the checkout target looks like locally: whether the PR's head commit is in
+/// the object store, and the worktree registered at the path, if any.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WtProbe {
+    pub tip_local: bool,
+    pub entry: Option<WtEntry>,
+}
+
+/// Whether two spellings name one worktree; the match picks the checkout's write target.
+/// Spelling folds `\` and case only on Windows. Elsewhere a case-only difference counts
+/// only when the filesystem confirms one directory, so a case-insensitive macOS volume
+/// still matches while a case-sensitive one (APFS can be) never lands on the wrong row.
+pub(crate) fn same_wt_path(a: &str, b: &str) -> bool {
+    wt_paths_match(a, b, cfg!(windows), same_dir_on_disk)
+}
+
+/// [`same_wt_path`] with the filesystem's same-directory answer injected.
+fn wt_paths_match(a: &str, b: &str, windows: bool, same_dir: impl Fn(&str, &str) -> bool) -> bool {
+    same_wt_spelling(a, b, windows, windows) || same_dir(a, b)
+}
+
+/// Whether both paths exist as one directory: equal canonical paths, or on unix one
+/// (device, inode), which holds however a case-insensitive volume spells the name.
+fn same_dir_on_disk(a: &str, b: &str) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(x), Ok(y)) if x == y
+    ) || same_inode(a, b)
+}
+
+/// Whether both paths' metadata name one (device, inode); false when either read fails.
+#[cfg(unix)]
+fn same_inode(a: &str, b: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+/// No inode identity off unix; the canonical-path arm decides alone.
+#[cfg(not(unix))]
+fn same_inode(_a: &str, _b: &str) -> bool {
+    false
+}
+
+/// [`same_wt_path`]'s lexical arm, the frontend checkout-path rule: `\` is a separator
+/// only on `windows` (elsewhere it is a filename byte), case folds only when
+/// `fold_case`, and a trailing `/` always trims.
+fn same_wt_spelling(a: &str, b: &str, windows: bool, fold_case: bool) -> bool {
+    let norm = |p: &str| {
+        let p = if windows {
+            p.replace('\\', "/")
+        } else {
+            p.to_string()
+        };
+        let p = if fold_case { p.to_lowercase() } else { p };
+        p.trim_end_matches('/').to_string()
+    };
+    norm(a) == norm(b)
+}
+
+/// `git merge-base --is-ancestor`: exit 0 is true, 1 is false, anything else fails.
+pub(crate) async fn is_ancestor(
+    repo_path: &str,
+    ancestor: &str,
+    descendant: &str,
+) -> AppResult<bool> {
+    let out = run_git_raw(
+        Some(repo_path),
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    exit_bool(out)
+}
+
+/// A yes/no git probe's exit: 0 is true, 1 is false, anything else is the failure.
+fn exit_bool(out: crate::git::runner::GitOutput) -> AppResult<bool> {
+    match out.code {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => out.exit_verdict().map(|_| false),
+    }
+}
+
+/// Probes the checkout target: the PR tip's presence (false without an oid) and the
+/// worktree registered at the path.
+pub(crate) async fn probe_worktree(
+    repo_path: &str,
+    resolved: &str,
+    oid: Option<&str>,
+) -> AppResult<WtProbe> {
+    let tip_local = match oid {
+        Some(oid) => tip_is_local(repo_path, oid).await?,
+        None => false,
+    };
+    let entry = registered_worktree(repo_path, resolved).await?;
+    Ok(WtProbe { tip_local, entry })
+}
+
+/// Whether `oid` names a local commit. Needs the `^{commit}` peel: `--verify` on a
+/// bare full hex succeeds even when no such object exists.
+async fn tip_is_local(repo_path: &str, oid: &str) -> AppResult<bool> {
+    let peeled = format!("{oid}^{{commit}}");
+    let out = run_git_raw(
+        Some(repo_path),
+        &["rev-parse", "--verify", "--quiet", &peeled],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    exit_bool(out)
+}
+
+/// The non-prunable worktree `git worktree list` registers at `resolved`, if any.
+async fn registered_worktree(repo_path: &str, resolved: &str) -> AppResult<Option<WtEntry>> {
+    let porcelain = run_git(
+        Some(repo_path),
+        &["worktree", "list", "--porcelain"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?
+    .stdout_lossy();
+    // same_wt_path's canonicalize fallback is blocking filesystem I/O (slow on a
+    // network share), so the row match runs off the async workers.
+    let rows = parse_worktree_porcelain(&porcelain);
+    let resolved = resolved.to_string();
+    tokio::task::spawn_blocking(move || {
+        rows.into_iter()
+            .enumerate()
+            .find(|(_, w)| !w.prunable && same_wt_path(&w.path, &resolved))
+            .map(|(i, w)| WtEntry {
+                is_main: i == 0,
+                branch: w.branch,
+                head: w.head,
+                detached: w.detached,
+                path: w.path,
+            })
+    })
+    .await
+    .map_err(|e| AppError::Command(format!("Worktree lookup task failed: {e}")))
+}
+
+/// Whether a linked worktree has the PR's local branch checked out: the exact name the
+/// checkout passes gh as `--branch`.
+pub(crate) fn on_pr_branch(e: &WtEntry, local: &str) -> bool {
+    !e.is_main && !e.detached && e.branch == local
+}
+
+/// The commits on `wt_head` that `oid` lacks, newest first and capped, when neither
+/// contains the other: a behind-only worktree fast-forwards and an ahead-only one is
+/// "Already up to date", so only true divergence fails gh's `merge --ff-only`.
+async fn diverged_from(
+    repo_path: &str,
+    wt_head: &str,
+    oid: &str,
+) -> AppResult<Option<(Vec<DivergedCommit>, bool)>> {
+    if is_ancestor(repo_path, wt_head, oid).await? || is_ancestor(repo_path, oid, wt_head).await? {
+        return Ok(None);
+    }
+    let range = format!("{oid}..{wt_head}");
+    let limit = (DIVERGED_COMMIT_CAP + 1).to_string();
+    let out = run_git(
+        Some(repo_path),
+        &[
+            "log",
+            "-z",
+            "--no-show-signature",
+            "--format=%H%x1f%s",
+            "-n",
+            &limit,
+            &range,
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await?
+    .stdout_lossy();
+    let mut commits: Vec<DivergedCommit> = out
+        .split('\0')
+        .filter(|r| !r.trim().is_empty())
+        .map(|r| {
+            let (sha, subject) = r.split_once('\x1f').unwrap_or((r, ""));
+            DivergedCommit {
+                sha: sha.trim().to_string(),
+                subject: subject.to_string(),
+            }
+        })
+        .collect();
+    if commits.is_empty() {
+        return Ok(None);
+    }
+    let more = commits.len() > DIVERGED_COMMIT_CAP;
+    commits.truncate(DIVERGED_COMMIT_CAP);
+    Ok(Some((commits, more)))
+}
+
+/// Uncommitted changes to TRACKED files, which `reset --hard` destroys; untracked
+/// files survive it, so `-uno` leaves them out.
+async fn worktree_dirty(wt_path: &str) -> AppResult<bool> {
+    let out = run_git(
+        Some(wt_path),
+        &["status", "--porcelain", "-uno"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    Ok(!out.stdout_lossy().trim().is_empty())
+}
+
+/// Untracked files in the worktree whose paths `oid`'s tree tracks: `reset --hard`
+/// overwrites those, which `worktree_dirty` deliberately leaves out. Bounded by the
+/// untracked list, and asked over stdin, so no argv grows with it.
+async fn untracked_collisions(repo_path: &str, wt_path: &str, oid: &str) -> AppResult<u32> {
+    let listed = run_git(
+        Some(wt_path),
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?
+    .stdout_lossy();
+    // One `<oid>:<path>` query per line, so a path holding a newline can't be asked.
+    let queries: String = listed
+        .split('\0')
+        .filter(|p| !p.is_empty() && !p.contains('\n'))
+        .map(|p| format!("{oid}:{p}\n"))
+        .collect();
+    if queries.is_empty() {
+        return Ok(0);
+    }
+    let out = run_git_raw_input(
+        Some(repo_path),
+        &["cat-file", "--batch-check"],
+        Some(&queries),
+        DEFAULT_TIMEOUT,
+    )
+    .await?
+    .exit_verdict()?;
+    let tracked = out
+        .stdout_lossy()
+        .lines()
+        .filter(|l| !l.trim_end().ends_with(" missing"))
+        .count();
+    Ok(u32::try_from(tracked).unwrap_or(u32::MAX))
+}
+
+/// `WorktreeDiverged` for `e` when every probe answers and the histories diverge;
+/// `None` on no divergence or any failed probe, so the caller keeps its own outcome.
+/// A failed collision count reads 0: the confirm only omits that line.
+/// `echo_path` is the caller's input path, which a forced retry sends back verbatim.
+pub(crate) async fn divergence_error(
+    repo_path: &str,
+    echo_path: &str,
+    e: &WtEntry,
+    oid: &str,
+) -> Option<AppError> {
+    let (commits, more) = diverged_from(repo_path, &e.head, oid).await.ok()??;
+    let dirty = worktree_dirty(&e.path).await.ok()?;
+    let untracked = untracked_collisions(repo_path, &e.path, oid)
+        .await
+        .unwrap_or(0);
+    Some(AppError::WorktreeDiverged {
+        path: echo_path.to_string(),
+        shown_path: e.path.clone(),
+        head: e.head.clone(),
+        commits,
+        more,
+        dirty,
+        untracked,
+    })
+}
+
+/// gh's existing-worktree arm checks the PR's branch out in place, so a path naming the
+/// main checkout would switch the user's own branch. A linked worktree on another
+/// branch stays allowed: switching it is gh's documented contract.
+fn refuse_main_worktree(entry: Option<&WtEntry>, path: &str) -> AppResult<()> {
+    if entry.is_some_and(|e| e.is_main) {
+        return Err(AppError::InvalidArgument(format!(
+            "{path} is this repository's main checkout — pick a new folder, or the pull request's own worktree."
+        )));
+    }
+    Ok(())
+}
+
+/// A fork PR's worktree is matched by the bare head, so a linked worktree on the user's
+/// same-named branch would be switched or reset to the fork's. Keyed on `fork`, never
+/// `head != local`: an ownerless fork's local name is the bare head too. That also
+/// refuses such a fork's own earlier worktree, deliberately, and with no remedy: while
+/// its bare-named branch exists, refuse_ownerless_branch_namesake refuses every target.
+#[cfg(test)]
+pub(crate) fn refuse_own_head_namesake(
+    entry: Option<&WtEntry>,
+    path: &str,
+    head: &str,
+    local: &str,
+    fork: bool,
+) -> AppResult<()> {
+    refuse_own_head_namesake_on("GitHub", entry, path, head, local, fork)
+}
+
+/// The own-head namesake refusal (contract above), its copy naming `forge` and that
+/// forge's noun.
+pub(crate) fn refuse_own_head_namesake_on(
+    forge: &str,
+    entry: Option<&WtEntry>,
+    path: &str,
+    head: &str,
+    local: &str,
+    fork: bool,
+) -> AppResult<()> {
+    let own = entry.is_some_and(|e| !e.is_main && !e.detached && e.branch == head);
+    if !(fork && own) {
+        return Ok(());
+    }
+    let noun = request_noun(forge);
+    Err(AppError::InvalidArgument(if head == local {
+        format!(
+            "{path} is on branch {head}, which may be your own: {forge} no longer names this {noun}'s fork, so its branch can't be told apart from yours — nothing was checked out."
+        )
+    } else {
+        format!(
+            "{path} is on your own branch {head}, not the {noun}'s {local} — pick a new folder."
+        )
+    }))
+}
+
+/// gh checks an existing branch out into a new or reused worktree and fast-forwards it,
+/// so an ownerless fork (local == bare head) refuses at every target while the branch
+/// exists, and when the probe fails. Not refused: an existing `<owner>/<head>` is the
+/// PR's own earlier branch, and a same-repo PR's branch existing is the normal flow.
+/// Force needs no probe: an entry off `local` is `Changed` there before any reset, and
+/// one on it (`Moved`/`Proceed`) meets refuse_own_head_namesake first.
+#[cfg(test)]
+async fn refuse_ownerless_branch_namesake(
+    repo_path: &str,
+    head: &str,
+    local: &str,
+    fork: bool,
+) -> AppResult<()> {
+    refuse_ownerless_branch_namesake_on("GitHub", repo_path, head, local, fork).await
+}
+
+/// The forge's word for the reviewed entity, for copy that names it.
+pub(crate) fn request_noun(forge: &str) -> &'static str {
+    if forge == "GitLab" {
+        "merge request"
+    } else {
+        "pull request"
+    }
+}
+
+/// The ownerless-fork namesake refusal (contract above), its copy naming `forge` and
+/// that forge's noun.
+pub(crate) async fn refuse_ownerless_branch_namesake_on(
+    forge: &str,
+    repo_path: &str,
+    head: &str,
+    local: &str,
+    fork: bool,
+) -> AppResult<()> {
+    if !fork || head != local {
+        return Ok(());
+    }
+    // Case-insensitive, unlike branches::branch_exists_exact: on a case-insensitive
+    // filesystem gh's own lookup of `main` lands on a loose `Main`, so the wider match
+    // fails closed. A failed listing refuses too (run_git errs on a non-zero exit).
+    let listed = run_git(
+        Some(repo_path),
+        &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        DEFAULT_TIMEOUT,
+    )
+    .await;
+    let exists = listed.map(|out| {
+        out.stdout_lossy().lines().any(|line| {
+            line.strip_prefix("refs/heads/")
+                .is_some_and(|name| name.to_lowercase() == local.to_lowercase())
+        })
+    });
+    match exists {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(AppError::InvalidArgument(format!(
+            "A branch named {local} already exists and may be your own: {forge} no longer names this {}'s fork, so its branch can't be told apart from yours — nothing was checked out.",
+            request_noun(forge)
+        ))),
+        Err(_) => Err(AppError::InvalidArgument(format!(
+            "Couldn't check whether a branch named {local} already exists — try again."
+        ))),
+    }
+}
+
+/// The pre-spawn candidate: an existing worktree on the PR's branch with the PR's tip
+/// already local, so divergence is provable before gh fetches.
+fn pre_spawn_candidate<'a>(pre: &'a WtProbe, local: &str) -> Option<&'a WtEntry> {
+    pre.entry
+        .as_ref()
+        .filter(|e| pre.tip_local && on_pr_branch(e, local))
+}
+
+/// The post-spawn candidate. It needs PROGRESS evidence that this run's gh got past
+/// its fetch (the tip arrived, or the worktree was created or switched branch), so an
+/// auth, network or path failure is never read as divergence.
+pub(crate) fn post_spawn_candidate<'a>(
+    pre: &WtProbe,
+    post: &'a WtProbe,
+    local: &str,
+) -> Option<&'a WtEntry> {
+    let branch = |p: &WtProbe| p.entry.as_ref().map(|e| e.branch.clone());
+    let progress = (!pre.tip_local && post.tip_local) || branch(pre) != branch(post);
+    post.entry
+        .as_ref()
+        .filter(|e| progress && post.tip_local && on_pr_branch(e, local))
+}
+
+/// The forced re-sync's verdict over a fresh probe. `Moved` and `Proceed` are both
+/// reachable only on the PR's local branch, so no reset or confirm list ever targets
+/// another.
+#[derive(Debug, PartialEq)]
+enum ForceGate<'a> {
+    NotAWorktree,
+    Changed,
+    Moved(&'a WtEntry),
+    Proceed,
+}
+
+fn force_gate<'a>(probe: &'a WtProbe, expected: &str, local: &str) -> ForceGate<'a> {
+    let Some(e) = probe.entry.as_ref().filter(|e| !e.is_main && !e.detached) else {
+        return ForceGate::NotAWorktree;
+    };
+    if !on_pr_branch(e, local) {
+        return ForceGate::Changed;
+    }
+    if e.head != expected {
+        return ForceGate::Moved(e);
+    }
+    ForceGate::Proceed
+}
+
+/// How the checkout treats an existing worktree: a fast-forward re-sync, or the
+/// forced reset the user confirmed at `expected` (an already shape-checked full oid).
+pub(crate) enum CheckoutMode<'a> {
+    Sync,
+    Force { expected: &'a str },
+}
+
+/// The worktree checkout's local refusals, in order, before gh spawns. Sync: the
+/// registry read refuses the main checkout, then a fork PR's bare-head namesake (a
+/// worktree on it, then for any target an ownerless fork's existing branch), and a failed
+/// registry read refuses too (gh run from a linked worktree would switch the main
+/// checkout); with the tip probe answered, a provable divergence refuses, while
+/// a failed tip probe proceeds to gh unclassified. Force: only an answered probe of a
+/// linked worktree on gh's branch, still at `expected` and no fork's namesake,
+/// proceeds. `head` is the PR's bare head branch, `local` the `--branch` name, `fork`
+/// whether the PR is cross-repository. Returns the sync pre-probe the post-spawn
+/// classification compares against (only with an answered tip probe).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn checkout_pre_spawn_gate(
+    repo_path: &str,
+    echo_path: &str,
+    resolved: &str,
+    oid: Option<&str>,
+    head: &str,
+    local: &str,
+    fork: bool,
+    mode: CheckoutMode<'_>,
+) -> AppResult<Option<WtProbe>> {
+    checkout_pre_spawn_gate_on(
+        "GitHub", repo_path, echo_path, resolved, oid, head, local, fork, mode,
+    )
+    .await
+}
+
+/// The force arm's refusal when the worktree moved off what the user confirmed.
+pub(crate) fn changed_since_confirm(echo_path: &str) -> AppError {
+    AppError::InvalidArgument(format!(
+        "The worktree at {echo_path} changed since you confirmed, so nothing was reset — run the checkout again."
+    ))
+}
+
+/// [`checkout_pre_spawn_gate`] with its namesake copy naming `forge`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn checkout_pre_spawn_gate_on(
+    forge: &str,
+    repo_path: &str,
+    echo_path: &str,
+    resolved: &str,
+    oid: Option<&str>,
+    head: &str,
+    local: &str,
+    fork: bool,
+    mode: CheckoutMode<'_>,
+) -> AppResult<Option<WtProbe>> {
+    let CheckoutMode::Force { expected } = mode else {
+        let entry = registered_worktree(repo_path, resolved)
+            .await
+            .map_err(|_| {
+                AppError::InvalidArgument(format!(
+                    "Couldn't check the worktree at {echo_path} — try again."
+                ))
+            })?;
+        refuse_main_worktree(entry.as_ref(), echo_path)?;
+        refuse_own_head_namesake_on(forge, entry.as_ref(), echo_path, head, local, fork)?;
+        refuse_ownerless_branch_namesake_on(forge, repo_path, head, local, fork).await?;
+        let Some(oid) = oid else {
+            return Ok(None);
+        };
+        // An unknown tip proves no divergence and is no baseline for post-spawn
+        // progress evidence, so gh's own error stays the answer.
+        let Ok(tip_local) = tip_is_local(repo_path, oid).await else {
+            return Ok(None);
+        };
+        let probe = WtProbe { tip_local, entry };
+        if let Some(e) = pre_spawn_candidate(&probe, local) {
+            if let Some(diverged) = divergence_error(repo_path, echo_path, e, oid).await {
+                return Err(diverged);
+            }
+        }
+        return Ok(Some(probe));
+    };
+    let probe = probe_worktree(repo_path, resolved, oid)
+        .await
+        .map_err(|_| {
+            AppError::InvalidArgument(format!(
+                "Couldn't check the worktree at {echo_path}, so nothing was reset — try again."
+            ))
+        })?;
+    let changed = || changed_since_confirm(echo_path);
+    let verdict = force_gate(&probe, expected, local);
+    if matches!(verdict, ForceGate::Moved(_) | ForceGate::Proceed) {
+        refuse_own_head_namesake_on(forge, probe.entry.as_ref(), echo_path, head, local, fork)?;
+    }
+    match verdict {
+        ForceGate::NotAWorktree => Err(AppError::InvalidArgument(format!(
+            "Only an existing worktree of this repository can be reset to the pull request — {echo_path} isn't one."
+        ))),
+        ForceGate::Changed => Err(changed()),
+        ForceGate::Moved(e) => {
+            let fresh = match oid {
+                Some(oid) if probe.tip_local => divergence_error(repo_path, echo_path, e, oid).await,
+                _ => None,
+            };
+            Err(fresh.unwrap_or_else(changed))
+        }
+        ForceGate::Proceed => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::runner::TEST_GIT_HANG_GUARD;
     // The module itself no longer calls the working-tree runner — the interleave
     // tests below drive it as an ordinary caller would.
     use crate::git::ops::parse_gitdir_pointer;
@@ -1149,7 +2046,10 @@ branch refs/heads/live
         let got = parse_worktree_list(porcelain);
         let paths: Vec<&str> = got.iter().map(|w| w.path.as_str()).collect();
         assert_eq!(paths, ["C:/repos/app", "C:/repos/app-live"]);
-        assert_eq!(got[1].branch, "live", "a skipped stanza's branch never leaks");
+        assert_eq!(
+            got[1].branch, "live",
+            "a skipped stanza's branch never leaks"
+        );
     }
 
     #[test]
@@ -1190,13 +2090,23 @@ prunable gitdir file points to non-existent location
         assert_eq!(got[0].locked.as_deref(), Some(""));
     }
 
+    /// A trailing U+00A0 stays part of both the path and the branch name.
+    #[test]
+    fn parse_porcelain_keeps_non_ascii_whitespace_in_path_and_branch() {
+        let porcelain = "worktree /x/wt\u{a0}\nHEAD abc\nbranch refs/heads/tr\u{a0}\n";
+        let got = parse_worktree_porcelain(porcelain);
+        assert_eq!(got[0].path, "/x/wt\u{a0}");
+        assert_eq!(got[0].branch, "tr\u{a0}");
+    }
+
     #[test]
     fn is_session_worktree_matches_registry_branch_and_app_data() {
         use std::collections::HashSet;
-        let registry: HashSet<String> =
-            [normalize_wt_path("C:\\Users\\me\\AppData\\Local\\app\\worktrees\\h\\sess1")]
-                .into_iter()
-                .collect();
+        let registry: HashSet<String> = [normalize_wt_path(
+            "C:\\Users\\me\\AppData\\Local\\app\\worktrees\\h\\sess1",
+        )]
+        .into_iter()
+        .collect();
         let app_root = Some("c:/users/me/appdata/local/app/worktrees");
 
         // 1) exact registry path match (note: stored with backslashes, git emits slashes)
@@ -1214,6 +2124,22 @@ prunable gitdir file points to non-existent location
             ..Default::default()
         };
         assert!(is_session_worktree(&by_branch, &HashSet::new(), app_root));
+        let by_variant = RawWorktree {
+            path: "C:/somewhere/else".into(),
+            branch: "GD/Session/abc".into(),
+            ..Default::default()
+        };
+        assert!(is_session_worktree(&by_variant, &HashSet::new(), app_root));
+        let not_prefixed = RawWorktree {
+            path: "C:/somewhere/else".into(),
+            branch: "wip/gd/session/x".into(),
+            ..Default::default()
+        };
+        assert!(!is_session_worktree(
+            &not_prefixed,
+            &HashSet::new(),
+            app_root
+        ));
 
         // 3) under the app-data worktrees root even with a non-session branch
         let by_path = RawWorktree {
@@ -1272,7 +2198,7 @@ prunable gitdir file points to non-existent location
     }
 
     async fn run(repo: &str, args: &[&str]) -> String {
-        run_git(Some(repo), args, DEFAULT_TIMEOUT)
+        run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
             .await
             .unwrap()
             .stdout_lossy()
@@ -1437,7 +2363,7 @@ prunable gitdir file points to non-existent location
         let upstream = run_git(
             Some(&repo_s),
             &["rev-parse", "--abbrev-ref", "gd/session/nt@{upstream}"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .err();
@@ -1475,7 +2401,12 @@ prunable gitdir file points to non-existent location
         let repo = base.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let repo_s = repo.to_string_lossy().into_owned();
-        run(&repo_s, &["init", "-q"]).await;
+        // Files backend: removal tests read loose refs, which `reftable` would not write.
+        run(
+            &repo_s,
+            &["-c", "init.defaultRefFormat=files", "init", "-q"],
+        )
+        .await;
         run(&repo_s, &["config", "user.email", "t@t.local"]).await;
         run(&repo_s, &["config", "user.name", "T"]).await;
         std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
@@ -1519,15 +2450,9 @@ prunable gitdir file points to non-existent location
         let taken = std::path::Path::new(&repo).join("taken");
         std::fs::create_dir(&taken).unwrap();
         std::fs::write(taken.join("keep.txt"), "keep\n").unwrap();
-        let result = git_worktree_add_user_core(
-            &AppState::default(),
-            &repo,
-            "taken",
-            "fresh",
-            true,
-            None,
-        )
-        .await;
+        let result =
+            git_worktree_add_user_core(&AppState::default(), &repo, "taken", "fresh", true, None)
+                .await;
         assert!(
             matches!(&result, Err(AppError::InvalidArgument(message)) if
                 message.contains("already exists — choose a new folder")),
@@ -1536,6 +2461,297 @@ prunable gitdir file points to non-existent location
         assert!(run(&repo, &["for-each-ref", "refs/heads/fresh"])
             .await
             .is_empty());
+    }
+
+    #[test]
+    fn exclude_append_bytes_appends_once_with_the_file_eol() {
+        let line = GITDESKTOP_WORKTREES_EXCLUDE;
+        let some =
+            |bytes: &[u8]| exclude_append_bytes(bytes, line).map(|b| String::from_utf8(b).unwrap());
+        assert_eq!(some(b"").as_deref(), Some("/.gitdesktop/worktrees/\n"));
+        assert_eq!(
+            some(b"a\nb\n").as_deref(),
+            Some("/.gitdesktop/worktrees/\n")
+        );
+        assert_eq!(
+            some(b"a\r\nb").as_deref(),
+            Some("\r\n/.gitdesktop/worktrees/\r\n")
+        );
+        assert_eq!(
+            some(b"a\nb").as_deref(),
+            Some("\n/.gitdesktop/worktrees/\n")
+        );
+        assert_eq!(some(b"# x\n/.gitdesktop/worktrees/\n"), None);
+        assert_eq!(some(b"/.gitdesktop/worktrees/\r\nz"), None);
+        assert_eq!(some(b"/.gitdesktop/worktrees/  "), None);
+        // git keeps a leading space in the pattern, so that line isn't ours.
+        assert_eq!(
+            some(b"  /.gitdesktop/worktrees/\n").as_deref(),
+            Some("/.gitdesktop/worktrees/\n")
+        );
+        // Containing the line isn't being it.
+        assert!(some(b"/.gitdesktop/worktrees/x\n").is_some());
+        // Non-UTF-8 content is tolerated and left as it is.
+        let bytes = exclude_append_bytes(b"\xff\xfe\n", line).unwrap();
+        assert_eq!(bytes, b"/.gitdesktop/worktrees/\n");
+    }
+
+    #[test]
+    fn main_root_from_common_dir_gitdesktop_worktrees_anchor() {
+        let root = |c: &str| main_root_from_common_dir(c);
+        assert_eq!(root("C:/r/.git").as_deref(), Some("C:/r"));
+        assert_eq!(root(r"C:\r\.git\").as_deref(), Some("C:/r"));
+        assert_eq!(root("C:/.git").as_deref(), Some("C:"));
+        assert_eq!(
+            root(r"\\?\UNC\srv\share\r\.git").as_deref(),
+            Some("//srv/share/r")
+        );
+        assert_eq!(root("/home/u/r/.git").as_deref(), Some("/home/u/r"));
+        assert_eq!(root("/x/repo.git"), None);
+        assert_eq!(root("/x/gitdir"), None);
+        // Case survives, so a byte-exact (unfolded) compare still anchors under it.
+        let mixed = root("/repos/MyRepo/.git").unwrap();
+        assert_eq!(mixed, "/repos/MyRepo");
+        let target = "/repos/MyRepo/.gitdesktop/worktrees/pr-7";
+        assert!(inside_gitdesktop_worktrees(&mixed, target, false));
+    }
+
+    #[test]
+    fn is_inside_gitdesktop_worktrees_string_shapes() {
+        let inside = |root: &str, target: &str| inside_gitdesktop_worktrees(root, target, true);
+        assert!(inside("C:/r", r"C:\r\.gitdesktop\worktrees\x"));
+        assert!(inside("C:/r", r"c:\R\.GitDesktop\Worktrees\x"));
+        assert!(inside(
+            "//srv/share/r",
+            r"\\srv\share\r\.gitdesktop\worktrees\x"
+        ));
+        assert!(inside(
+            "//srv/share/r",
+            r"\\?\UNC\srv\share\r\.gitdesktop\worktrees\x"
+        ));
+        assert!(inside("C:/r", r"\\?\C:\r\.gitdesktop\worktrees\x"));
+        assert!(inside("c:", r"C:\.gitdesktop\worktrees\x"));
+        assert!(inside("C:/r/", "C:/r/.gitdesktop/worktrees/x"));
+        assert!(inside("C:/r", "C:/r/.gitdesktop/worktrees/x/nested"));
+        assert!(inside("/home/u/r", "/home/u/r/.gitdesktop/worktrees/x"));
+        assert!(inside("C:/r", "C:/r/.gitdesktop/worktrees/./x"));
+        assert!(inside("C:/r", "C:/r/.gitdesktop/worktrees/x/"));
+        assert!(inside("C:/r", "C:/r/./.gitdesktop//worktrees/x"));
+        assert!(!inside("C:/r", "C:/r/.gitdesktop/worktrees/../../src"));
+        assert!(!inside("C:/r", "C:/r/.gitdesktop/worktrees/x/../../y"));
+        assert!(!inside("C:/r", "C:/r/../r/.gitdesktop/worktrees/x"));
+        assert!(!inside("C:/r", "C:/r/.gitdesktop/worktreesX/y"));
+        assert!(!inside("C:/r", "C:/r/.gitdesktop/other/y"));
+        assert!(!inside("C:/r", "C:/r/.gitdesktop/worktrees"));
+        assert!(!inside("C:/r", "C:/r/.gitdesktop/worktrees/"));
+        assert!(!inside("C:/r", "C:/r/.gitdesktop/worktrees/./"));
+        assert!(!inside("C:/r", "C:/rx/.gitdesktop/worktrees/x"));
+        assert!(!inside("C:/r", "C:/other/.gitdesktop/worktrees/x"));
+        assert!(!inside(
+            "//srv/share/r",
+            "/srv/share/r/.gitdesktop/worktrees/x"
+        ));
+    }
+
+    #[test]
+    fn is_inside_gitdesktop_worktrees_folds_case_only_when_asked() {
+        let typed = "/home/u/r/.GitDesktop/Worktrees/pr-7";
+        assert!(!inside_gitdesktop_worktrees("/home/u/r", typed, false));
+        assert!(inside_gitdesktop_worktrees("/home/u/r", typed, true));
+        let exact = "/home/u/r/.gitdesktop/worktrees/x";
+        assert!(!inside_gitdesktop_worktrees("/home/u/R", exact, false));
+        assert!(inside_gitdesktop_worktrees("/home/u/r", exact, false));
+    }
+
+    /// The typed spellings `resolve_worktree_path` passes through unnormalized.
+    #[test]
+    fn resolved_dot_and_trailing_slash_spellings_are_contained() {
+        for typed in [
+            "./.gitdesktop/worktrees/pr-7",
+            ".gitdesktop/worktrees/pr-7/",
+        ] {
+            let resolved = resolve_worktree_path("/home/u/r", typed);
+            assert!(
+                is_inside_gitdesktop_worktrees("/home/u/r", &resolved),
+                "{resolved}"
+            );
+        }
+    }
+
+    /// Only these shapes need `Path::join`, which parses drive prefixes on Windows only.
+    #[cfg(windows)]
+    #[test]
+    fn resolved_gitdesktop_worktrees_windows_shapes() {
+        let drive_relative = resolve_worktree_path(r"C:\r", r"C:.gitdesktop\worktrees\x");
+        assert!(!is_inside_gitdesktop_worktrees("C:/r", &drive_relative));
+        let root_relative = resolve_worktree_path(r"C:\r", r"\.gitdesktop\worktrees\x");
+        assert!(!is_inside_gitdesktop_worktrees("C:/r", &root_relative));
+        let drive_root = main_root_from_common_dir("C:/.git").unwrap();
+        assert!(is_inside_gitdesktop_worktrees(&drive_root, &root_relative));
+    }
+
+    fn exclude_file(repo: &str) -> std::path::PathBuf {
+        std::path::Path::new(repo)
+            .join(".git")
+            .join("info")
+            .join("exclude")
+    }
+
+    fn excludes_line(repo: &str) -> bool {
+        let bytes = std::fs::read(exclude_file(repo)).unwrap_or_default();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .any(|l| l.trim() == GITDESKTOP_WORKTREES_EXCLUDE)
+    }
+
+    async fn untracked_status(repo: &str) -> String {
+        run(repo, &["status", "--porcelain", "--untracked-files=all"]).await
+    }
+
+    /// A linked worktree of `repo` at `<base>/linked`, on its own branch.
+    async fn add_linked(base: &tempfile::TempDir, repo: &str) -> String {
+        let linked = base.path().join("linked").to_string_lossy().into_owned();
+        run(repo, &["worktree", "add", "-q", "-b", "linked-b", &linked]).await;
+        linked
+    }
+
+    #[tokio::test]
+    async fn ensure_gitdesktop_excluded_creates_missing_info_exclude() {
+        let (_base, repo) = setup_repo("exclude-missing").await;
+        std::fs::remove_dir_all(std::path::Path::new(&repo).join(".git").join("info")).ok();
+        assert!(ensure_gitdesktop_excluded(&repo).await.unwrap());
+        assert_eq!(
+            std::fs::read(exclude_file(&repo)).unwrap(),
+            b"/.gitdesktop/worktrees/\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_gitdesktop_excluded_appends_once_and_preserves_content() {
+        let (_base, repo) = setup_repo("exclude-append").await;
+        std::fs::write(exclude_file(&repo), b"# x\r\n*.tmp").unwrap();
+        assert!(ensure_gitdesktop_excluded(&repo).await.unwrap());
+        assert!(!ensure_gitdesktop_excluded(&repo).await.unwrap());
+        assert_eq!(
+            std::fs::read(exclude_file(&repo)).unwrap(),
+            b"# x\r\n*.tmp\r\n/.gitdesktop/worktrees/\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_gitdesktop_excluded_from_linked_worktree_writes_common_dir() {
+        let (base, repo) = setup_repo("exclude-linked").await;
+        let linked = add_linked(&base, &repo).await;
+        assert!(ensure_gitdesktop_excluded(&linked).await.unwrap());
+        assert!(excludes_line(&repo));
+        let own = std::path::Path::new(&repo).join(".git/worktrees/linked/info/exclude");
+        assert!(!own.exists());
+    }
+
+    #[tokio::test]
+    async fn worktree_add_user_into_gitdesktop_worktrees_excludes_it() {
+        let (_base, repo) = setup_repo("exclude-add").await;
+        let state = AppState::default();
+        git_worktree_add_user_core(
+            &state,
+            &repo,
+            ".gitdesktop/worktrees/wt1",
+            "wt1",
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(excludes_line(&repo));
+        assert_eq!(untracked_status(&repo).await, "");
+    }
+
+    #[tokio::test]
+    async fn worktree_add_user_outside_gitdesktop_writes_no_exclude() {
+        let (base, repo) = setup_repo("exclude-outside").await;
+        let before = std::fs::read(exclude_file(&repo)).unwrap();
+        let path = base.path().join("wt-out").to_string_lossy().into_owned();
+        git_worktree_add_user_core(&AppState::default(), &repo, &path, "out", true, None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(exclude_file(&repo)).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn worktree_add_user_survives_an_unwritable_exclude() {
+        let (_base, repo) = setup_repo("exclude-unwritable").await;
+        std::fs::remove_file(exclude_file(&repo)).ok();
+        // POSIX git refuses an exclude path that is a directory, so there a missing file
+        // in a read-only info/ makes only the app's create fail.
+        // Root ignores directory permissions, so the read-only trick can't block it.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        // Restored on drop: a read-only dir can fail TempDir cleanup.
+        #[cfg(unix)]
+        let _readonly = {
+            use std::os::unix::fs::PermissionsExt;
+            struct Restore(std::path::PathBuf);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    let mode = std::fs::Permissions::from_mode(0o755);
+                    std::fs::set_permissions(&self.0, mode).ok();
+                }
+            }
+            let info = exclude_file(&repo).parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&info, std::fs::Permissions::from_mode(0o555)).unwrap();
+            Restore(info)
+        };
+        #[cfg(windows)]
+        std::fs::create_dir(exclude_file(&repo)).unwrap();
+        let path = ".gitdesktop/worktrees/wt1";
+        git_worktree_add_user_core(&AppState::default(), &repo, path, "wt1", true, None)
+            .await
+            .unwrap();
+        assert!(std::path::Path::new(&repo).join(path).is_dir());
+        assert!(!excludes_line(&repo));
+    }
+
+    #[tokio::test]
+    async fn worktree_add_user_from_linked_checkout_excludes_in_common_dir() {
+        let (base, repo) = setup_repo("exclude-from-linked").await;
+        let linked = add_linked(&base, &repo).await;
+        // git's own spelling of the main root, as the app's default path derives it.
+        let main = run(&repo, &["rev-parse", "--show-toplevel"]).await;
+        let target = format!("{}/.gitdesktop/worktrees/wt2", main.trim());
+        git_worktree_add_user_core(&AppState::default(), &linked, &target, "wt2", true, None)
+            .await
+            .unwrap();
+        assert!(excludes_line(&repo));
+        assert_eq!(untracked_status(&repo).await, "");
+    }
+
+    #[tokio::test]
+    async fn worktree_add_user_typed_under_linked_checkout_excludes_in_common_dir() {
+        let (base, repo) = setup_repo("exclude-typed-linked").await;
+        let linked = add_linked(&base, &repo).await;
+        let path = ".gitdesktop/worktrees/wt4";
+        git_worktree_add_user_core(&AppState::default(), &linked, path, "wt4", true, None)
+            .await
+            .unwrap();
+        assert!(std::path::Path::new(&linked).join(path).is_dir());
+        assert!(excludes_line(&repo));
+        assert_eq!(untracked_status(&linked).await, "");
+    }
+
+    #[tokio::test]
+    async fn worktree_add_user_failed_add_leaves_line_inert() {
+        let (_base, repo) = setup_repo("exclude-failed-add").await;
+        run(&repo, &["branch", "dup"]).await;
+        let before = untracked_status(&repo).await;
+        let path = ".gitdesktop/worktrees/wt3";
+        let result =
+            git_worktree_add_user_core(&AppState::default(), &repo, path, "dup", true, None).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(untracked_status(&repo).await, before);
+        assert!(!std::path::Path::new(&repo).join(path).exists());
     }
 
     /// The worktree registry as git reports it, forward-slashed + lower-cased so a
@@ -1552,11 +2768,15 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("force-locked").await;
         let wt = base.path().join("locked-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-lock", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-lock", &wt_s, "HEAD"],
+        )
+        .await;
         run(&repo_s, &["worktree", "lock", &wt_s]).await;
 
         let state = AppState::default();
-        let outcome = remove_worktree(&state, &repo_s, &wt_s, None, true)
+        let outcome = remove_worktree(&state, &repo_s, &wt_s, None, true, None)
             .await
             .expect("forced removal of a locked worktree succeeds");
         assert_eq!(outcome.branch_cleanup, BranchCleanup::NotRequested);
@@ -1583,11 +2803,15 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("dirty").await;
         let wt = base.path().join("dirty-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-dirty", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-dirty", &wt_s, "HEAD"],
+        )
+        .await;
         std::fs::write(wt.join("scratch.txt"), "wip\n").unwrap();
 
         let state = AppState::default();
-        let err = remove_worktree(&state, &repo_s, &wt_s, None, false)
+        let err = remove_worktree(&state, &repo_s, &wt_s, None, false, None)
             .await
             .expect_err("git refuses to drop uncommitted work");
 
@@ -1611,11 +2835,15 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("locked-clean").await;
         let wt = base.path().join("clean-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-clean", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-clean", &wt_s, "HEAD"],
+        )
+        .await;
         run(&repo_s, &["worktree", "lock", &wt_s]).await;
 
         let state = AppState::default();
-        let err = remove_worktree(&state, &repo_s, &wt_s, None, false)
+        let err = remove_worktree(&state, &repo_s, &wt_s, None, false, None)
             .await
             .expect_err("git refuses to drop a locked worktree without --force");
 
@@ -1636,7 +2864,7 @@ prunable gitdir file points to non-existent location
         let (_base, repo_s) = setup_repo("main-wt").await;
         let state = AppState::default();
         for force in [false, true] {
-            let err = remove_worktree(&state, &repo_s, &repo_s, None, force)
+            let err = remove_worktree(&state, &repo_s, &repo_s, None, force, None)
                 .await
                 .expect_err("git refuses to remove the main working tree");
             assert!(
@@ -1662,15 +2890,17 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("deregistered").await;
         let wt = base.path().join("orphan-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-orphan", &wt_s, "HEAD"]).await;
-        // Reproduce git's ordering: admin entry gone, checkout still on disk.
-        std::fs::remove_dir_all(
-            std::path::Path::new(&repo_s).join(".git").join("worktrees"),
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-orphan", &wt_s, "HEAD"],
         )
-        .expect("drop the worktree admin dir");
+        .await;
+        // Reproduce git's ordering: admin entry gone, checkout still on disk.
+        std::fs::remove_dir_all(std::path::Path::new(&repo_s).join(".git").join("worktrees"))
+            .expect("drop the worktree admin dir");
 
         let state = AppState::default();
-        remove_worktree(&state, &repo_s, &wt_s, None, false)
+        remove_worktree(&state, &repo_s, &wt_s, None, false, None)
             .await
             .expect("a de-registered leftover folder is finished off, not reported");
         assert!(!wt.exists(), "the leftover checkout is deleted");
@@ -1690,7 +2920,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("prunable-half").await;
         let wt = base.path().join("half-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-half", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-half", &wt_s, "HEAD"],
+        )
+        .await;
         std::fs::remove_file(wt.join(".git")).expect("break the gitdir link");
         assert!(
             registry(&repo_s).await.contains("prunable"),
@@ -1698,7 +2932,7 @@ prunable gitdir file points to non-existent location
         );
 
         let state = AppState::default();
-        remove_worktree(&state, &repo_s, &wt_s, None, false)
+        remove_worktree(&state, &repo_s, &wt_s, None, false, None)
             .await
             .expect("the retry finishes an interrupted removal");
         assert!(!wt.exists(), "the half-deleted checkout is gone");
@@ -1716,7 +2950,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("prunable-gone").await;
         let wt = base.path().join("gone-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-gone", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-gone", &wt_s, "HEAD"],
+        )
+        .await;
         std::fs::remove_dir_all(&wt).expect("drop the whole checkout");
         assert!(
             registry(&repo_s).await.contains("prunable"),
@@ -1724,7 +2962,7 @@ prunable gitdir file points to non-existent location
         );
 
         let state = AppState::default();
-        remove_worktree(&state, &repo_s, &wt_s, None, false)
+        remove_worktree(&state, &repo_s, &wt_s, None, false, None)
             .await
             .expect("a vanished checkout is reconciled, not reported");
         assert!(
@@ -1749,7 +2987,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("last-activity").await;
         let wt = base.path().join("age-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-age", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-age", &wt_s, "HEAD"],
+        )
+        .await;
 
         let now = i64::try_from(
             std::time::SystemTime::now()
@@ -1867,7 +3109,7 @@ prunable gitdir file points to non-existent location
                 run_git(
                     Some(&repo),
                     &["commit", "--allow-empty", "-m", "concurrent"],
-                    DEFAULT_TIMEOUT,
+                    TEST_GIT_HANG_GUARD,
                 )
                 .await
                 .expect("the queued commit must succeed once the turn releases");
@@ -1889,7 +3131,10 @@ prunable gitdir file points to non-existent location
         assert!(log.contains("session turn"), "turn commit lost: {log}");
         // And the turn's own output rode along in the turn's commit, not a later one.
         let files = run(&repo_s, &["show", "--name-only", "--format=", &hash]).await;
-        assert!(files.contains("agent.txt"), "turn's output missing: {files}");
+        assert!(
+            files.contains("agent.txt"),
+            "turn's output missing: {files}"
+        );
     }
 
     /// The bug this split fixes: while a removal holds the worktree-admin lock, a
@@ -1925,15 +3170,26 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("commit-vs-removal").await;
         let wt = base.path().join("busy-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-busy", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-busy", &wt_s, "HEAD"],
+        )
+        .await;
 
         let state = AppState::default();
         let working_tree = state.working_tree_lock(&repo_s).await;
         let _held = working_tree.lock().lock_owned().await;
 
-        let outcome = remove_worktree(&state, &repo_s, &wt_s, Some("feat-busy".into()), false)
-            .await
-            .expect("a removal must not wait on the working-tree domain");
+        let outcome = remove_worktree(
+            &state,
+            &repo_s,
+            &wt_s,
+            Some("feat-busy".into()),
+            false,
+            None,
+        )
+        .await
+        .expect("a removal must not wait on the working-tree domain");
         assert_eq!(outcome.branch_cleanup, BranchCleanup::Deleted);
         assert!(!wt.exists(), "the checkout is gone");
         assert!(
@@ -1953,7 +3209,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("prune-if-free").await;
         let wt = base.path().join("stale-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-stale", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-stale", &wt_s, "HEAD"],
+        )
+        .await;
         std::fs::remove_dir_all(&wt).expect("drop the checkout behind git's back");
 
         let state = AppState::default();
@@ -1981,6 +3241,86 @@ prunable gitdir file points to non-existent location
         );
     }
 
+    /// A passive read (`prune` false) answers what the pruning read answers, with
+    /// the same filters, but leaves a deleted worktree's admin entry in place; the
+    /// default read prunes it. A locked worktree on a missing drive survives both.
+    #[tokio::test]
+    async fn the_user_list_without_prune_keeps_a_stale_admin_entry() {
+        let (base, repo_s) = setup_repo("list-no-prune").await;
+        let add = |dir: &str, branch: &str| {
+            let path = base.path().join(dir).to_string_lossy().into_owned();
+            let repo = repo_s.clone();
+            let branch = branch.to_string();
+            async move {
+                run(&repo, &["worktree", "add", "-b", &branch, &path, "HEAD"]).await;
+                path
+            }
+        };
+        let healthy = add("healthy-wt", "feat-healthy").await;
+        let locked = add("locked-wt", "feat-locked").await;
+        run(
+            &repo_s,
+            &["worktree", "lock", "--reason", "offline", &locked],
+        )
+        .await;
+        // Every compare is canonical, since git records resolved spellings (macOS
+        // `/private/var`, Windows long names); this one resolves before the removal.
+        let locked_key = canonical_wt_path(&locked);
+        std::fs::remove_dir_all(&locked).expect("the drive went away");
+        let stale = add("stale-wt", "feat-stale").await;
+        std::fs::remove_dir_all(&stale).expect("drop the checkout behind git's back");
+        let session = add("session-wt", "feat-session").await;
+        let app_data = base.path().join("app-data").join("worktrees");
+        std::fs::create_dir_all(&app_data).unwrap();
+        let internal = app_data.join("x").to_string_lossy().into_owned();
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-internal", &internal, "HEAD"],
+        )
+        .await;
+
+        let session_paths: std::collections::HashSet<String> =
+            [canonical_wt_path(&session)].into_iter().collect();
+        let root = canonical_wt_path(&app_data.to_string_lossy());
+        let state = AppState::default();
+        let admin_entry = std::path::Path::new(&repo_s)
+            .join(".git")
+            .join("worktrees")
+            .join("stale-wt");
+
+        let peek = list_user_worktrees_impl(&state, &repo_s, &session_paths, Some(&root), false)
+            .await
+            .expect("the passive read answers");
+        let shown: Vec<(String, bool, bool)> = peek
+            .iter()
+            .map(|w| (canonical_wt_path(&w.path), w.is_main, w.is_locked))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                (canonical_wt_path(&repo_s), true, false),
+                (canonical_wt_path(&healthy), false, false),
+                (locked_key, false, true),
+            ],
+            "main first; session, app-data and prunable entries filtered"
+        );
+        assert!(admin_entry.exists(), "a passive read prunes nothing");
+        assert!(registry(&repo_s).await.contains("/stale-wt"));
+
+        let pruned = list_user_worktrees_impl(&state, &repo_s, &session_paths, Some(&root), true)
+            .await
+            .expect("the pruning read answers");
+        assert_eq!(pruned, peek, "both reads list the same worktrees");
+        assert!(
+            !admin_entry.exists(),
+            "the default read prunes the stale entry"
+        );
+        assert!(
+            registry(&repo_s).await.contains("/locked-wt"),
+            "git never prunes a locked one"
+        );
+    }
+
     /// The branch delete is now gated on the tip, not on a whole-repo hold: an
     /// unmoved branch goes, one that gained a commit since stays.
     #[tokio::test]
@@ -2001,8 +3341,8 @@ prunable gitdir file points to non-existent location
         run(&repo_s, &["switch", "-q", "-"]).await;
 
         assert_eq!(
-            delete_branch_if_unmoved(&repo_s, "moved", &tip).await,
-            BranchCleanup::SparedMoved
+            delete_branch_if_unmoved(&AppState::default(), &repo_s, "moved", &tip).await,
+            (BranchCleanup::SparedMoved, None)
         );
         assert!(
             !run(&repo_s, &["branch", "--list", "moved"])
@@ -2014,8 +3354,15 @@ prunable gitdir file points to non-existent location
 
         let unmoved_tip = validated_branch_tip(&repo_s, "unmoved").await.unwrap();
         assert_eq!(
-            delete_branch_if_unmoved(&repo_s, "unmoved", &unmoved_tip).await,
-            BranchCleanup::Deleted
+            delete_branch_if_unmoved(&AppState::default(), &repo_s, "unmoved", &unmoved_tip).await,
+            (
+                BranchCleanup::Deleted,
+                Some(DeletedBranch {
+                    tip: unmoved_tip.clone(),
+                    kept_local: false,
+                    upstream: None,
+                })
+            )
         );
         assert!(
             run(&repo_s, &["branch", "--list", "unmoved"])
@@ -2027,16 +3374,17 @@ prunable gitdir file points to non-existent location
 
         // A branch that never existed is a no-op with nothing to report as kept.
         assert_eq!(
-            delete_branch_if_unmoved(&repo_s, "never-existed", &unmoved_tip).await,
-            BranchCleanup::NotRequested
+            delete_branch_if_unmoved(&AppState::default(), &repo_s, "never-existed", &unmoved_tip)
+                .await,
+            (BranchCleanup::NotRequested, None)
         );
     }
 
-    /// `branch -D` exits 0 when it loses `.git/config.lock`, so the best-effort delete
-    /// still has to repair: the branch's `branch.<name>` section goes with it, through
-    /// the repair's retry when the lock outlives its first attempt.
+    /// The ref delete never touches `.git/config`, so the branch's `branch.<name>`
+    /// section goes in its own write, through the repair's retry when a held config
+    /// lock outlives its first attempt.
     #[tokio::test]
-    async fn delete_branch_if_unmoved_drops_the_section_a_lost_config_lock_left() {
+    async fn delete_branch_if_unmoved_drops_the_section_through_a_held_config_lock() {
         use crate::git::runner::{release_config_lock_before_attempt, CONFIG_WRITE_ATTEMPT_HOOK};
         let (base, repo_s) = setup_repo("tip-gate-config-lock").await;
         let branch = "gd/session/cfg-lock";
@@ -2057,9 +3405,19 @@ prunable gitdir file points to non-existent location
 
         assert_eq!(
             CONFIG_WRITE_ATTEMPT_HOOK
-                .scope(hook, delete_branch_if_unmoved(&repo_s, branch, &tip))
+                .scope(
+                    hook,
+                    delete_branch_if_unmoved(&AppState::default(), &repo_s, branch, &tip)
+                )
                 .await,
-            BranchCleanup::Deleted
+            (
+                BranchCleanup::Deleted,
+                Some(DeletedBranch {
+                    tip: tip.clone(),
+                    kept_local: false,
+                    upstream: None,
+                })
+            )
         );
         assert!(
             validated_branch_tip(&repo_s, branch).await.is_none(),
@@ -2068,7 +3426,7 @@ prunable gitdir file points to non-existent location
         let section = run_git_raw(
             Some(&repo_s),
             &["config", "--get-regexp", r"^branch\.gd/session/cfg-lock\."],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2108,7 +3466,7 @@ prunable gitdir file points to non-existent location
         let mut got = Vec::new();
         for key in ["remote", "merge"] {
             let key = format!("branch.{branch}.{key}");
-            let out = run_git_raw(Some(repo), &["config", "--get", &key], DEFAULT_TIMEOUT)
+            let out = run_git_raw(Some(repo), &["config", "--get", &key], TEST_GIT_HANG_GUARD)
                 .await
                 .unwrap();
             got.push((out.code == 0).then(|| out.stdout_lossy().trim().to_string()));
@@ -2129,7 +3487,7 @@ prunable gitdir file points to non-existent location
         let added = run_git_raw(
             Some(&repo_s),
             &["worktree", "add", "-b", "shape", &wt, "origin/feat"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2150,7 +3508,7 @@ prunable gitdir file points to non-existent location
         let existing = run_git_raw(
             Some(&repo_s),
             &["worktree", "add", &wt, "shape"],
-            DEFAULT_TIMEOUT,
+            TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
@@ -2161,9 +3519,10 @@ prunable gitdir file points to non-existent location
 
     /// Every `branch.autoSetupMerge` mode × start in which `worktree add -b` tracks
     /// (the create table's, measured, git 2.51.1). A lost upstream ends where an
-    /// uncontended twin does, with the worktree checked out before the config-write
-    /// mutex is ever requested; `inherit`, whose upstream can't be pinned, keeps
-    /// git's error with no upstream, the worktree still added.
+    /// uncontended run does; the case-twin check's mutex hold ends before the checkout
+    /// exists and the repair's starts after it, so the checkout never runs under the
+    /// mutex. `inherit`, whose upstream can't be pinned, keeps git's error with no
+    /// upstream, the worktree still added.
     #[tokio::test]
     async fn a_new_branch_worktree_repairs_only_what_git_itself_would_write() {
         use crate::git::branches::UPSTREAM_WRITE_FAILED;
@@ -2205,7 +3564,7 @@ prunable gitdir file points to non-existent location
             let _ = run_git_raw(
                 Some(&repo_s),
                 &["config", "--unset-all", "branch.autoSetupMerge"],
-                DEFAULT_TIMEOUT,
+                TEST_GIT_HANG_GUARD,
             )
             .await;
             if let Some(mode) = mode {
@@ -2251,19 +3610,21 @@ prunable gitdir file points to non-existent location
             );
             let got = tracking_of(&repo_s, name).await;
             let log = log.lock().unwrap().clone();
+            let check_hold = [("waiting", false), ("acquired", false), ("freed", false)];
             if !contended {
                 added.unwrap_or_else(|e| panic!("{case}: {e}"));
                 assert_eq!(got, want, "{case}");
                 assert_eq!(attempts.load(Ordering::SeqCst), 0, "{case}: no repair");
-                assert!(log.is_empty(), "{case}: no mutex uncontended");
+                assert_eq!(log, check_hold, "{case}: only the check's hold");
             } else if repaired {
                 added.unwrap_or_else(|e| panic!("{case}: {e}"));
                 assert_eq!(got, want, "{case}: what git would have written");
                 assert_eq!(attempts.load(Ordering::SeqCst), 2, "{case}");
+                let repair_hold = [("waiting", true), ("acquired", true), ("freed", true)];
                 assert_eq!(
                     log,
-                    [("waiting", true), ("acquired", true), ("freed", true)],
-                    "{case}: the checkout came before the hold"
+                    [check_hold, repair_hold].concat(),
+                    "{case}: the check's hold ended before the checkout, the repair's began after"
                 );
             } else {
                 let err = added.expect_err("an unpinnable upstream surfaces git's error");
@@ -2272,9 +3633,162 @@ prunable gitdir file points to non-existent location
                 };
                 assert!(stderr.contains(UPSTREAM_WRITE_FAILED), "{stderr}");
                 assert_eq!(got, (None, None), "{case}: no guessed upstream");
-                assert!(log.is_empty(), "{case}: nothing to write");
+                assert_eq!(log, check_hold, "{case}: nothing to write");
             }
         }
+    }
+
+    /// The new-name refusal for `Feat` beside the stored `feat`.
+    const NEW_NAME_TWIN_REFUSAL: &str = "Feat differs from the existing branch feat only in \
+        letter case, which this disk can't keep apart. Use a different name, or rename feat \
+        first.";
+
+    /// `setup_repo` plus `feat` stored packed-only when `twin` is set, and whether refs
+    /// alias, read by git alone over a loose `oracle-loose` spelled `ORACLE-LOOSE` and
+    /// asserted equal to the product's verdict.
+    async fn case_twin_fixture(marker: &str, twin: bool) -> (tempfile::TempDir, String, bool) {
+        use crate::git::branches::tests::is_aliased;
+        let (base, repo) = setup_repo(marker).await;
+        if twin {
+            run(&repo, &["branch", "feat"]).await;
+            run(&repo, &["pack-refs", "--all"]).await;
+        }
+        run(&repo, &["branch", "oracle-loose"]).await;
+        let observed = is_aliased(&repo, "ORACLE-LOOSE").await;
+        assert_eq!(
+            crate::git::branches::refs_can_alias(&repo).await,
+            observed,
+            "the alias verdict matches git's own reads"
+        );
+        (base, repo, observed)
+    }
+
+    /// Every stored branch name, read with raw git.
+    async fn case_twin_listed(repo: &str) -> Vec<String> {
+        run(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        )
+        .await
+        .lines()
+        .filter_map(|line| line.strip_prefix("refs/heads/"))
+        .map(str::to_string)
+        .collect()
+    }
+
+    /// `worktree add -b Feat` beside the packed-only `feat`, the twin stored up front or
+    /// minted while the add waits on the config-write mutex: refused where refs alias with
+    /// no folder, worktree or branch written; added beside `feat` where they don't.
+    #[tokio::test]
+    async fn new_branch_worktree_add_refuses_a_case_twin() {
+        use crate::git::branches::tests::{hold_config_mutex, on_first_waiting};
+        use crate::git::runner::CONFIG_WRITE_LOCK_EVENTS;
+        for during_wait in [true, false] {
+            let (base, repo, aliases) = case_twin_fixture("wt-case-twin", !during_wait).await;
+            let wt = base.path().join("wt-feat");
+            let wt_s = wt.to_string_lossy().into_owned();
+            let add = {
+                let (repo, wt_s) = (repo.clone(), wt_s.clone());
+                async move {
+                    let state = AppState::default();
+                    git_worktree_add_user_core(&state, &repo, &wt_s, "Feat", true, None).await
+                }
+            };
+            let result = if during_wait {
+                let (holder, release) = hold_config_mutex(&repo).await;
+                let (events, waiting) = on_first_waiting();
+                let add = tokio::spawn(CONFIG_WRITE_LOCK_EVENTS.scope(events, add));
+                waiting
+                    .await
+                    .expect("the add reached the config-write mutex");
+                run(&repo, &["branch", "feat"]).await;
+                run(&repo, &["pack-refs", "--all"]).await;
+                release.send(()).unwrap();
+                holder.await.unwrap();
+                tokio::time::timeout(TEST_GIT_HANG_GUARD, add)
+                    .await
+                    .expect("the add finishes once released")
+                    .unwrap()
+            } else {
+                add.await
+            };
+            let row = format!("during_wait={during_wait}");
+            let listed = case_twin_listed(&repo).await;
+            assert!(listed.iter().any(|b| b == "feat"), "{row}: {listed:?}");
+            if aliases {
+                assert!(
+                    matches!(&result, Err(AppError::Command(m)) if m == NEW_NAME_TWIN_REFUSAL),
+                    "{row}: {result:?}"
+                );
+                assert!(!wt.exists(), "{row}: no worktree folder");
+                let list = run(&repo, &["worktree", "list", "--porcelain"]).await;
+                let entries = list.lines().filter(|l| l.starts_with("worktree ")).count();
+                assert_eq!(entries, 1, "{row}: {list}");
+                assert!(!listed.iter().any(|b| b == "Feat"), "{row}: {listed:?}");
+            } else {
+                result.unwrap_or_else(|e| panic!("{row}: {e:?}"));
+                assert!(wt.join("a.txt").exists(), "{row}: the worktree was added");
+                assert!(listed.iter().any(|b| b == "Feat"), "{row}: {listed:?}");
+            }
+        }
+    }
+
+    /// `worktree add -b @{-1}` creates the previous branch's name (measured, git 2.51.1),
+    /// so a deleted `Feat` would come back beside a packed `feat`: refused as a branch
+    /// name before any worktree or ref exists.
+    #[tokio::test]
+    async fn new_branch_worktree_add_refuses_a_previous_branch_expression() {
+        let (base, repo) = setup_repo("wt-previous-branch").await;
+        let home = run(&repo, &["branch", "--show-current"])
+            .await
+            .trim()
+            .to_string();
+        run(&repo, &["switch", "-c", "Feat"]).await;
+        run(&repo, &["switch", &home]).await;
+        run(&repo, &["branch", "-D", "Feat"]).await;
+        run(&repo, &["branch", "feat"]).await;
+        run(&repo, &["pack-refs", "--all"]).await;
+        let expanded = run(&repo, &["check-ref-format", "--branch", "@{-1}"]).await;
+        assert_eq!(expanded.trim(), "Feat", "fixture sanity");
+        let wt = base.path().join("wt-prev");
+        let wt_s = wt.to_string_lossy().into_owned();
+        let state = AppState::default();
+        let result = git_worktree_add_user_core(&state, &repo, &wt_s, "@{-1}", true, None).await;
+        assert!(
+            matches!(&result, Err(AppError::InvalidArgument(m))
+                if m == "invalid branch name: @{-1}"),
+            "{result:?}"
+        );
+        assert!(!wt.exists(), "no worktree folder");
+        let listed = run(
+            &repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        )
+        .await;
+        assert!(!listed.lines().any(|l| l == "refs/heads/Feat"), "{listed}");
+        assert!(listed.lines().any(|l| l == "refs/heads/feat"), "{listed}");
+    }
+
+    /// An uncontended new-branch add takes the config-write mutex only for the case-twin
+    /// check, whose hold ends before the checkout exists.
+    #[tokio::test]
+    async fn new_branch_worktree_case_twin_check_ends_its_hold_before_the_checkout() {
+        use crate::git::runner::CONFIG_WRITE_LOCK_EVENTS;
+        let (base, repo) = setup_repo("wt-case-twin-hold").await;
+        let wt = base.path().join("wt-hold");
+        let wt_s = wt.to_string_lossy().into_owned();
+        let probe = wt.join("a.txt");
+        let (events, log) = lock_events(move || probe.exists());
+        let state = AppState::default();
+        let add = git_worktree_add_user_core(&state, &repo, &wt_s, "hold", true, None);
+        CONFIG_WRITE_LOCK_EVENTS
+            .scope(events, add)
+            .await
+            .expect("the add succeeds");
+        assert!(wt.join("a.txt").exists(), "the worktree was added");
+        let log = log.lock().unwrap().clone();
+        assert!(!log.is_empty(), "the check took the mutex");
+        assert!(log.iter().all(|(_, seeded)| !seeded), "{log:?}");
     }
 
     /// A lock held through the upstream repair's retry still adds the worktree, and the
@@ -2315,27 +3829,63 @@ prunable gitdir file points to non-existent location
         assert_eq!(tracking_of(&repo_s, "wt-held").await, (None, None));
     }
 
-    /// git's own refusal is the third guard: a branch still checked out in a
-    /// worktree survives even at its recorded tip.
+    /// The delete's own checkout guard is the third gate (`update-ref` refuses nothing):
+    /// a branch still checked out in a worktree survives even at its recorded tip.
     #[tokio::test]
-    async fn delete_branch_if_unmoved_defers_to_gits_checkout_refusal() {
+    async fn delete_branch_if_unmoved_spares_a_branch_checked_out_in_a_worktree() {
         let (base, repo_s) = setup_repo("tip-gate-checked-out").await;
         let wt = base.path().join("live-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-live", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-live", &wt_s, "HEAD"],
+        )
+        .await;
         let tip = validated_branch_tip(&repo_s, "feat-live").await.unwrap();
 
         assert_eq!(
-            delete_branch_if_unmoved(&repo_s, "feat-live", &tip).await,
-            BranchCleanup::SparedUnreadable
+            delete_branch_if_unmoved(&AppState::default(), &repo_s, "feat-live", &tip).await,
+            (BranchCleanup::SparedUnreadable, None)
         );
         assert!(
             !run(&repo_s, &["branch", "--list", "feat-live"])
                 .await
                 .trim()
                 .is_empty(),
-            "git refuses to delete a branch checked out in a worktree"
+            "the guard refuses to delete a branch checked out in a worktree"
         );
+    }
+
+    /// A checkout of the branch landing between the delete's guards and its delete is
+    /// seen by the reads after it: the branch goes back at its tip and reads as spared.
+    #[tokio::test]
+    async fn delete_branch_if_unmoved_spares_a_branch_checked_out_before_the_delete() {
+        use crate::git::branches::{DeletePhase, DeletePhaseHook, DELETE_PHASE_HOOK};
+        let (_base, repo_s) = setup_repo("tip-gate-late-checkout").await;
+        run(&repo_s, &["branch", "feat-late"]).await;
+        let tip = validated_branch_tip(&repo_s, "feat-late").await.unwrap();
+        let hook: DeletePhaseHook = {
+            let repo = repo_s.clone();
+            std::sync::Arc::new(move |phase| {
+                let repo = repo.clone();
+                Box::pin(async move {
+                    if phase == DeletePhase::BeforeDelete {
+                        run(&repo, &["switch", "-q", "feat-late"]).await;
+                    }
+                })
+            })
+        };
+
+        assert_eq!(
+            DELETE_PHASE_HOOK
+                .scope(
+                    hook,
+                    delete_branch_if_unmoved(&AppState::default(), &repo_s, "feat-late", &tip)
+                )
+                .await,
+            (BranchCleanup::SparedUnreadable, None)
+        );
+        assert_eq!(validated_branch_tip(&repo_s, "feat-late").await, Some(tip));
     }
 
     /// A branch deleted out from under the session leaves nothing to report as
@@ -2348,7 +3898,7 @@ prunable gitdir file points to non-existent location
         run(&repo_s, &["worktree", "add", "--detach", &wt_s, "HEAD"]).await;
 
         let state = AppState::default();
-        let outcome = remove_worktree(&state, &repo_s, &wt_s, Some("gone".into()), false)
+        let outcome = remove_worktree(&state, &repo_s, &wt_s, Some("gone".into()), false, None)
             .await
             .expect("the removal itself succeeds");
         assert_eq!(outcome.branch_cleanup, BranchCleanup::NotRequested);
@@ -2359,20 +3909,1214 @@ prunable gitdir file points to non-existent location
         );
     }
 
-    /// The exact JSON `removeWorktree` reads in `src/lib/git/worktree.ts`: a
-    /// camelCase field and camelCase variant tags, no snake_case spelling.
+    /// A rev expression over a real branch would resolve under `refs/heads/`, so the tip
+    /// read refuses it as a branch name instead of reading a commit.
+    #[tokio::test]
+    async fn read_branch_tip_refuses_a_rev_expression_over_a_real_branch() {
+        let (_base, repo_s) = setup_repo("tip-read-rev-name").await;
+        run(&repo_s, &["branch", "rev-base"]).await;
+        assert!(matches!(
+            read_branch_tip(&repo_s, "rev-base").await,
+            TipRead::Present(_)
+        ));
+        for name in ["rev-base~0", "rev-base^{commit}", "rev-base@{0}"] {
+            assert_eq!(
+                read_branch_tip(&repo_s, name).await,
+                TipRead::Unreadable,
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_branch_tip_is_unreadable_outside_a_repository() {
+        let base = tempfile::Builder::new()
+            .prefix("gd-wt-tip-no-repo-")
+            .tempdir()
+            .expect("create temp dir");
+        let dir = base.path().to_string_lossy().into_owned();
+        assert_eq!(read_branch_tip(&dir, "feat").await, TipRead::Unreadable);
+    }
+
+    /// Two branches that differ only in case coexist once one is packed: each name
+    /// reads its own tip. On a case-sensitive filesystem these are two ordinary
+    /// branches, a passing control.
+    #[tokio::test]
+    async fn read_branch_tip_reads_each_case_twin_its_own_tip() {
+        let (_base, repo_s) = setup_repo("tip-case-twins").await;
+        let seed = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        run(&repo_s, &["branch", "feat"]).await;
+        run(&repo_s, &["pack-refs", "--all"]).await;
+        run(&repo_s, &["commit", "-q", "--allow-empty", "-m", "next"]).await;
+        let head = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        run(&repo_s, &["update-ref", "refs/heads/Feat", &head]).await;
+        let listed = run(
+            &repo_s,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+            ],
+        )
+        .await;
+        assert!(
+            listed.contains(&format!("{} {seed}", "refs/heads/feat"))
+                && listed.contains(&format!("{} {head}", "refs/heads/Feat")),
+            "fixture sanity: {listed}"
+        );
+
+        assert_eq!(
+            read_branch_tip(&repo_s, "feat").await,
+            TipRead::Present(seed)
+        );
+        assert_eq!(
+            read_branch_tip(&repo_s, "Feat").await,
+            TipRead::Present(head)
+        );
+    }
+
+    /// A case variant of the worktree's branch names no ref of its own: pinned, nothing
+    /// is removed; unpinned, the checkout goes and the real branch stays. On a
+    /// case-sensitive filesystem this is a passing control.
+    #[tokio::test]
+    async fn worktree_remove_reads_a_case_variant_of_its_branch_as_absent() {
+        let (_base, repo_s, wt_s, tip) = pinned_removal_fixture("case-variant", "feat").await;
+        let state = AppState::default();
+        let err = remove_worktree(
+            &state,
+            &repo_s,
+            &wt_s,
+            Some("FEAT".into()),
+            false,
+            Some(tip.clone()),
+        )
+        .await
+        .expect_err("a pinned case variant refuses");
+        assert!(
+            matches!(&err, AppError::Command(m)
+                if m == "FEAT no longer exists, so nothing was removed."),
+            "{err:?}"
+        );
+        assert!(std::path::Path::new(&wt_s).exists(), "nothing was removed");
+
+        let outcome = remove_worktree(&state, &repo_s, &wt_s, Some("FEAT".into()), false, None)
+            .await
+            .expect("the removal runs");
+        assert_eq!(outcome.branch_cleanup, BranchCleanup::NotRequested);
+        assert!(!std::path::Path::new(&wt_s).exists());
+        assert_eq!(validated_branch_tip(&repo_s, "feat").await, Some(tip));
+    }
+
+    /// git's ref-search fallback would answer for `feat2`; the pinned removal reads it as
+    /// gone and removes nothing.
+    #[tokio::test]
+    async fn worktree_remove_pinned_never_reads_a_ref_search_fallback() {
+        for fallback in ["refs/heads/refs/heads/feat2", "refs/tags/refs/heads/feat2"] {
+            let (_base, repo_s, wt_s, tip) = pinned_removal_fixture("fallback", "keep").await;
+            run(&repo_s, &["update-ref", fallback, "HEAD"]).await;
+            let err = remove_worktree(
+                &AppState::default(),
+                &repo_s,
+                &wt_s,
+                Some("feat2".into()),
+                false,
+                Some(tip),
+            )
+            .await
+            .expect_err("a pinned fallback-only name refuses");
+            assert!(
+                matches!(&err, AppError::Command(m)
+                    if m == "feat2 no longer exists, so nothing was removed."),
+                "{fallback}: {err:?}"
+            );
+            assert!(std::path::Path::new(&wt_s).exists(), "nothing was removed");
+        }
+    }
+
+    /// The exact JSON `removeWorktree` reads in `src/lib/git/worktree.ts`: camelCase
+    /// fields and variant tags, both new keys always present, no snake_case spelling.
     #[test]
     fn worktree_remove_outcome_serializes_to_the_ts_wire_shape() {
-        let cases = [
-            (BranchCleanup::Deleted, "deleted"),
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let outcome = |branch_cleanup, deleted: Option<(&String, bool, &str)>, tip_moved| {
+            serde_json::to_string(&WorktreeRemoveOutcome {
+                branch_cleanup,
+                branch_tip: deleted.map(|(tip, _, _)| tip.clone()),
+                branch_kept_local: deleted.map(|(_, kept, _)| kept),
+                branch_upstream: deleted.map(|(_, _, upstream)| upstream.to_string()),
+                tip_moved,
+            })
+            .unwrap()
+        };
+        let mut wires = vec![
+            (
+                outcome(BranchCleanup::Deleted, Some((&a, true, "origin/x")), None),
+                format!(
+                    r#"{{"branchCleanup":"deleted","branchTip":"{a}","branchKeptLocal":true,"branchUpstream":"origin/x","tipMoved":null}}"#
+                ),
+            ),
+            (
+                outcome(
+                    BranchCleanup::SparedMoved,
+                    None,
+                    Some(WorktreeTipMoved {
+                        expected: a.clone(),
+                        actual: b.clone(),
+                    }),
+                ),
+                format!(
+                    r#"{{"branchCleanup":"sparedMoved","branchTip":null,"branchKeptLocal":null,"branchUpstream":null,"tipMoved":{{"expected":"{a}","actual":"{b}"}}}}"#
+                ),
+            ),
+        ];
+        for (branch_cleanup, tag) in [
             (BranchCleanup::SparedMoved, "sparedMoved"),
             (BranchCleanup::SparedUnreadable, "sparedUnreadable"),
             (BranchCleanup::NotRequested, "notRequested"),
-        ];
-        for (branch_cleanup, tag) in cases {
-            let json = serde_json::to_string(&WorktreeRemoveOutcome { branch_cleanup }).unwrap();
-            assert_eq!(json, format!(r#"{{"branchCleanup":"{tag}"}}"#));
-            assert!(!json.contains("branch_cleanup"), "{json}");
+        ] {
+            wires.push((
+                outcome(branch_cleanup, None, None),
+                format!(
+                    r#"{{"branchCleanup":"{tag}","branchTip":null,"branchKeptLocal":null,"branchUpstream":null,"tipMoved":null}}"#
+                ),
+            ));
         }
+        for (json, expected) in wires {
+            assert_eq!(json, expected);
+            for snake in [
+                "branch_cleanup",
+                "branch_tip",
+                "branch_kept_local",
+                "branch_upstream",
+                "tip_moved",
+            ] {
+                assert!(!json.contains(snake), "{json}");
+            }
+        }
+    }
+
+    /// A repo with a linked worktree on `branch`, created at the seed commit. Returns
+    /// (guard, repo, worktree path, the branch's tip).
+    async fn pinned_removal_fixture(
+        marker: &str,
+        branch: &str,
+    ) -> (tempfile::TempDir, String, String, String) {
+        let (base, repo_s) = setup_repo(marker).await;
+        let wt_s = base.path().join("pin-wt").to_string_lossy().into_owned();
+        run(
+            &repo_s,
+            &["worktree", "add", "-q", "-b", branch, &wt_s, "HEAD"],
+        )
+        .await;
+        let tip = validated_branch_tip(&repo_s, branch).await.unwrap();
+        (base, repo_s, wt_s, tip)
+    }
+
+    #[tokio::test]
+    async fn worktree_remove_pin_that_matches_removes_and_reports_the_tip() {
+        let (_base, repo_s, wt_s, tip) = pinned_removal_fixture("pin-match", "pin-match").await;
+        let outcome = remove_worktree(
+            &AppState::default(),
+            &repo_s,
+            &wt_s,
+            Some("pin-match".into()),
+            false,
+            Some(tip.to_uppercase()),
+        )
+        .await
+        .expect("the removal runs");
+        assert_eq!(
+            outcome,
+            WorktreeRemoveOutcome {
+                branch_cleanup: BranchCleanup::Deleted,
+                branch_tip: Some(tip),
+                branch_kept_local: Some(false),
+                branch_upstream: None,
+                tip_moved: None,
+            }
+        );
+        assert!(!std::path::Path::new(&wt_s).exists());
+        assert_eq!(validated_branch_tip(&repo_s, "pin-match").await, None);
+    }
+
+    /// The branch gained a commit after the caller read it: nothing is removed, the
+    /// worktree is still registered, and the outcome names where the branch is.
+    #[tokio::test]
+    async fn worktree_remove_pin_that_is_stale_removes_nothing() {
+        let (_base, repo_s, wt_s, tip) = pinned_removal_fixture("pin-stale", "pin-stale").await;
+        std::fs::write(std::path::Path::new(&wt_s).join("later.txt"), "later\n").unwrap();
+        run(&wt_s, &["add", "-A"]).await;
+        run(&wt_s, &["commit", "-qm", "landed after the read"]).await;
+        let actual = validated_branch_tip(&repo_s, "pin-stale").await.unwrap();
+        assert_ne!(actual, tip, "fixture sanity");
+
+        let outcome = remove_worktree(
+            &AppState::default(),
+            &repo_s,
+            &wt_s,
+            Some("pin-stale".into()),
+            true,
+            Some(tip.clone()),
+        )
+        .await
+        .expect("a moved pin is an outcome");
+        assert_eq!(
+            outcome,
+            WorktreeRemoveOutcome {
+                branch_cleanup: BranchCleanup::SparedMoved,
+                branch_tip: None,
+                branch_kept_local: None,
+                branch_upstream: None,
+                tip_moved: Some(WorktreeTipMoved {
+                    expected: tip,
+                    actual: actual.clone(),
+                }),
+            }
+        );
+        assert!(std::path::Path::new(&wt_s).join("later.txt").exists());
+        assert!(
+            registry(&repo_s).await.contains("/pin-wt"),
+            "still registered"
+        );
+        assert_eq!(
+            validated_branch_tip(&repo_s, "pin-stale").await,
+            Some(actual)
+        );
+    }
+
+    /// `branchKeptLocal` is set exactly when the branch was deleted, on every outcome a
+    /// removal produces, and a marked branch removed with its worktree reports its mark.
+    #[tokio::test]
+    async fn worktree_remove_reports_kept_local_only_for_a_deleted_branch() {
+        use crate::git::branches::{DeletePhase, DeletePhaseHook, DELETE_PHASE_HOOK};
+        let state = AppState::default();
+        let mut outcomes = Vec::new();
+
+        let (_g1, repo, wt, _tip) = pinned_removal_fixture("kl-deleted", "kl-deleted").await;
+        run(
+            &repo,
+            &["config", "branch.kl-deleted.gitdesktopLocalOnly", "true"],
+        )
+        .await;
+        let deleted = remove_worktree(&state, &repo, &wt, Some("kl-deleted".into()), false, None)
+            .await
+            .unwrap();
+        assert_eq!(deleted.branch_cleanup, BranchCleanup::Deleted);
+        assert_eq!(deleted.branch_kept_local, Some(true));
+        outcomes.push(deleted);
+
+        // The branch moves after the worktree is gone, before the delete's guards.
+        let (_g2, repo, wt, _tip) = pinned_removal_fixture("kl-moved", "kl-moved").await;
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "later"]).await;
+        let hook: DeletePhaseHook = {
+            let repo = repo.clone();
+            std::sync::Arc::new(move |phase| {
+                let repo = repo.clone();
+                Box::pin(async move {
+                    if phase == DeletePhase::BeforeGuards {
+                        run(&repo, &["branch", "-f", "kl-moved", "HEAD"]).await;
+                    }
+                })
+            })
+        };
+        let moved = DELETE_PHASE_HOOK
+            .scope(
+                hook,
+                remove_worktree(&state, &repo, &wt, Some("kl-moved".into()), false, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved.branch_cleanup, BranchCleanup::SparedMoved);
+        outcomes.push(moved);
+
+        let (_g3, repo, wt, _tip) = pinned_removal_fixture("kl-none", "kl-none").await;
+        let none = remove_worktree(&state, &repo, &wt, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(none.branch_cleanup, BranchCleanup::NotRequested);
+        outcomes.push(none);
+
+        // The main checkout's own branch: the delete's guard refuses it.
+        let (_g4, repo, wt, _tip) = pinned_removal_fixture("kl-current", "kl-current").await;
+        let current = run(&repo, &["branch", "--show-current"])
+            .await
+            .trim()
+            .to_string();
+        let refused = remove_worktree(&state, &repo, &wt, Some(current), false, None)
+            .await
+            .unwrap();
+        assert_eq!(refused.branch_cleanup, BranchCleanup::SparedUnreadable);
+        outcomes.push(refused);
+
+        let (_g5, repo, wt, _tip) = pinned_removal_fixture("kl-pin", "kl-pin").await;
+        let pin_miss = remove_worktree(
+            &state,
+            &repo,
+            &wt,
+            Some("kl-pin".into()),
+            false,
+            Some("a".repeat(40)),
+        )
+        .await
+        .unwrap();
+        assert!(pin_miss.tip_moved.is_some(), "{pin_miss:?}");
+        outcomes.push(pin_miss);
+
+        for outcome in &outcomes {
+            let deleted = outcome.branch_cleanup == BranchCleanup::Deleted;
+            assert_eq!(outcome.branch_kept_local.is_some(), deleted, "{outcome:?}");
+            assert_eq!(outcome.branch_tip.is_some(), deleted, "{outcome:?}");
+            if !deleted {
+                assert_eq!(outcome.branch_upstream, None, "{outcome:?}");
+            }
+        }
+    }
+
+    /// The refusals that remove nothing: a pin without a branch, a malformed pin, and a
+    /// pin for a branch that does not exist.
+    #[tokio::test]
+    async fn worktree_remove_pin_refusals_remove_nothing() {
+        let (_base, repo_s, wt_s, tip) = pinned_removal_fixture("pin-refuse", "pin-refuse").await;
+        let state = AppState::default();
+        for branch in [None, Some(String::new())] {
+            let message = invalid_argument(
+                remove_worktree(&state, &repo_s, &wt_s, branch, true, Some(tip.clone())).await,
+            );
+            assert_eq!(message, "expectedBranchTip needs a branch");
+        }
+        let message = invalid_argument(
+            remove_worktree(
+                &state,
+                &repo_s,
+                &wt_s,
+                Some("pin-refuse".into()),
+                true,
+                Some(tip[..12].to_string()),
+            )
+            .await,
+        );
+        assert_eq!(
+            message,
+            "expectedBranchTip must be a full commit id (40 or 64 hex characters)"
+        );
+        let err = remove_worktree(
+            &state,
+            &repo_s,
+            &wt_s,
+            Some("no-such-branch".into()),
+            true,
+            Some(tip.clone()),
+        )
+        .await
+        .expect_err("a pinned branch that is gone refuses");
+        assert!(
+            matches!(&err, AppError::Command(m)
+                if m == "no-such-branch no longer exists, so nothing was removed."),
+            "{err:?}"
+        );
+        assert!(std::path::Path::new(&wt_s).exists(), "nothing was removed");
+        assert!(registry(&repo_s).await.contains("/pin-wt"));
+        assert_eq!(validated_branch_tip(&repo_s, "pin-refuse").await, Some(tip));
+    }
+
+    /// A pinned branch whose tip can't be read (here a name the tip read refuses) removes
+    /// nothing and says so.
+    #[tokio::test]
+    async fn worktree_remove_pin_on_an_unreadable_tip_removes_nothing() {
+        let (_base, repo_s, wt_s, tip) =
+            pinned_removal_fixture("pin-unreadable", "pin-unreadable").await;
+        let err = remove_worktree(
+            &AppState::default(),
+            &repo_s,
+            &wt_s,
+            Some("bad:name".into()),
+            true,
+            Some(tip.clone()),
+        )
+        .await
+        .expect_err("an unreadable pinned tip refuses");
+        assert!(
+            matches!(&err, AppError::Command(m)
+                if m == "bad:name's commit couldn't be read, so nothing was removed."),
+            "{err:?}"
+        );
+        assert!(std::path::Path::new(&wt_s).exists(), "nothing was removed");
+        assert!(registry(&repo_s).await.contains("/pin-wt"));
+        assert_eq!(
+            validated_branch_tip(&repo_s, "pin-unreadable").await,
+            Some(tip)
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_remove_pin_absent_still_reports_the_deleted_tip() {
+        let (_base, repo_s, wt_s, tip) = pinned_removal_fixture("pin-none", "pin-none").await;
+        let outcome = remove_worktree(
+            &AppState::default(),
+            &repo_s,
+            &wt_s,
+            Some("pin-none".into()),
+            false,
+            None,
+        )
+        .await
+        .expect("the removal runs");
+        assert_eq!(outcome.branch_cleanup, BranchCleanup::Deleted);
+        assert_eq!(outcome.branch_tip, Some(tip));
+        assert_eq!(outcome.tip_moved, None);
+    }
+
+    fn invalid_argument(result: AppResult<impl std::fmt::Debug>) -> String {
+        match result {
+            Err(AppError::InvalidArgument(message)) => message,
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn worktree_path_arg_trims_and_refuses_blank_and_option_shapes() {
+        assert_eq!(worktree_path_arg("  C:/x/wt \n").unwrap(), "C:/x/wt");
+        assert_eq!(worktree_path_arg("rel/wt").unwrap(), "rel/wt");
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(
+                invalid_argument(worktree_path_arg(blank)),
+                "a worktree path is required"
+            );
+        }
+        for option in ["-x", " -x", "--force"] {
+            assert_eq!(
+                invalid_argument(worktree_path_arg(option)),
+                "path must not start with '-'"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_worktree_path_refusals_are_lexical_and_windows_scoped() {
+        let refused = [
+            ("C:/x/wt.", "\"wt.\" ends in a dot or space"),
+            ("C:/x/wt /y", "\"wt \" ends in a dot or space"),
+            ("C:/x/nul", "\"nul\" is a reserved Windows device name"),
+            (
+                "C:/x/con.txt/y",
+                "\"con.txt\" is a reserved Windows device name",
+            ),
+            ("C:/x/a\nb", "\"a\\nb\" contains a control character"),
+        ];
+        for (path, lead) in refused {
+            let message = invalid_argument(refuse_ambiguous_worktree_path(path, true));
+            assert!(message.starts_with(lead), "{path:?}: {message}");
+            assert!(
+                message.ends_with("choose another folder name."),
+                "{message}"
+            );
+        }
+        for path in ["C:/x/GitDesktop-pr-255", "C:/x/nully", "../wt", "C:/x/./wt"] {
+            assert!(
+                refuse_ambiguous_worktree_path(path, true).is_ok(),
+                "{path:?}"
+            );
+        }
+        for (path, _) in &refused[..4] {
+            assert!(
+                refuse_ambiguous_worktree_path(path, false).is_ok(),
+                "{path:?}"
+            );
+        }
+        assert!(refuse_ambiguous_worktree_path("/x/a\nb", false).is_err());
+        assert!(refuse_ambiguous_worktree_path("/x/a\0b", false).is_err());
+    }
+
+    #[test]
+    fn drive_relative_worktree_paths_are_refused_with_the_full_path_remedy() {
+        for path in ["C:../main", "C:x", "C:", "c:.", "C:..", "C:x\\y"] {
+            let message = invalid_argument(refuse_ambiguous_worktree_path(path, true));
+            assert!(
+                message.starts_with(&format!(
+                    "\"{path}\" is relative to drive C:'s current folder"
+                )),
+                "{path:?}: {message}"
+            );
+            assert!(
+                message.ends_with(
+                    "use a full path like C:\\... or a path relative to the repository."
+                ),
+                "{message}"
+            );
+            assert!(
+                refuse_ambiguous_worktree_path(path, false).is_ok(),
+                "{path:?}"
+            );
+        }
+        for path in ["C:/x", "C:\\x", "../x", "sub/x", "\\x", "/x", "ab:c", "1:x"] {
+            assert!(
+                refuse_ambiguous_worktree_path(path, true).is_ok(),
+                "{path:?}"
+            );
+        }
+    }
+
+    /// The checkout UI reads every key off this error and sends `path` and `head`
+    /// back on the forced retry, so the kind, the key spellings and their order are
+    /// the contract.
+    #[test]
+    fn worktree_diverged_serializes_to_the_pinned_wire_shape() {
+        let one = AppError::WorktreeDiverged {
+            path: "C:/wt/GitDesktop-pr-255".to_string(),
+            shown_path: "C:/wt/GitDesktop-pr-255".to_string(),
+            head: "1111111111111111111111111111111111111111".to_string(),
+            commits: vec![DivergedCommit {
+                sha: "2222222222222222222222222222222222222222".to_string(),
+                subject: "local work".to_string(),
+            }],
+            more: false,
+            dirty: false,
+            untracked: 0,
+        };
+        let wire = serde_json::to_string(&one).unwrap();
+        assert_eq!(
+            wire,
+            r#"{"kind":"worktreeDiverged","message":"The worktree at C:/wt/GitDesktop-pr-255 has 1 commit that isn't on the pull request's branch.","path":"C:/wt/GitDesktop-pr-255","head":"1111111111111111111111111111111111111111","commits":[{"sha":"2222222222222222222222222222222222222222","subject":"local work"}],"more":false,"dirty":false,"untracked":0}"#
+        );
+        assert!(!wire.contains('_'), "{wire}");
+
+        let many = AppError::WorktreeDiverged {
+            path: "C:/wt/pr".to_string(),
+            shown_path: "C:/wt/pr".to_string(),
+            head: "1111111111111111111111111111111111111111".to_string(),
+            commits: vec![
+                DivergedCommit {
+                    sha: "3333333333333333333333333333333333333333".to_string(),
+                    subject: "newest".to_string(),
+                },
+                DivergedCommit {
+                    sha: "2222222222222222222222222222222222222222".to_string(),
+                    subject: "older".to_string(),
+                },
+            ],
+            more: true,
+            dirty: true,
+            untracked: 3,
+        };
+        let wire = serde_json::to_string(&many).unwrap();
+        assert_eq!(
+            wire,
+            r#"{"kind":"worktreeDiverged","message":"The worktree at C:/wt/pr has more than 20 commits that aren't on the pull request's branch. It also has uncommitted changes.","path":"C:/wt/pr","head":"1111111111111111111111111111111111111111","commits":[{"sha":"3333333333333333333333333333333333333333","subject":"newest"},{"sha":"2222222222222222222222222222222222222222","subject":"older"}],"more":true,"dirty":true,"untracked":3}"#
+        );
+        assert!(!wire.contains('_'), "{wire}");
+    }
+
+    #[test]
+    fn diverged_message_counts_and_dirty_suffix() {
+        let lead = "The worktree at C:/wt has";
+        let tail = "on the pull request's branch.";
+        let dirty = " It also has uncommitted changes.";
+        for (count, more, n) in [
+            (1, false, "1 commit that isn't"),
+            (3, false, "3 commits that aren't"),
+            (20, true, "more than 20 commits that aren't"),
+        ] {
+            assert_eq!(
+                diverged_message("C:/wt", count, more, false),
+                format!("{lead} {n} {tail}")
+            );
+            assert_eq!(
+                diverged_message("C:/wt", count, more, true),
+                format!("{lead} {n} {tail}{dirty}")
+            );
+        }
+    }
+
+    fn wt_entry(is_main: bool, branch: &str, head: &str, detached: bool) -> WtEntry {
+        WtEntry {
+            is_main,
+            branch: branch.to_string(),
+            head: head.to_string(),
+            detached,
+            path: "C:/wt/pr".to_string(),
+        }
+    }
+
+    fn wt_probe(tip_local: bool, entry: Option<WtEntry>) -> WtProbe {
+        WtProbe { tip_local, entry }
+    }
+
+    /// Only a fork PR refuses, and only for a linked worktree on the bare head, an
+    /// ownerless fork (local == head) included: the PR's own `<owner>/<head>` worktree,
+    /// the main checkout (its own refusal), a detached one and a same-repo PR all pass.
+    #[test]
+    fn own_branch_namesake_of_a_fork_head_is_refused() {
+        let sha = "1111111111111111111111111111111111111111";
+        let check = |entry: WtEntry, head: &str, local: &str, fork: bool| {
+            refuse_own_head_namesake(Some(&entry), "C:/wt/x", head, local, fork)
+        };
+        let on = |branch: &str| wt_entry(false, branch, sha, false);
+        // Owner-known fork, worktree on the bare head.
+        assert_eq!(
+            invalid_argument(check(on("main"), "main", "alice/main", true)),
+            "C:/wt/x is on your own branch main, not the pull request's alice/main — pick a new folder."
+        );
+        // Ownerless fork: the local name is the bare head, and the identity is unknown.
+        assert_eq!(
+            invalid_argument(check(on("main"), "main", "main", true)),
+            "C:/wt/x is on branch main, which may be your own: GitHub no longer names this pull request's fork, so its branch can't be told apart from yours — nothing was checked out."
+        );
+        // Same-repo PR on its own branch, and an owner-known fork on its prefixed one.
+        assert!(check(on("main"), "main", "main", false).is_ok());
+        assert!(check(on("alice/main"), "main", "alice/main", true).is_ok());
+        assert!(check(on("other"), "main", "alice/main", true).is_ok());
+        assert!(check(on("other"), "main", "main", true).is_ok());
+        assert!(check(on("other"), "main", "main", false).is_ok());
+        assert!(check(wt_entry(false, "", sha, true), "main", "main", true).is_ok());
+        assert!(check(wt_entry(true, "main", sha, false), "main", "main", true).is_ok());
+        assert!(refuse_own_head_namesake(None, "C:/wt/x", "main", "main", true).is_ok());
+    }
+
+    #[test]
+    fn force_gate_refuses_non_worktrees_and_moved_heads() {
+        let expected = "1111111111111111111111111111111111111111";
+        let moved = "2222222222222222222222222222222222222222";
+        let gate = |entry: Option<WtEntry>| {
+            let probe = wt_probe(true, entry);
+            match force_gate(&probe, expected, "feat") {
+                ForceGate::NotAWorktree => "not-a-worktree".to_string(),
+                ForceGate::Changed => "changed".to_string(),
+                ForceGate::Moved(e) => format!("moved:{}", e.head),
+                ForceGate::Proceed => "proceed".to_string(),
+            }
+        };
+        assert_eq!(gate(None), "not-a-worktree");
+        assert_eq!(
+            gate(Some(wt_entry(true, "feat", expected, false))),
+            "not-a-worktree"
+        );
+        assert_eq!(
+            gate(Some(wt_entry(false, "", expected, true))),
+            "not-a-worktree"
+        );
+        assert_eq!(
+            gate(Some(wt_entry(false, "other", expected, false))),
+            "changed"
+        );
+        assert_eq!(
+            gate(Some(wt_entry(false, "other", moved, false))),
+            "changed"
+        );
+        assert_eq!(
+            gate(Some(wt_entry(false, "feat", moved, false))),
+            format!("moved:{moved}")
+        );
+        assert_eq!(
+            gate(Some(wt_entry(false, "feat", expected, false))),
+            "proceed"
+        );
+    }
+
+    /// The checkout names the local branch itself (`--branch`), so both spellings can
+    /// exist at once and only the passed name is the PR's branch: a worktree on the
+    /// other one is never offered a reset or a confirm list.
+    #[test]
+    fn on_pr_branch_matches_only_the_passed_local_name() {
+        let e = |branch: &str| wt_entry(false, branch, "h", false);
+        assert!(on_pr_branch(&e("alice/main"), "alice/main"));
+        assert!(!on_pr_branch(&e("main"), "alice/main"));
+        assert!(on_pr_branch(&e("main"), "main"));
+        assert!(!on_pr_branch(&e("alice/main"), "main"));
+        assert!(!on_pr_branch(&wt_entry(true, "feat", "h", false), "feat"));
+        assert!(!on_pr_branch(&wt_entry(false, "feat", "h", true), "feat"));
+
+        let expected = "1111111111111111111111111111111111111111";
+        for (branch, verdict) in [("main", "changed"), ("alice/main", "proceed")] {
+            let probe = wt_probe(true, Some(wt_entry(false, branch, expected, false)));
+            let got = match force_gate(&probe, expected, "alice/main") {
+                ForceGate::Changed => "changed",
+                ForceGate::Proceed => "proceed",
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(got, verdict, "{branch}");
+            assert_eq!(
+                pre_spawn_candidate(&probe, "alice/main").is_some(),
+                verdict == "proceed"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_and_post_spawn_candidates_need_tip_branch_and_progress() {
+        let on_pr = || Some(wt_entry(false, "feat", "h", false));
+        let main = || Some(wt_entry(true, "feat", "h", false));
+        let other = || Some(wt_entry(false, "other", "h", false));
+
+        assert!(pre_spawn_candidate(&wt_probe(true, on_pr()), "feat").is_some());
+        assert!(pre_spawn_candidate(&wt_probe(false, on_pr()), "feat").is_none());
+        assert!(pre_spawn_candidate(&wt_probe(true, None), "feat").is_none());
+        assert!(pre_spawn_candidate(&wt_probe(true, main()), "feat").is_none());
+        assert!(pre_spawn_candidate(&wt_probe(true, other()), "feat").is_none());
+
+        let post =
+            |pre: WtProbe, post: WtProbe| post_spawn_candidate(&pre, &post, "feat").is_some();
+        // No progress: same tip state, same branch.
+        assert!(!post(wt_probe(true, on_pr()), wt_probe(true, on_pr())));
+        // The tip arrived.
+        assert!(post(wt_probe(false, on_pr()), wt_probe(true, on_pr())));
+        // The worktree was created, or switched onto the PR's branch.
+        assert!(post(wt_probe(true, None), wt_probe(true, on_pr())));
+        assert!(post(wt_probe(true, other()), wt_probe(true, on_pr())));
+        // Progress alone is not enough.
+        assert!(!post(wt_probe(false, None), wt_probe(true, main())));
+        assert!(!post(wt_probe(false, None), wt_probe(true, other())));
+        assert!(!post(wt_probe(true, None), wt_probe(false, on_pr())));
+    }
+
+    /// The non-force twin of force_gate's main-entry filter: gh would otherwise check
+    /// the PR's branch out in the user's main checkout.
+    #[test]
+    fn main_worktree_is_refused_before_any_spawn() {
+        assert_eq!(
+            invalid_argument(refuse_main_worktree(
+                Some(&wt_entry(true, "main", "h", false)),
+                "C:/repo"
+            )),
+            "C:/repo is this repository's main checkout — pick a new folder, or the pull request's own worktree."
+        );
+        for entry in [
+            None,
+            Some(wt_entry(false, "other", "h", false)),
+            Some(wt_entry(false, "", "h", true)),
+            Some(wt_entry(false, "feat", "h", false)),
+        ] {
+            assert!(refuse_main_worktree(entry.as_ref(), "C:/wt").is_ok());
+        }
+    }
+
+    #[test]
+    fn same_wt_path_ignores_separator_case_and_trailing_slash() {
+        // `\` is a separator only on Windows.
+        let windows = cfg!(windows);
+        assert_eq!(same_wt_path("C:\\Repos\\WT", "c:/repos/wt"), windows);
+        assert!(same_wt_path("C:/repos/wt/", "C:/repos/wt"));
+        assert_eq!(same_wt_path("C:/repos/wt\\", "c:/Repos/wt"), windows);
+        assert!(!same_wt_path("C:/repos/wt", "C:/repos/wt2"));
+        assert!(!same_wt_path("C:/repos/wt", "C:/repos"));
+    }
+
+    /// Only line terminators come off a printed path; spaces are part of its name.
+    #[test]
+    fn stdout_path_trims_only_the_line_terminator() {
+        assert_eq!(stdout_path("/tmp/project \n"), "/tmp/project ");
+        assert_eq!(stdout_path("C:/repo\r\n"), "C:/repo");
+        assert_eq!(stdout_path(" /lead"), " /lead");
+        assert_eq!(stdout_path("/a/b"), "/a/b");
+    }
+
+    /// Every platform's arm on every platform: (windows, fold_case) for Windows, macOS
+    /// and other POSIX. Backslashes fold only on Windows, case on Windows and macOS.
+    #[test]
+    fn same_wt_spelling_folds_case_only_when_asked() {
+        let (win, mac, posix) = ((true, true), (false, true), (false, false));
+        let rows: [(&str, &str, [bool; 3]); 5] = [
+            ("/tmp/wt/", "/tmp/wt", [true, true, true]),
+            ("/tmp/review", "/tmp/review2", [false, false, false]),
+            ("/tmp/Review", "/tmp/review", [true, true, false]),
+            ("/tmp/review\\one", "/tmp/review/one", [true, false, false]),
+            ("C:\\repos\\wt\\", "C:/repos/wt", [true, false, false]),
+        ];
+        for (a, b, want) in rows {
+            for ((windows, fold), want) in [win, mac, posix].into_iter().zip(want) {
+                assert_eq!(
+                    same_wt_spelling(a, b, windows, fold),
+                    want,
+                    "{a} vs {b}, windows {windows}, fold {fold}"
+                );
+            }
+        }
+    }
+
+    /// A differently-cased target matches the registered worktree exactly when the
+    /// volume makes it the same folder (macOS default APFS), and is a new folder on a
+    /// case-sensitive one (Linux, case-sensitive APFS).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn registry_case_match_follows_the_volume() {
+        let (base, repo) = setup_repo("case-exact").await;
+        let review = base.path().join("review").to_string_lossy().into_owned();
+        let upper = base.path().join("Review").to_string_lossy().into_owned();
+        run(
+            &repo,
+            &["worktree", "add", "-q", "-b", "rv", &review, "HEAD"],
+        )
+        .await;
+        assert!(registered_worktree(&repo, &review).await.unwrap().is_some());
+        let folds = std::path::Path::new(&upper).exists();
+        let hit = registered_worktree(&repo, &upper).await.unwrap();
+        assert_eq!(hit.is_some(), folds, "volume folds case: {folds}");
+    }
+
+    /// The match logic over an injected filesystem answer, on every platform: Windows
+    /// folds spelling; elsewhere a case-only difference needs the same directory.
+    #[test]
+    fn case_only_matches_need_the_filesystem_off_windows() {
+        let (yes, no) = (|_: &str, _: &str| true, |_: &str, _: &str| false);
+        assert!(wt_paths_match("C:\\Repos\\WT", "c:/repos/wt", true, no));
+        assert!(wt_paths_match("/r/wt/", "/r/wt", false, no));
+        assert!(!wt_paths_match("/r/Review", "/r/review", false, no));
+        assert!(wt_paths_match("/r/Review", "/r/review", false, yes));
+        assert!(!wt_paths_match(
+            "/r/review\\one",
+            "/r/review/one",
+            false,
+            no
+        ));
+    }
+
+    #[tokio::test]
+    async fn add_user_refuses_ambiguous_windows_paths() {
+        let (base, repo) = setup_repo("ambiguous-path").await;
+        let root = base.path().to_string_lossy().into_owned();
+        let mut paths = vec![format!("{root}/a\nb")];
+        if cfg!(windows) {
+            paths.push(format!("{root}/wt."));
+            paths.push(format!("{root}/nul"));
+            paths.push(format!("{root}/con.txt/wt"));
+        }
+        for path in paths {
+            let expected = refuse_ambiguous_worktree_path(&path, cfg!(windows))
+                .unwrap_err()
+                .to_string();
+            let result =
+                git_worktree_add_user_core(&AppState::default(), &repo, &path, "feat", true, None)
+                    .await;
+            assert!(
+                matches!(&result, Err(e @ AppError::InvalidArgument(_)) if e.to_string() == expected),
+                "{path:?}: {result:?}"
+            );
+        }
+        assert!(run(&repo, &["branch", "--list", "feat"])
+            .await
+            .trim()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn divergence_probe_reads_a_real_linked_worktree() {
+        let (base, repo) = setup_repo("divergence").await;
+        std::fs::write(std::path::Path::new(&repo).join("b.txt"), "t\n").unwrap();
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "T"]).await;
+        let t = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let parent = run(&repo, &["rev-parse", "HEAD^"]).await.trim().to_string();
+        let wt = base.path().join("wt");
+        let wt_s = wt.to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "-b", "feat", &wt_s, &t]).await;
+
+        // Equal, behind-only and ahead-only all fast-forward or are up to date.
+        assert_eq!(diverged_from(&repo, &t, &t).await.unwrap(), None);
+        run(&wt_s, &["reset", "-q", "--hard", &parent]).await;
+        assert_eq!(diverged_from(&repo, &parent, &t).await.unwrap(), None);
+        run(&wt_s, &["reset", "-q", "--hard", &t]).await;
+        for i in 1..=21 {
+            run(
+                &wt_s,
+                &["commit", "-q", "--allow-empty", "-m", &format!("local {i}")],
+            )
+            .await;
+        }
+        let ahead = run(&wt_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        assert_eq!(diverged_from(&repo, &ahead, &t).await.unwrap(), None);
+
+        // A sibling of T off its parent that adds c.txt: neither side contains the other.
+        run(&repo, &["checkout", "-q", "-b", "side", &parent]).await;
+        std::fs::write(std::path::Path::new(&repo).join("c.txt"), "s\n").unwrap();
+        run(&repo, &["add", "c.txt"]).await;
+        run(&repo, &["commit", "-qm", "sibling"]).await;
+        let sibling = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let (commits, more) = diverged_from(&repo, &ahead, &sibling)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(more);
+        assert_eq!(commits.len(), 20);
+        assert_eq!(commits[0].sha, ahead);
+        assert_eq!(commits[0].subject, "local 21");
+        assert_eq!(commits[19].subject, "local 2");
+
+        assert!(!worktree_dirty(&wt_s).await.unwrap());
+        std::fs::write(wt.join("untracked.txt"), "u\n").unwrap();
+        assert!(
+            !worktree_dirty(&wt_s).await.unwrap(),
+            "-uno leaves untracked out"
+        );
+        std::fs::write(wt.join("a.txt"), "changed\n").unwrap();
+        assert!(worktree_dirty(&wt_s).await.unwrap());
+
+        // Only an untracked path the target tracks is one reset --hard overwrites.
+        assert_eq!(
+            untracked_collisions(&repo, &wt_s, &sibling).await.unwrap(),
+            0
+        );
+        std::fs::write(wt.join("c.txt"), "mine\n").unwrap();
+        assert_eq!(
+            untracked_collisions(&repo, &wt_s, &sibling).await.unwrap(),
+            1
+        );
+        assert_eq!(untracked_collisions(&repo, &wt_s, &t).await.unwrap(), 0);
+
+        let probe = probe_worktree(&repo, &wt_s, Some(&t)).await.unwrap();
+        assert!(probe.tip_local);
+        let entry = probe.entry.expect("the linked worktree is found");
+        assert!(!entry.is_main && !entry.detached);
+        assert_eq!(entry.branch, "feat");
+        assert_eq!(entry.head, ahead);
+        assert_eq!(
+            std::fs::canonicalize(&entry.path).unwrap(),
+            std::fs::canonicalize(&wt).unwrap()
+        );
+
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        let probe = probe_worktree(&repo, &repo, Some(absent)).await.unwrap();
+        assert!(!probe.tip_local);
+        assert!(probe.entry.expect("the repo root is listed").is_main);
+        // The main worktree is never a candidate, even with the tip local.
+        let probe = probe_worktree(&repo, &repo, Some(&t)).await.unwrap();
+        assert!(probe.tip_local);
+        assert!(pre_spawn_candidate(&probe, "master").is_none());
+        assert!(pre_spawn_candidate(&probe, "main").is_none());
+        assert!(refuse_main_worktree(probe.entry.as_ref(), &repo).is_err());
+        let linked = probe_worktree(&repo, &wt_s, None).await.unwrap();
+        assert!(refuse_main_worktree(linked.entry.as_ref(), &wt_s).is_ok());
+
+        let relative = resolve_worktree_path(&repo, "../wt");
+        let probe = probe_worktree(&repo, &relative, None).await.unwrap();
+        assert!(!probe.tip_local);
+        assert_eq!(probe.entry.map(|e| e.branch).as_deref(), Some("feat"));
+
+        // The command's pre-spawn gate over the same fixture: each refusal it owns.
+        let oid = Some(sibling.as_str());
+        let sync = || CheckoutMode::Sync;
+        assert_eq!(
+            invalid_argument(checkout_pre_spawn_gate(&repo, &repo, &repo, oid, "feat", "feat", false, sync()).await),
+            format!("{repo} is this repository's main checkout — pick a new folder, or the pull request's own worktree.")
+        );
+        // A same-repo PR on its own branch's worktree keeps the divergence flow.
+        match checkout_pre_spawn_gate(&repo, "wt-echo", &wt_s, oid, "feat", "feat", false, sync())
+            .await
+        {
+            Err(AppError::WorktreeDiverged {
+                path,
+                shown_path,
+                head,
+                commits,
+                more,
+                dirty,
+                untracked,
+            }) => {
+                assert_eq!((path.as_str(), head.as_str()), ("wt-echo", ahead.as_str()));
+                assert_eq!(shown_path, entry.path);
+                assert_eq!(commits.len(), 20);
+                assert!(more && dirty);
+                assert_eq!(untracked, 1);
+            }
+            other => panic!("{other:?}"),
+        }
+        // A fork PR whose bare head names the worktree's own branch: gh would switch
+        // the user's branch to the fork's, so the gate refuses.
+        assert_eq!(
+            invalid_argument(
+                checkout_pre_spawn_gate(
+                    &repo,
+                    "wt",
+                    &wt_s,
+                    oid,
+                    "feat",
+                    "alice/feat",
+                    true,
+                    sync()
+                )
+                .await
+            ),
+            "wt is on your own branch feat, not the pull request's alice/feat — pick a new folder."
+        );
+        // An ownerless fork's local name is the bare head, so only `fork` can refuse it.
+        assert!(invalid_argument(
+            checkout_pre_spawn_gate(&repo, "wt", &wt_s, oid, "feat", "feat", true, sync()).await
+        )
+        .starts_with("wt is on branch feat, which may be your own"));
+        // A fork whose local name is the worktree's branch keeps the divergence flow:
+        // the refusal keys on the bare head, never the local name.
+        let gate =
+            checkout_pre_spawn_gate(&repo, "wt", &wt_s, oid, "x", "feat", true, sync()).await;
+        assert!(
+            matches!(gate, Err(AppError::WorktreeDiverged { .. })),
+            "{gate:?}"
+        );
+        // A worktree on another name than the PR's local branch, same-repo or fork:
+        // nothing is provable, so gh decides.
+        for (head, local, fork) in [
+            ("other", "other", false),
+            ("other", "alice/other", true),
+            ("other", "other", true),
+        ] {
+            let pre = checkout_pre_spawn_gate(&repo, "wt", &wt_s, oid, head, local, fork, sync())
+                .await
+                .unwrap();
+            assert_eq!(
+                pre.and_then(|p| p.entry).map(|e| e.branch).as_deref(),
+                Some("feat")
+            );
+        }
+        let fresh = base.path().join("new-wt").to_string_lossy().into_owned();
+        let pre =
+            checkout_pre_spawn_gate(&repo, &fresh, &fresh, oid, "feat", "feat", false, sync())
+                .await
+                .unwrap();
+        assert!(pre.is_some_and(|p| p.tip_local && p.entry.is_none()));
+
+        // A failed registry read fails closed: from a linked worktree, gh would
+        // switch whatever checkout the path names, the main one included.
+        let missing = base.path().join("missing").to_string_lossy().into_owned();
+        assert_eq!(
+            invalid_argument(
+                checkout_pre_spawn_gate(
+                    &missing,
+                    "root",
+                    &repo,
+                    oid,
+                    "feat",
+                    "feat",
+                    false,
+                    sync()
+                )
+                .await
+            ),
+            "Couldn't check the worktree at root — try again."
+        );
+        // A failed tip probe (git exits 128 on a reflog entry that doesn't exist)
+        // still runs the registry refusals, then proceeds unclassified.
+        let bad_tip = Some("HEAD@{99}");
+        assert!(tip_is_local(&repo, "HEAD@{99}").await.is_err());
+        assert!(invalid_argument(
+            checkout_pre_spawn_gate(&repo, "root", &repo, bad_tip, "feat", "feat", false, sync())
+                .await
+        )
+        .starts_with("root is this repository's main checkout"));
+        assert!(invalid_argument(
+            checkout_pre_spawn_gate(
+                &repo,
+                "wt",
+                &wt_s,
+                bad_tip,
+                "feat",
+                "alice/feat",
+                true,
+                sync()
+            )
+            .await
+        )
+        .starts_with("wt is on your own branch feat"));
+        let gate =
+            checkout_pre_spawn_gate(&repo, "wt", &wt_s, bad_tip, "feat", "feat", false, sync())
+                .await;
+        assert!(matches!(gate, Ok(None)), "{gate:?}");
+
+        let proceed = CheckoutMode::Force { expected: &ahead };
+        let gate =
+            checkout_pre_spawn_gate(&repo, "wt", &wt_s, oid, "feat", "feat", false, proceed).await;
+        assert!(matches!(gate, Ok(None)), "{gate:?}");
+        // A forced reset never lands on an ownerless fork's namesake either.
+        let ownerless = CheckoutMode::Force { expected: &ahead };
+        let gate =
+            checkout_pre_spawn_gate(&repo, "wt", &wt_s, oid, "feat", "feat", true, ownerless).await;
+        assert!(invalid_argument(gate).starts_with("wt is on branch feat, which may be your own"));
+        let moved = CheckoutMode::Force { expected: &t };
+        let gate =
+            checkout_pre_spawn_gate(&repo, "wt", &wt_s, oid, "feat", "feat", false, moved).await;
+        assert!(
+            matches!(&gate, Err(AppError::WorktreeDiverged { head, .. }) if *head == ahead),
+            "{gate:?}"
+        );
+        let other = CheckoutMode::Force { expected: &ahead };
+        let gate =
+            checkout_pre_spawn_gate(&repo, "wt", &wt_s, oid, "feat", "alice/feat", true, other)
+                .await;
+        assert!(
+            invalid_argument(gate).starts_with("The worktree at wt changed since you confirmed")
+        );
+        let main = CheckoutMode::Force { expected: &ahead };
+        let gate =
+            checkout_pre_spawn_gate(&repo, "root", &repo, oid, "side", "side", false, main).await;
+        assert!(invalid_argument(gate).starts_with("Only an existing worktree of this repository"));
+    }
+
+    /// An ownerless fork refuses every target while a branch of the bare head's name
+    /// exists (gh would fast-forward it), and a failed probe refuses too; owner-prefixed
+    /// and same-repo PRs proceed onto an existing branch.
+    #[tokio::test]
+    async fn ownerless_fork_refuses_every_target_while_its_bare_branch_exists() {
+        let (base, repo) = setup_repo("ownerless-branch").await;
+        run(&repo, &["branch", "mine"]).await;
+        run(&repo, &["branch", "alice/mine"]).await;
+        let path = |name: &str| base.path().join(name).to_string_lossy().into_owned();
+        let (fresh, other, named) = (path("fresh"), path("other-wt"), path("mine-wt"));
+        run(&repo, &["worktree", "add", "-q", "-b", "other", &other]).await;
+        run(&repo, &["worktree", "add", "-q", &named, "mine"]).await;
+        let gate = |target: &str, head: &'static str, local: &'static str, fork: bool| {
+            let (repo, target) = (repo.clone(), target.to_string());
+            async move {
+                checkout_pre_spawn_gate(
+                    &repo,
+                    "wt",
+                    &target,
+                    None,
+                    head,
+                    local,
+                    fork,
+                    CheckoutMode::Sync,
+                )
+                .await
+            }
+        };
+        let exists = "A branch named mine already exists and may be your own: GitHub no longer names this pull request's fork, so its branch can't be told apart from yours — nothing was checked out.";
+        // A new folder, and a linked worktree on another branch (gh would check the
+        // branch out there and fast-forward it).
+        for target in [&fresh, &other] {
+            assert_eq!(
+                invalid_argument(gate(target, "mine", "mine", true).await),
+                exists,
+                "{target}"
+            );
+        }
+        // A case variant counts: a case-insensitive filesystem aliases the two.
+        run(&repo, &["branch", "Upper"]).await;
+        assert!(invalid_argument(gate(&fresh, "upper", "upper", true).await)
+            .starts_with("A branch named upper already exists"));
+        // A worktree on the bare head: its own refusal, which names the folder, speaks first.
+        assert!(invalid_argument(gate(&named, "mine", "mine", true).await)
+            .starts_with("wt is on branch mine, which may be your own"));
+        for (target, head, local, fork) in [
+            (&fresh, "ghost", "ghost", true),
+            (&other, "ghost", "ghost", true),
+            (&fresh, "mine", "alice/mine", true),
+            (&other, "mine", "alice/mine", true),
+            (&fresh, "mine", "mine", false),
+        ] {
+            let result = gate(target, head, local, fork).await;
+            assert!(
+                matches!(result, Ok(None)),
+                "{target} {head} {local} {fork}: {result:?}"
+            );
+        }
+        let missing = path("missing");
+        assert_eq!(
+            invalid_argument(
+                refuse_ownerless_branch_namesake(&missing, "mine", "mine", true).await
+            ),
+            "Couldn't check whether a branch named mine already exists — try again."
+        );
     }
 }
