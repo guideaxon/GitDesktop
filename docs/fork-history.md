@@ -9,15 +9,17 @@ customizations survive the merge.
   before it is upstream history.
 - **Fork commits:** 2 original customizations (GuideAxon, 2026-10-20), plus the
   browser-automation security hardening below (customization 4).
-- **Last upstream sync:** 2026-11-06, merge of `upstream/master` `49197523`
-  ("add state tabs and review history posting (#653)", v0.13.8). The earlier sync
-  merged `630e992e` (v0.13.7+). One textual conflict, in `RepositoryView.tsx`
-  imports (see [Merge hotspots](#merge-hotspots)).
-- **Uncommitted at the time of writing:** a stray build-path line in `README.md`
-  (see [Loose ends](#loose-ends)).
-- Gathered from `git log` / `git show` on `master`. The `upstream` remote is
-  configured but has not been fetched here, so there are no `upstream/*` refs to
-  diff against yet.
+- **Last upstream sync:** 2026-12-01, merge of `upstream/master` `08c3daad`
+  ("update Rust TLS dependencies (#758)", v0.16.0, 89 upstream commits since the
+  previous sync), made on branch `sync/upstream-2026-12-01` and merge commit
+  `0f9586fc`. One textual conflict, in `RepositoryView.tsx` imports (see
+  [Merge hotspots](#merge-hotspots)). The previous syncs merged `49197523`
+  (v0.13.8, 2026-11-06) and `630e992e` (v0.13.7+).
+- **Security review of the 2026-12-01 merge:** done before merging, over the whole
+  diff (frontend, Rust process/exec, Rust network/files, capabilities, lockfiles,
+  vendored agent tooling). No exfiltration, hidden endpoints or malicious code
+  found. See [Security notes](#security-notes-2026-12-01-sync).
+- Gathered from `git log` / `git show`, and the `upstream/*` refs are fetched now.
 
 ## Customizations
 
@@ -116,9 +118,8 @@ Audit findings left as they are:
   (`.claude/skills/impeccable/scripts/detector/engines/browser/detect-url.mjs`, and
   the `.agents/` copy). Puppeteer is not installed and the scan targets the user's
   own dev server. Left alone because `skills-lock.json` tracks the vendored files.
-- `pnpm audit --prod` reports a moderate `minimatch` and a low `deepmerge` issue,
-  both reached only through the `shadcn` CLI and both already in the lockfile before
-  the 2026-11-06 sync.
+- `pnpm audit --prod` findings are all reached only through the `shadcn` CLI or the
+  site RSS package (see the 2026-12-01 notes below), not the shipped app.
 - No committed credentials, Dockerfiles, deep-link WebViews or capability changes
   were found in this repo or in the upstream commits merged on 2026-11-06.
 
@@ -139,7 +140,8 @@ upstream's change and re-adding the fork lines listed above.
 6. `src/features/repository/RepositoryView.tsx`: upstream edits the import block
    and moves components out. The 2026-11-06 sync conflicted on one line: keep
    upstream's `TabPanel` import and the fork's `useAutoSwitchGhAccount` import,
-   in that sort order.
+   in that sort order. The 2026-12-01 sync conflicted on the same block: keep the
+   fork's import plus upstream's new `useNavLensSync` import.
 7. Security hardening files: the appended section at the end of `CLAUDE.md` and
    `AGENTS.md` (conflicts if upstream appends there too), `.mcp.json`,
    `TROUBLESHOOTING.md`, and the starter text in `agent_sandbox.rs`. Keep the
@@ -147,29 +149,55 @@ upstream's change and re-adding the fork lines listed above.
 
 ## Sync checklist
 
-1. `git fetch upstream`, then compare from the fork base:
-   `git log b5677e89..upstream/master --oneline`.
+1. `git fetch upstream`, then compare from the last synced commit:
+   `git log 08c3daad..upstream/master --oneline`.
 2. Merge (or rebase) on a branch, not `master`.
 3. Resolve the hotspots above, then verify with `pnpm build`,
    `pnpm exec biome check ./src/`, and
    `cargo test --manifest-path src-tauri/Cargo.toml`.
 4. In the app, confirm both local providers still appear and resolve a model, and
    the auto-switch checkbox is still in Settings → General.
-5. Update the fork base and the "Last upstream sync" line in this file to the new
-   upstream commit.
+5. Update the "Last upstream sync" line in this file to the new upstream commit.
+   Run `git merge --no-commit` first and do not run `git stash` mid-merge: it
+   discards `MERGE_HEAD`, and the merge has to be redone.
 6. Re-run the security checks: `pnpm audit --prod`, a diff of
    `src-tauri/capabilities/` and `tauri.conf.json`, and a scan of the merged
    upstream diff for new process spawns, HTML sinks and dependencies.
 
+## Security notes (2026-12-01 sync)
+
+- **New dependencies:** `serde-saphyr` (workflow-dispatch YAML parsing, with parse
+  budgets), `sha2`, and `tauri-plugin-clipboard-manager` (Windows only) plus about 50
+  transitive crates (`arboard`, `image`, `wayland-*`, `x11rb` and similar). All come
+  from crates.io with checksums. No git or path sources, no new `[patch]`, no
+  changed `build.rs`, no npm install scripts.
+- **Permissions:** `capabilities/default.json` adds `set-webview-zoom`,
+  `set-min-size`, `set-size` and `set-position` (GUI zoom). New
+  `windows-clipboard.json` grants write-only `clipboard-manager:allow-write-text` on
+  Windows. `tauri.conf.json` (CSP, updater key and endpoints) is unchanged.
+- **New attack surface, reviewed:** hosted `user-attachments` image fetch
+  (`hosted_image.rs`: strict URL grammar, token on the first hop only, manual
+  redirects), attachment staging, keep-local pre-push hook, `opencode2.rs` and its
+  container sign-in import, 14 MCP Projects tools (writes are behind the existing
+  write gate).
+- **Residual, accepted:** DNS rebinding on redirect hops of the hosted-image fetch
+  (no token on those hops); the agent image now installs floating
+  `@opencode/cli@2` from npm (the legitimate package); `mcp.rs` config files are
+  owner-only on unix but plain `fs::write` on Windows.
+- **`pnpm audit --prod`:** critical `cross-spawn` (Windows batch-file command
+  injection, via the `shadcn` CLI's `execa`) and low `fast-xml-parser` (via the
+  site's `@astrojs/rss`). Neither ships in the app. Revisit when `shadcn` and Astro
+  bump them.
+- **Not read line by line:** the roughly 29k-line `github/pr.rs` and 8.8k-line
+  `forge/gitlab.rs` diffs (only the attachment and network paths were followed), and
+  the rustfmt-only module splits.
+
 ## Loose ends
 
-- `README.md` has an uncommitted line under the Install heading,
-  `D:\Github\GitDesktop\src-tauri\target\release`, a local build path that looks
-  accidental. Drop it before committing.
-- `2.md` (untracked) holds scratch notes and does not belong in the repo.
-- The two changelog fragments and the README bullet named in the `b9e2c5eb`
-  message did not show up in that commit's file list. Check that
-  `changelog.d/added-lm-studio-unsloth-providers.md` and
-  `changelog.d/added-auto-switch-gh-account.md` exist; if not, recreate them from
-  the sections above.
+- The earlier loose ends are cleared: the stray build-path line in `README.md` and
+  the untracked `2.md` no longer exist.
+- The two fork changelog fragments, `added-lm-studio-unsloth-providers.md` and
+  `added-auto-switch-gh-account.md`, are not in the repo. They were never committed,
+  and upstream's release process deletes consumed fragments. Recreate them only if
+  the next release should list these features.
 - No site `FeatureRow` or capability entry exists for the local providers.
