@@ -8,7 +8,8 @@ customizations survive the merge.
   dialogs and guard squash operations (#577)"), app version 0.13.5. Everything
   before it is upstream history.
 - **Fork commits:** 2 original customizations (GuideAxon, 2026-10-20), plus the
-  browser-automation security hardening below (customization 4).
+  browser-automation security hardening (customization 4) and the fork's own
+  updater endpoint and signing key (customization 5).
 - **Last upstream sync:** 2026-12-01, merge of `upstream/master` `08c3daad`
   ("update Rust TLS dependencies (#758)", v0.16.0, 89 upstream commits since the
   previous sync), made on branch `sync/upstream-2026-12-01` and merge commit
@@ -123,6 +124,48 @@ Audit findings left as they are:
 - No committed credentials, Dockerfiles, deep-link WebViews or capability changes
   were found in this repo or in the upstream commits merged on 2026-11-06.
 
+### 5. Own updater endpoint and signing key (2026-12-01)
+
+Upstream's `tauri.conf.json` pointed the updater at
+`theBGuy/GitDesktop/releases/latest/download/latest.json` and trusted upstream's
+public key. A fork install would therefore be offered upstream's next release,
+validly signed, and replace the fork's customizations. Both are now the fork's own.
+
+| Change | Detail |
+| --- | --- |
+| Endpoint | `plugins.updater.endpoints` is `https://github.com/guideaxon/GitDesktop/releases/latest/download/latest.json`. |
+| Public key | `plugins.updater.pubkey` is the fork key's `.pub` contents (key id `75F422B8040951EA`). Upstream's was `CD6FB5B8235C4C3E`. |
+| Private key | `%USERPROFILE%\.tauri\gitdesktop-fork.key`, password in `gitdesktop-fork.key.password` beside it, both restricted to the owning user. Never in the repo. Back both up (password manager): a lost key means every installed copy must be reinstalled by hand. |
+
+Files: `src-tauri/tauri.conf.json` only.
+
+Signing a build (the signing step fails with "A public key has been found, but no
+private key" if the variables are missing; the installers are still written):
+
+```powershell
+$env:TAURI_SIGNING_PRIVATE_KEY_PATH = "$env:USERPROFILE\.tauri\gitdesktop-fork.key"
+$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw $env:TAURI_SIGNING_PRIVATE_KEY_PATH
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = Get-Content -Raw "$env:USERPROFILE\.tauri\gitdesktop-fork.key.password"
+pnpm tauri build
+```
+
+This writes `GitDesktop_<version>_x64-setup.exe.sig` next to the NSIS installer.
+Publishing a release needs three assets: the installer, its `.sig`, and a
+`latest.json` (`version`, `notes`, `pub_date`, and `platforms."windows-x86_64"` with
+`signature` = the `.sig` contents and `url` = the installer's release-asset URL).
+The updater follows `releases/latest`, which GitHub resolves from the newest
+non-draft, non-prerelease release regardless of tag name.
+
+Consequences:
+
+- Builds made before this change carry upstream's key and endpoint. They can never
+  update to a fork-signed release and must be reinstalled once by hand.
+- Upstream's `.github/workflows/release.yml`, `scripts/release.mjs` and the
+  `homebrew` workflow still reference upstream and its secrets. They are unused in
+  the fork: release locally with a tag that does not start with `v` (for example
+  `gaxon-0.16.0`), since any pushed `v*` tag starts the multi-platform workflow.
+- MSI installs never auto-update (the manifest offers NSIS only).
+
 ## Merge hotspots
 
 Files both sides are likely to touch, ordered by conflict risk. Resolve by keeping
@@ -142,7 +185,9 @@ upstream's change and re-adding the fork lines listed above.
    upstream's `TabPanel` import and the fork's `useAutoSwitchGhAccount` import,
    in that sort order. The 2026-12-01 sync conflicted on the same block: keep the
    fork's import plus upstream's new `useNavLensSync` import.
-7. Security hardening files: the appended section at the end of `CLAUDE.md` and
+7. `src-tauri/tauri.conf.json`: upstream bumps the updater block rarely, but any
+   conflict must keep the fork's `pubkey` and `endpoints` (customization 5).
+8. Security hardening files: the appended section at the end of `CLAUDE.md` and
    `AGENTS.md` (conflicts if upstream appends there too), `.mcp.json`,
    `TROUBLESHOOTING.md`, and the starter text in `agent_sandbox.rs`. Keep the
    fork's wording and re-check that `.mcp.json` still points at `pnpm exec`.
@@ -161,7 +206,8 @@ upstream's change and re-adding the fork lines listed above.
    Run `git merge --no-commit` first and do not run `git stash` mid-merge: it
    discards `MERGE_HEAD`, and the merge has to be redone.
 6. Re-run the security checks: `pnpm audit --prod`, a diff of
-   `src-tauri/capabilities/` and `tauri.conf.json`, and a scan of the merged
+   `src-tauri/capabilities/` and `tauri.conf.json` (the updater `pubkey` and
+   `endpoints` must still be the fork's), and a scan of the merged
    upstream diff for new process spawns, HTML sinks and dependencies.
 
 ## Security notes (2026-12-01 sync)

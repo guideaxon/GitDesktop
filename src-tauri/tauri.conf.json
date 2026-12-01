@@ -37,9 +37,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENENkZCNUI4MjM1QzRDM0UKUldRK1RGd2p1TFZ2emJtU3BHcW44TFlhMUMrTVRVRE9iN3RheVJXWnd0R0xYV3JPSXBoajhSUjAK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc1RjQyMkI4MDQwOTUxRUEKUldUcVVRa0V1Q0wwZGUxMkxzYmc2MTdMbU5FSDAwT2FLaEt3bHBOTktHbmJPMDR6U2JjNGtuYTIK",
       "endpoints": [
-        "https://github.com/theBGuy/GitDesktop/releases/latest/download/latest.json"
+        "https://github.com/guideaxon/GitDesktop/releases/latest/download/latest.json"
       ],
       "requireSignedVersion": true,
       "windows": {
